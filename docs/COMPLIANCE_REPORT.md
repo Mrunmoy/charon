@@ -1,0 +1,16 @@
+# Charon RFC Compliance Report
+
+*Summary roll-up derived from `docs/RFC_TRACEABILITY.md` and automated test runs.*
+
+## Current Summary (Milestone 0)
+
+| Protocol | Authoritative RFCs | Status |
+|---|---|---|
+| Checksum | RFC 1071, 1141, 1624 | Not Implemented (Scheduled M1) |
+| Ethernet / ARP | RFC 894, 826, 5227 | Not Implemented (Scheduled M2 / M4) |
+| IPv4 / ICMPv4 | RFC 791, 792, 919, 922, 6633, 6864, 6918 | Not Implemented (Scheduled M2) |
+| UDP | RFC 768, 8085 | Not Implemented (Scheduled M3) |
+| DHCPv4 / DNS | RFC 2131, 2132, 3396, 1034, 1035, 2181, 2308, 4343, 6891 | Not Implemented (Scheduled M4) |
+| TCP | RFC 9293, 5681, 6298, 7323, 2018, 6675, 6582, 5961 | Not Implemented (Scheduled M5) |
+| IPv6 / NDP / SLAAC / DHCPv6 | RFC 8200, 8201, 4291, 5952, 4443, 4861, 4862, 6724, 9915 | Not Implemented (Scheduled M6) |
+| Multicast (IGMP / MLD) | RFC 2236, 9776, 2710, 9777, 4604 | Not Implemented (Scheduled M6 / M7) |

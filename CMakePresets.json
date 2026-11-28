@@ -1,0 +1,70 @@
+{
+    "version": 3,
+    "configurePresets": [
+        {
+            "name": "host-debug",
+            "displayName": "Host Debug (Ninja + Tests)",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build/host-debug",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
+                "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+                "CHARON_BUILD_TESTS": "ON",
+                "CHARON_ENABLE_SANITIZERS": "OFF"
+            }
+        },
+        {
+            "name": "host-sanitizers",
+            "displayName": "Host Sanitizers (ASan + UBSan)",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build/host-sanitizers",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug",
+                "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+                "CHARON_BUILD_TESTS": "ON",
+                "CHARON_ENABLE_SANITIZERS": "ON"
+            }
+        },
+        {
+            "name": "host-release",
+            "displayName": "Host Release",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build/host-release",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+                "CHARON_BUILD_TESTS": "ON"
+            }
+        }
+    ],
+    "buildPresets": [
+        {
+            "name": "host-debug",
+            "configurePreset": "host-debug"
+        },
+        {
+            "name": "host-sanitizers",
+            "configurePreset": "host-sanitizers"
+        },
+        {
+            "name": "host-release",
+            "configurePreset": "host-release"
+        }
+    ],
+    "testPresets": [
+        {
+            "name": "host-debug",
+            "configurePreset": "host-debug",
+            "output": {
+                "outputOnFailure": true
+            }
+        },
+        {
+            "name": "host-sanitizers",
+            "configurePreset": "host-sanitizers",
+            "output": {
+                "outputOnFailure": true
+            }
+        }
+    ]
+}

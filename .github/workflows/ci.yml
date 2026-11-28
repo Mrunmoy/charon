@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Mrunmoy <mrunmoy@gmail.com>
+
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  build-and-test:
+    name: Build, Test, Sanitizers & Format
+    runs-on: [ self-hosted, linux, x64, charon ]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check formatting
+        run: |
+          find src -type f \( -name "*.hpp" -o -name "*.cpp" \) -exec clang-format --dry-run --Werror {} +
+
+      - name: Check no relative includes
+        run: |
+          ! grep -rn '#include.*\.\.' src/
+
+      - name: Configure and test (host-debug)
+        run: |
+          cmake --preset host-debug
+          cmake --build --preset host-debug
+          ctest --preset host-debug --output-on-failure
+
+      - name: Configure and test (host-sanitizers)
+        run: |
+          cmake --preset host-sanitizers
+          cmake --build --preset host-sanitizers
+          ctest --preset host-sanitizers --output-on-failure
+
+      - name: Configure and build (no tests)
+        run: |
+          cmake -S . -B build/no-tests -G Ninja -DCHARON_BUILD_TESTS=OFF
+          cmake --build build/no-tests
+          cmake --build build/no-tests --target charon_verify_no_alloc

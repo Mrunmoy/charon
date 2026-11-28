@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Mrunmoy <mrunmoy@gmail.com>
+
+/// @file network_interface.hpp
+/// @brief Network interface abstraction separating L2 drivers from L3 configuration.
+
+#pragma once
+
+#include "charon/core/error.hpp"
+#include "charon/core/event_bus.hpp"
+#include "charon/core/packet_buffer.hpp"
+#include "charon/core/result.hpp"
+#include "charon/netif/address.hpp"
+#include "charon/pal/frame_driver.hpp"
+
+#include <cstdint>
+
+namespace charon::netif
+{
+
+/// @brief Classification of a network interface's layer boundary.
+enum class interface_kind : uint8_t
+{
+    ethernet_l2 = 0,   ///< Layer-2 Ethernet interface supporting ARP/NDP.
+    point_to_point_l3, ///< Layer-3 point-to-point interface (e.g., PPP/SLIP/TUN).
+};
+
+/// @brief IPv4 interface configuration parameters.
+struct ipv4_config
+{
+    ipv4_address address{ipv4_address::any()}; ///< Local IPv4 address.
+    ipv4_address netmask{ipv4_address::any()}; ///< Subnet mask.
+    ipv4_address gateway{ipv4_address::any()}; ///< Default gateway.
+};
+
+/// @brief Per-interface traffic and error counters.
+struct interface_stats
+{
+    uint32_t rx_frames{0};    ///< Frames successfully polled from driver.
+    uint32_t tx_frames{0};    ///< Frames successfully handed to driver.
+    uint32_t rx_drops{0};     ///< RX frames dropped due to pool/length errors.
+    uint32_t tx_errors{0};    ///< TX attempts rejected by driver.
+    uint32_t link_changes{0}; ///< Observed link state transitions.
+};
+
+/// @brief Injected dependencies required to construct a @ref network_interface.
+struct interface_deps
+{
+    pal::frame_driver& driver;     ///< Underlying Layer-2 frame driver.
+    core::packet_allocator& pool;  ///< Static packet buffer pool used for RX leasing.
+    core::event_publisher& events; ///< Event publisher for link and address notifications.
+};
+
+/// @brief Logical network interface binding a @ref pal::frame_driver to a packet pool and event
+/// bus.
+class network_interface
+{
+public:
+    // ── construction ─────────────────────────────────────────
+
+    /// @brief Construct a network interface with injected dependencies.
+    /// @param id Unique interface identifier.
+    /// @param deps Injected platform and core dependencies.
+    /// @param kind Interface layer classification.
+    network_interface(core::interface_id id, interface_deps deps,
+                      interface_kind kind = interface_kind::ethernet_l2) noexcept;
+
+    network_interface(const network_interface&) = delete;
+    network_interface& operator=(const network_interface&) = delete;
+    network_interface(network_interface&&) = delete;
+    network_interface& operator=(network_interface&&) = delete;
+
+    // ── observers ────────────────────────────────────────────
+
+    /// @brief Return this interface's identifier.
+    [[nodiscard]] core::interface_id id() const noexcept;
+
+    /// @brief Return the interface layer classification.
+    [[nodiscard]] interface_kind kind() const noexcept;
+
+    /// @brief Return the hardware MAC address reported by the driver.
+    [[nodiscard]] mac_address mac() const noexcept;
+
+    /// @brief Return the interface MTU in payload bytes.
+    [[nodiscard]] uint16_t mtu() const noexcept;
+
+    /// @brief Return the last observed link state.
+    [[nodiscard]] bool link_up() const noexcept;
+
+    /// @brief Return the current IPv4 configuration.
+    [[nodiscard]] const ipv4_config& ipv4() const noexcept;
+
+    /// @brief Return cumulative interface statistics.
+    [[nodiscard]] const interface_stats& stats() const noexcept;
+
+    /// @brief Access the packet allocator associated with this interface.
+    [[nodiscard]] core::packet_allocator& allocator() noexcept;
+
+    // ── configuration ────────────────────────────────────────
+
+    /// @brief Update the interface's IPv4 configuration and publish an @ref
+    /// core::ipv4_address_event.
+    /// @return @ref core::error::ok or the error returned by @ref core::event_publisher::publish.
+    [[nodiscard]] core::error set_ipv4_config(const ipv4_config& cfg) noexcept;
+
+    // ── polling & transmission ───────────────────────────────
+
+    /// @brief Refresh link state from the driver and publish @ref core::link_state_event on change.
+    /// @return True if link state changed, false if unchanged, or error from event publication.
+    [[nodiscard]] core::result<bool> poll_link() noexcept;
+
+    /// @brief Poll the driver for one received frame into a freshly leased @ref core::packet_lease.
+    /// @return Owned packet lease containing the raw frame, @ref core::error::would_block if none
+    ///         is pending, or an error on pool exhaustion / I/O failure.
+    [[nodiscard]] core::result<core::packet_lease> poll_rx() noexcept;
+
+    /// @brief Transmit a frame held in @p pkt through the underlying driver.
+    /// @param pkt Owned packet buffer (released when the call returns).
+    /// @return @ref core::error::ok or driver error.
+    [[nodiscard]] core::error transmit(core::packet_lease pkt) noexcept;
+
+private:
+    core::interface_id m_id;
+    interface_kind m_kind;
+    pal::frame_driver& m_driver;
+    core::packet_allocator& m_pool;
+    core::event_publisher& m_events;
+    ipv4_config m_ipv4{};
+    interface_stats m_stats{};
+    bool m_link_up{false};
+};
+
+} // namespace charon::netif

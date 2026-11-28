@@ -1,0 +1,378 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Mrunmoy <mrunmoy@gmail.com>
+
+#include "charon/core/byte_order.hpp"
+#include "charon/core/checksum.hpp"
+#include "charon/core/error.hpp"
+#include "charon/core/event_bus.hpp"
+#include "charon/core/fixed_vector.hpp"
+#include "charon/core/object_pool.hpp"
+#include "charon/core/packet_buffer.hpp"
+#include "charon/core/result.hpp"
+#include "charon/core/ring_buffer.hpp"
+#include "charon/core/timer_scheduler.hpp"
+
+#include <gtest/gtest.h>
+
+#include <array>
+#include <cstdint>
+#include <limits>
+#include <utility>
+
+namespace
+{
+
+struct tracked_move_only
+{
+    int value{0};
+    int* live_count{nullptr};
+
+    tracked_move_only() noexcept = default;
+
+    tracked_move_only(const int v, int* const counter) noexcept
+        : value(v)
+        , live_count(counter)
+    {
+        if (live_count != nullptr)
+        {
+            ++(*live_count);
+        }
+    }
+
+    ~tracked_move_only() noexcept
+    {
+        if (live_count != nullptr)
+        {
+            --(*live_count);
+        }
+    }
+
+    tracked_move_only(const tracked_move_only&) = delete;
+    tracked_move_only& operator=(const tracked_move_only&) = delete;
+
+    tracked_move_only(tracked_move_only&& other) noexcept
+        : value(other.value)
+        , live_count(other.live_count)
+    {
+        other.live_count = nullptr;
+    }
+
+    tracked_move_only& operator=(tracked_move_only&& other) noexcept
+    {
+        if (this != &other)
+        {
+            if (live_count != nullptr)
+            {
+                --(*live_count);
+            }
+            value = other.value;
+            live_count = other.live_count;
+            other.live_count = nullptr;
+        }
+        return *this;
+    }
+};
+
+class recording_observer final : public charon::core::event_observer
+{
+public:
+    void on_event(const charon::core::network_event& event) noexcept override
+    {
+        ++m_count;
+        m_last = event;
+        if (m_republish_bus != nullptr && m_count == 1U)
+        {
+            m_last_publish_err =
+                m_republish_bus->publish(charon::core::link_state_event{9U, false});
+        }
+    }
+
+    size_t m_count{0};
+    charon::core::network_event m_last{};
+    charon::core::event_publisher* m_republish_bus{nullptr};
+    charon::core::error m_last_publish_err{charon::core::error::ok};
+};
+
+} // namespace
+
+// ── error & result ───────────────────────────────────────────
+
+TEST(core_result, holds_value_and_error)
+{
+    using charon::core::error;
+    using charon::core::result;
+
+    EXPECT_EQ(charon::core::to_string(error::ok), "ok");
+    EXPECT_EQ(charon::core::to_string(error::no_buffer), "no_buffer");
+
+    const result<int> ok_res{42};
+    EXPECT_TRUE(ok_res.has_value());
+    EXPECT_TRUE(static_cast<bool>(ok_res));
+    EXPECT_EQ(ok_res.err(), error::ok);
+    EXPECT_EQ(ok_res.value(), 42);
+    EXPECT_EQ(ok_res.value_or(0), 42);
+
+    const result<int> err_res{error::no_buffer};
+    EXPECT_FALSE(err_res.has_value());
+    EXPECT_EQ(err_res.err(), error::no_buffer);
+    EXPECT_EQ(err_res.value_or(99), 99);
+}
+
+TEST(core_result, supports_move_only_types_without_leaks)
+{
+    int live = 0;
+    {
+        charon::core::result<tracked_move_only> res{tracked_move_only{7, &live}};
+        ASSERT_TRUE(res.has_value());
+        EXPECT_EQ(live, 1);
+        tracked_move_only moved = std::move(res).value();
+        EXPECT_EQ(moved.value, 7);
+        EXPECT_EQ(live, 1);
+    }
+    EXPECT_EQ(live, 0);
+}
+
+// ── byte_order / reader / writer ─────────────────────────────
+
+TEST(core_byte_order, round_trip_and_bounds_check)
+{
+    std::array<uint8_t, 16> buf{};
+    charon::core::byte_writer writer(buf);
+
+    EXPECT_EQ(writer.write_u8(0xAAU), charon::core::error::ok);
+    EXPECT_EQ(writer.write_be16(0x1234U), charon::core::error::ok);
+    EXPECT_EQ(writer.write_be32(0x89ABCDEFU), charon::core::error::ok);
+    EXPECT_EQ(writer.write_be64(0x0102030405060708ULL), charon::core::error::ok);
+    EXPECT_EQ(writer.write_u8(0x55U), charon::core::error::ok);
+    EXPECT_EQ(writer.remaining(), 0U);
+    EXPECT_EQ(writer.write_u8(0x00U), charon::core::error::invalid_length);
+
+    charon::core::byte_reader reader(writer.written_span());
+    EXPECT_EQ(reader.read_u8().value(), 0xAAU);
+    EXPECT_EQ(reader.read_be16().value(), 0x1234U);
+    EXPECT_EQ(reader.read_be32().value(), 0x89ABCDEFU);
+    EXPECT_EQ(reader.read_be64().value(), 0x0102030405060708ULL);
+    EXPECT_EQ(reader.read_u8().value(), 0x55U);
+    EXPECT_EQ(reader.read_u8().err(), charon::core::error::invalid_length);
+}
+
+// ── RFC 1071 checksum ────────────────────────────────────────
+
+TEST(core_checksum, rfc1071_section3_worked_example_and_streaming)
+{
+    // RFC 1071 Section 3 example: 00 01 f2 03 f4 f5 f6 f7 -> sum 0xddf2, checksum ~0xddf2 = 0x220d
+    const std::array<uint8_t, 8> sample = {0x00U, 0x01U, 0xF2U, 0x03U, 0xF4U, 0xF5U, 0xF6U, 0xF7U};
+    EXPECT_EQ(charon::core::internet_checksum(sample), 0x220DU);
+
+    // Split across odd-length chunks: [3 bytes] + [2 bytes] + [3 bytes]
+    charon::core::checksum_accumulator acc;
+    acc.add_bytes(std::span<const uint8_t>(sample.data(), 3U));
+    acc.add_bytes(std::span<const uint8_t>(sample.data() + 3U, 2U));
+    acc.add_bytes(std::span<const uint8_t>(sample.data() + 5U, 3U));
+    EXPECT_EQ(acc.finalize(), 0x220DU);
+
+    // Verify with checksum appended
+    std::array<uint8_t, 10> with_cksum{};
+    for (size_t i = 0U; i < sample.size(); ++i)
+    {
+        with_cksum[i] = sample[i];
+    }
+    charon::core::store_be16(with_cksum.data() + 8U, 0x220DU);
+    EXPECT_TRUE(charon::core::verify_checksum(with_cksum));
+    with_cksum[2] ^= 0x01U;
+    EXPECT_FALSE(charon::core::verify_checksum(with_cksum));
+}
+
+TEST(core_checksum, odd_length_buffer)
+{
+    const std::array<uint8_t, 3> odd = {0x12U, 0x34U, 0x56U};
+    // Words: 0x1234 + 0x5600 = 0x6834 -> ~0x6834 = 0x97CB
+    EXPECT_EQ(charon::core::internet_checksum(odd), 0x97CBU);
+}
+
+// ── ring_buffer ──────────────────────────────────────────────
+
+TEST(core_ring_buffer, fifo_wraparound_and_exhaustion)
+{
+    int live = 0;
+    {
+        charon::core::ring_buffer<tracked_move_only, 4U> rb;
+        EXPECT_TRUE(rb.empty());
+        EXPECT_EQ(rb.emplace(1, &live), charon::core::error::ok);
+        EXPECT_EQ(rb.emplace(2, &live), charon::core::error::ok);
+        EXPECT_EQ(rb.emplace(3, &live), charon::core::error::ok);
+        EXPECT_EQ(rb.emplace(4, &live), charon::core::error::ok);
+        EXPECT_TRUE(rb.full());
+        EXPECT_EQ(rb.emplace(5, &live), charon::core::error::queue_full);
+        EXPECT_EQ(live, 4);
+
+        tracked_move_only out;
+        ASSERT_TRUE(rb.pop(out));
+        EXPECT_EQ(out.value, 1);
+        ASSERT_TRUE(rb.pop(out));
+        EXPECT_EQ(out.value, 2);
+
+        EXPECT_EQ(rb.emplace(5, &live), charon::core::error::ok);
+        EXPECT_EQ(rb.emplace(6, &live), charon::core::error::ok);
+        EXPECT_EQ(rb.size(), 4U);
+
+        ASSERT_TRUE(rb.pop(out));
+        EXPECT_EQ(out.value, 3);
+    }
+    EXPECT_EQ(live, 0);
+}
+
+// ── fixed_vector ─────────────────────────────────────────────
+
+TEST(core_fixed_vector, push_erase_swap_and_capacity)
+{
+    charon::core::fixed_vector<int, 3U> vec;
+    EXPECT_EQ(vec.push_back(10), charon::core::error::ok);
+    EXPECT_EQ(vec.push_back(20), charon::core::error::ok);
+    EXPECT_EQ(vec.push_back(30), charon::core::error::ok);
+    EXPECT_EQ(vec.push_back(40), charon::core::error::table_full);
+
+    EXPECT_EQ(vec.erase_swap(0U), charon::core::error::ok);
+    EXPECT_EQ(vec.size(), 2U);
+    EXPECT_EQ(vec[0], 30);
+    EXPECT_EQ(vec[1], 20);
+    EXPECT_EQ(vec.erase_swap(5U), charon::core::error::invalid_argument);
+}
+
+// ── object_pool ──────────────────────────────────────────────
+
+TEST(core_object_pool, lease_exhaustion_and_raii_return)
+{
+    int live = 0;
+    charon::core::object_pool<tracked_move_only, 2U> pool;
+    EXPECT_EQ(pool.available(), 2U);
+
+    {
+        auto l1 = pool.acquire(100, &live);
+        auto l2 = pool.acquire(200, &live);
+        ASSERT_TRUE(l1.has_value());
+        ASSERT_TRUE(l2.has_value());
+        EXPECT_EQ(pool.available(), 0U);
+        EXPECT_EQ(live, 2);
+
+        auto l3 = pool.acquire(300, &live);
+        EXPECT_FALSE(l3.has_value());
+        EXPECT_EQ(l3.err(), charon::core::error::no_buffer);
+    }
+
+    EXPECT_EQ(pool.available(), 2U);
+    EXPECT_EQ(live, 0);
+}
+
+// ── packet_buffer & packet_pool ──────────────────────────────
+
+TEST(core_packet_buffer, headroom_prepend_pull_alignment_and_exhaustion)
+{
+    charon::core::packet_pool<256U, 2U, 64U> pool;
+
+    auto p1_res = pool.acquire(64U);
+    auto p2_res = pool.acquire(64U);
+    ASSERT_TRUE(p1_res.has_value());
+    ASSERT_TRUE(p2_res.has_value());
+    EXPECT_EQ(pool.available(), 0U);
+    EXPECT_EQ(pool.acquire(64U).err(), charon::core::error::no_buffer);
+
+    charon::core::packet_lease pkt = std::move(p1_res.value());
+    // Verify 64-byte alignment of backing storage.
+    const auto base_addr = reinterpret_cast<uintptr_t>(pkt->data().data() - pkt->headroom());
+    EXPECT_EQ(base_addr % 64U, 0U);
+
+    const std::array<uint8_t, 4> payload = {0xDE, 0xAD, 0xBE, 0xEF};
+    EXPECT_EQ(pkt->append_bytes(payload), charon::core::error::ok);
+    EXPECT_EQ(pkt->length(), 4U);
+
+    auto hdr = pkt->prepend(2U);
+    ASSERT_TRUE(hdr.has_value());
+    hdr.value()[0] = 0x11U;
+    hdr.value()[1] = 0x22U;
+    EXPECT_EQ(pkt->length(), 6U);
+    EXPECT_EQ(pkt->data()[0], 0x11U);
+    EXPECT_EQ(pkt->data()[2], 0xDEU);
+
+    EXPECT_EQ(pkt->pull(2U), charon::core::error::ok);
+    EXPECT_EQ(pkt->length(), 4U);
+    EXPECT_EQ(pkt->data()[0], 0xDEU);
+    EXPECT_EQ(pkt->pull(10U), charon::core::error::invalid_length);
+
+    pkt.reset();
+    EXPECT_EQ(pool.available(), 1U);
+}
+
+// ── event_bus ────────────────────────────────────────────────
+
+TEST(core_event_bus, non_recursive_dispatch_and_overflow)
+{
+    charon::core::event_bus<2U, 4U> bus;
+    recording_observer obs1;
+    recording_observer obs2;
+    obs1.m_republish_bus = &bus;
+
+    auto h1 = bus.subscribe(obs1);
+    auto h2 = bus.subscribe(obs2);
+    ASSERT_TRUE(h1.has_value());
+    ASSERT_TRUE(h2.has_value());
+    EXPECT_EQ(bus.subscribe(obs1).err(), charon::core::error::table_full);
+
+    EXPECT_EQ(bus.publish(charon::core::link_state_event{1U, true}), charon::core::error::ok);
+    // obs1 republishes a second event during dispatch; both are delivered without recursion.
+    const size_t dispatched = bus.dispatch();
+    EXPECT_EQ(dispatched, 2U);
+    EXPECT_EQ(obs1.m_count, 2U);
+    EXPECT_EQ(obs2.m_count, 2U);
+
+    EXPECT_EQ(bus.unsubscribe(h2.value()), charon::core::error::ok);
+    EXPECT_EQ(bus.unsubscribe(h2.value()), charon::core::error::not_found);
+
+    // Fill queue to test overflow accounting.
+    for (size_t i = 0U; i < 4U; ++i)
+    {
+        EXPECT_EQ(bus.publish(charon::core::link_state_event{1U, true}), charon::core::error::ok);
+    }
+    EXPECT_EQ(bus.publish(charon::core::link_state_event{1U, true}),
+              charon::core::error::queue_full);
+    EXPECT_EQ(bus.dropped_events(), 1U);
+}
+
+// ── timer_scheduler ──────────────────────────────────────────
+
+TEST(core_timer_scheduler, oneshot_periodic_cancel_and_wraparound)
+{
+    charon::core::timer_scheduler<2U> sched;
+    int oneshot_hits = 0;
+    int periodic_hits = 0;
+
+    auto inc = [](void* const ctx, const charon::core::timestamp_ms /*now*/) noexcept
+    { ++(*static_cast<int*>(ctx)); };
+
+    const charon::core::timestamp_ms near_max = std::numeric_limits<uint64_t>::max() - 10ULL;
+    auto h1 = sched.schedule_once(near_max, 20U, inc, &oneshot_hits);
+    auto h2 = sched.schedule_periodic(near_max, 15U, inc, &periodic_hits);
+    ASSERT_TRUE(h1.has_value());
+    ASSERT_TRUE(h2.has_value());
+    EXPECT_EQ(sched.schedule_once(near_max, 5U, inc, &oneshot_hits).err(),
+              charon::core::error::timer_full);
+
+    // Advance across uint64_t wraparound: near_max + 15 == 4
+    EXPECT_EQ(sched.service(near_max + 10ULL), 0U);
+    EXPECT_EQ(sched.service(near_max + 15ULL), 1U);
+    EXPECT_EQ(periodic_hits, 1);
+    EXPECT_EQ(oneshot_hits, 0);
+
+    // Advance to near_max + 20: oneshot fires and frees its slot.
+    EXPECT_EQ(sched.service(near_max + 20ULL), 1U);
+    EXPECT_EQ(oneshot_hits, 1);
+    EXPECT_EQ(sched.active_count(), 1U);
+
+    // Stale handle cancel fails even if slot is reused.
+    auto h3 = sched.schedule_once(near_max + 20ULL, 100U, inc, &oneshot_hits);
+    ASSERT_TRUE(h3.has_value());
+    EXPECT_EQ(sched.cancel(h1.value()), charon::core::error::not_found);
+    EXPECT_EQ(sched.cancel(h2.value()), charon::core::error::ok);
+    EXPECT_EQ(sched.cancel(h3.value()), charon::core::error::ok);
+    EXPECT_EQ(sched.active_count(), 0U);
+}
