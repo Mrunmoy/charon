@@ -32,6 +32,10 @@ inline constexpr size_t k_ra_min_size = 16U;
 /// @brief Minimum NDP Neighbor Solicitation / Advertisement size (RFC 4861 Sections 4.3-4.4).
 inline constexpr size_t k_ns_na_min_size = 24U;
 
+/// @brief Size of a link-layer address NDP option (SLLAO / TLLAO) in bytes (RFC 4861
+/// Section 4.6.1).
+inline constexpr size_t k_lla_option_size = 8U;
+
 /// @brief Required IPv6 Hop Limit for all NDP messages (RFC 4861).
 inline constexpr uint8_t k_ndp_hop_limit = 255U;
 
@@ -59,14 +63,15 @@ enum class ndp_option_type : uint8_t
     mtu = 5U                     ///< MTU Option.
 };
 
-/// @brief NA flags mask constants (RFC 4861 Section 4.4).
-inline constexpr uint32_t k_na_flag_router = 0x80000000U;
-inline constexpr uint32_t k_na_flag_solicited = 0x40000000U;
-inline constexpr uint32_t k_na_flag_override = 0x20000000U;
+inline constexpr uint32_t k_na_flag_router = 0x80000000U; ///< NA Router (R) flag (RFC 4861 §4.4).
+inline constexpr uint32_t k_na_flag_solicited =
+    0x40000000U; ///< NA Solicited (S) flag (RFC 4861 §4.4).
+inline constexpr uint32_t k_na_flag_override =
+    0x20000000U; ///< NA Override (O) flag (RFC 4861 §4.4).
 
-/// @brief Prefix Information Option flag bits (RFC 4861 Section 4.6.2).
-inline constexpr uint8_t k_pio_flag_on_link = 0x80U;
-inline constexpr uint8_t k_pio_flag_autonomous = 0x40U;
+inline constexpr uint8_t k_pio_flag_on_link = 0x80U; ///< PIO On-link (L) flag (RFC 4861 §4.6.2).
+inline constexpr uint8_t k_pio_flag_autonomous =
+    0x40U; ///< PIO Autonomous (A) flag (RFC 4861 §4.6.2).
 
 /// @brief Decoded 4-byte ICMPv6 common header.
 struct header

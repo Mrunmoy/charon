@@ -93,14 +93,14 @@ core::result<ndp_options> parse_ndp_options(const std::span<const uint8_t> opts)
         }
 
         if (opt_type == static_cast<uint8_t>(ndp_option_type::source_link_layer_addr) &&
-            opt_bytes == 8U)
+            opt_bytes == k_lla_option_size)
         {
             std::copy_n(opts.begin() + static_cast<std::ptrdiff_t>(pos + 2U), 6,
                         out.sllao.octets.begin());
             out.has_sllao = true;
         }
         else if (opt_type == static_cast<uint8_t>(ndp_option_type::target_link_layer_addr) &&
-                 opt_bytes == 8U)
+                 opt_bytes == k_lla_option_size)
         {
             std::copy_n(opts.begin() + static_cast<std::ptrdiff_t>(pos + 2U), 6,
                         out.tllao.octets.begin());
@@ -121,7 +121,8 @@ core::result<ndp_options> parse_ndp_options(const std::span<const uint8_t> opts)
             out.prefix_info = pio;
             out.has_prefix_info = true;
         }
-        else if (opt_type == static_cast<uint8_t>(ndp_option_type::mtu) && opt_bytes == 8U)
+        else if (opt_type == static_cast<uint8_t>(ndp_option_type::mtu) &&
+                 opt_bytes == k_lla_option_size)
         {
             out.mtu = core::load_be32(opts.subspan(pos + 4U, 4U).first<4U>());
             out.has_mtu = true;
@@ -141,7 +142,7 @@ core::error write_lla_option(const ndp_option_type type, const netif::mac_addres
     {
         return core::error::invalid_argument;
     }
-    if (out.size() < 8U)
+    if (out.size() < k_lla_option_size)
     {
         return core::error::invalid_length;
     }

@@ -134,7 +134,8 @@ core::error icmpv6_layer::send_router_solicitation(netif::network_interface& nif
     }
 
     // RS (8B) + SLLAO (8B) = 16 bytes.
-    core::result<std::span<uint8_t>> body = lease.value()->append(k_rs_min_size + 8U);
+    core::result<std::span<uint8_t>> body =
+        lease.value()->append(k_rs_min_size + k_lla_option_size);
     if (!body)
     {
         return body.err();
@@ -143,8 +144,8 @@ core::error icmpv6_layer::send_router_solicitation(netif::network_interface& nif
     std::span<uint8_t> out = body.value();
     std::fill(out.begin(), out.end(), 0U);
     out[0] = static_cast<uint8_t>(message_type::router_solicitation);
-    const core::error opt_err =
-        write_lla_option(ndp_option_type::source_link_layer_addr, nif.mac(), out.subspan(8U, 8U));
+    const core::error opt_err = write_lla_option(ndp_option_type::source_link_layer_addr, nif.mac(),
+                                                 out.subspan(k_rs_min_size, k_lla_option_size));
     if (opt_err != core::error::ok)
     {
         return opt_err;
@@ -165,6 +166,7 @@ core::error icmpv6_layer::send_router_solicitation(netif::network_interface& nif
 core::error icmpv6_layer::service(netif::network_interface& nif) noexcept
 {
     const core::timestamp_ms now_ms = m_clock.now_ms();
+    core::error first_err = core::error::ok;
 
     // Expire stale Neighbor Cache entries for this interface.
     for (cache_entry& entry : m_cache)
@@ -176,9 +178,32 @@ core::error icmpv6_layer::service(netif::network_interface& nif) noexcept
         }
     }
 
+    // Retransmit or expire pending Neighbor Solicitations (RFC 4861 MAX_MULTICAST_SOLICIT).
+    for (pending_entry& p : m_pending)
+    {
+        if (!p.occupied || p.if_id != nif.id() || !core::time_reached(now_ms, p.next_retransmit_ms))
+        {
+            continue;
+        }
+        if (p.solicits_sent >= m_config.max_multicast_solicit)
+        {
+            p.packet.reset();
+            p.occupied = false;
+            ++m_stats.pending_expired;
+            continue;
+        }
+        ++p.solicits_sent;
+        p.next_retransmit_ms = now_ms + static_cast<core::timestamp_ms>(m_config.retrans_timer_ms);
+        const core::error ns_err = send_ns(nif, p.next_hop, false);
+        if (ns_err != core::error::ok && first_err == core::error::ok)
+        {
+            first_err = ns_err;
+        }
+    }
+
     if (nif.id() != m_slaac_if)
     {
-        return core::error::ok;
+        return first_err;
     }
 
     if (m_state == slaac_state::probing_link_local && core::time_reached(now_ms, m_dad_deadline_ms))
@@ -195,7 +220,8 @@ core::error icmpv6_layer::service(netif::network_interface& nif) noexcept
         {
             m_observer->on_slaac_address_ready(nif.id(), cfg.link_local);
         }
-        return send_router_solicitation(nif);
+        const core::error rs_err = send_router_solicitation(nif);
+        return (first_err != core::error::ok) ? first_err : rs_err;
     }
 
     if (m_state == slaac_state::probing_global && core::time_reached(now_ms, m_dad_deadline_ms))
@@ -212,10 +238,9 @@ core::error icmpv6_layer::service(netif::network_interface& nif) noexcept
         {
             m_observer->on_slaac_address_ready(nif.id(), cfg.global);
         }
-        return core::error::ok;
     }
 
-    return core::error::ok;
+    return first_err;
 }
 
 // ── ipv6::neighbor_resolver interface ────────────────────────
@@ -244,6 +269,8 @@ core::error icmpv6_layer::resolve_or_queue(netif::network_interface& nif,
                                            const netif::ipv6_address& next_hop,
                                            core::packet_lease ipv6_packet) noexcept
 {
+    const bool already_pending = has_pending_entry(nif.id(), next_hop);
+
     pending_entry* slot = nullptr;
     for (pending_entry& entry : m_pending)
     {
@@ -258,10 +285,18 @@ core::error icmpv6_layer::resolve_or_queue(netif::network_interface& nif,
         return core::error::queue_full;
     }
 
+    const core::timestamp_ms now_ms = m_clock.now_ms();
     slot->occupied = true;
     slot->if_id = nif.id();
     slot->next_hop = next_hop;
     slot->packet = std::move(ipv6_packet);
+    slot->solicits_sent = 1U;
+    slot->next_retransmit_ms = now_ms + static_cast<core::timestamp_ms>(m_config.retrans_timer_ms);
+
+    if (already_pending)
+    {
+        return core::error::ok;
+    }
 
     const core::error ns_err = send_ns(nif, next_hop, false);
     if (ns_err != core::error::ok)
@@ -437,8 +472,10 @@ core::error icmpv6_layer::handle_ns(netif::network_interface& nif, const ipv6::h
         return opts.err();
     }
 
-    // RFC 4861 Section 7.1.1: If IP source is ::, SLLAO MUST NOT be included.
-    if (hdr.src.is_unspecified() && opts.value().has_sllao)
+    // RFC 4861 Section 7.1.1: If IP source is ::, SLLAO MUST NOT be included and destination MUST
+    // be a solicited-node multicast address.
+    if (hdr.src.is_unspecified() &&
+        (opts.value().has_sllao || !hdr.dst.is_solicited_node_multicast()))
     {
         ++m_stats.rx_malformed;
         return core::error::malformed_packet;
@@ -446,23 +483,30 @@ core::error icmpv6_layer::handle_ns(netif::network_interface& nif, const ipv6::h
 
     ++m_stats.rx_ns;
 
+    const netif::ipv6_config& cfg = nif.ipv6();
+    const bool target_is_tentative =
+        (!cfg.link_local_valid && !cfg.link_local.is_unspecified() && target == cfg.link_local) ||
+        (!cfg.global_valid && !cfg.global.is_unspecified() && target == cfg.global);
+
+    // RFC 4862 Section 5.4.3: An NS targeting a tentative address indicates a duplicate ONLY when
+    // IP source is ::; unicast-sourced NS for a tentative address MUST be silently discarded.
+    if (target_is_tentative)
+    {
+        if (hdr.src.is_unspecified())
+        {
+            return handle_dad_conflict(nif, target);
+        }
+        return core::error::ok;
+    }
+
     // Learn sender's link-layer address when source is unicast and SLLAO is present.
     if (!hdr.src.is_unspecified() && opts.value().has_sllao)
     {
-        const core::error upd_err = update_cache_and_flush(nif, hdr.src, opts.value().sllao);
+        const core::error upd_err = update_cache_and_flush(nif, hdr.src, opts.value().sllao, true);
         if (upd_err != core::error::ok)
         {
             return upd_err;
         }
-    }
-
-    const netif::ipv6_config& cfg = nif.ipv6();
-
-    // Check DAD conflict on tentative addresses (RFC 4862 Section 5.4.3).
-    if ((!cfg.link_local_valid && !cfg.link_local.is_unspecified() && target == cfg.link_local) ||
-        (!cfg.global_valid && !cfg.global.is_unspecified() && target == cfg.global))
-    {
-        return handle_dad_conflict(nif, target);
     }
 
     // Reply with NA if target matches one of our valid addresses.
@@ -487,6 +531,7 @@ core::error icmpv6_layer::handle_na(netif::network_interface& nif, const ipv6::h
 {
     const uint32_t flags = core::load_be32(msg.subspan<4U, 4U>());
     const bool solicited = (flags & k_na_flag_solicited) != 0U;
+    const bool override_flag = (flags & k_na_flag_override) != 0U;
 
     netif::ipv6_address target{};
     std::copy_n(msg.begin() + 8, 16, target.octets.begin());
@@ -514,9 +559,11 @@ core::error icmpv6_layer::handle_na(netif::network_interface& nif, const ipv6::h
         return handle_dad_conflict(nif, target);
     }
 
-    if (opts.value().has_tllao)
+    // RFC 4861 Section 7.2.5: Ignore NA if no Neighbor Cache entry or pending resolution exists.
+    if (opts.value().has_tllao &&
+        (has_cache_entry(nif.id(), target) || has_pending_entry(nif.id(), target)))
     {
-        return update_cache_and_flush(nif, target, opts.value().tllao);
+        return update_cache_and_flush(nif, target, opts.value().tllao, override_flag);
     }
 
     return core::error::ok;
@@ -536,7 +583,7 @@ core::error icmpv6_layer::handle_ra(netif::network_interface& nif, const ipv6::h
 
     if (opts.value().has_sllao)
     {
-        const core::error upd_err = update_cache_and_flush(nif, hdr.src, opts.value().sllao);
+        const core::error upd_err = update_cache_and_flush(nif, hdr.src, opts.value().sllao, true);
         if (upd_err != core::error::ok)
         {
             return upd_err;
@@ -547,7 +594,16 @@ core::error icmpv6_layer::handle_ra(netif::network_interface& nif, const ipv6::h
     netif::ipv6_config cfg = nif.ipv6();
     bool cfg_changed = false;
 
-    if (router_lifetime > 0U && cfg.gateway != hdr.src)
+    // RFC 4861 Section 6.3.4: Router Lifetime == 0 removes this router as default gateway.
+    if (router_lifetime == 0U)
+    {
+        if (cfg.gateway == hdr.src)
+        {
+            cfg.gateway = netif::ipv6_address::unspecified();
+            cfg_changed = true;
+        }
+    }
+    else if (cfg.gateway != hdr.src)
     {
         cfg.gateway = hdr.src;
         cfg_changed = true;
@@ -623,7 +679,7 @@ core::error icmpv6_layer::send_ns(netif::network_interface& nif, const netif::ip
     }
 
     // RFC 4861 Section 4.3: DAD NS (src == ::) MUST NOT include SLLAO.
-    const size_t msg_len = dad_probe ? k_ns_na_min_size : (k_ns_na_min_size + 8U);
+    const size_t msg_len = dad_probe ? k_ns_na_min_size : (k_ns_na_min_size + k_lla_option_size);
     core::result<std::span<uint8_t>> body = lease.value()->append(msg_len);
     if (!body)
     {
@@ -637,8 +693,9 @@ core::error icmpv6_layer::send_ns(netif::network_interface& nif, const netif::ip
 
     if (!dad_probe)
     {
-        const core::error opt_err = write_lla_option(ndp_option_type::source_link_layer_addr,
-                                                     nif.mac(), out.subspan(k_ns_na_min_size, 8U));
+        const core::error opt_err =
+            write_lla_option(ndp_option_type::source_link_layer_addr, nif.mac(),
+                             out.subspan(k_ns_na_min_size, k_lla_option_size));
         if (opt_err != core::error::ok)
         {
             return opt_err;
@@ -673,7 +730,8 @@ core::error icmpv6_layer::send_na(netif::network_interface& nif, const netif::ip
     }
 
     // NA (24B) + TLLAO (8B) = 32 bytes.
-    core::result<std::span<uint8_t>> body = lease.value()->append(k_ns_na_min_size + 8U);
+    core::result<std::span<uint8_t>> body =
+        lease.value()->append(k_ns_na_min_size + k_lla_option_size);
     if (!body)
     {
         return body.err();
@@ -687,7 +745,7 @@ core::error icmpv6_layer::send_na(netif::network_interface& nif, const netif::ip
     std::copy_n(target.octets.begin(), 16, out.begin() + 8);
 
     const core::error opt_err = write_lla_option(ndp_option_type::target_link_layer_addr, nif.mac(),
-                                                 out.subspan(k_ns_na_min_size, 8U));
+                                                 out.subspan(k_ns_na_min_size, k_lla_option_size));
     if (opt_err != core::error::ok)
     {
         return opt_err;
@@ -706,7 +764,8 @@ core::error icmpv6_layer::send_na(netif::network_interface& nif, const netif::ip
 
 core::error icmpv6_layer::update_cache_and_flush(netif::network_interface& nif,
                                                  const netif::ipv6_address& addr,
-                                                 const netif::mac_address mac) noexcept
+                                                 const netif::mac_address mac,
+                                                 const bool allow_override) noexcept
 {
     const core::timestamp_ms now_ms = m_clock.now_ms();
     const core::timestamp_ms expires =
@@ -714,7 +773,7 @@ core::error icmpv6_layer::update_cache_and_flush(netif::network_interface& nif,
 
     cache_entry* target_slot = nullptr;
     cache_entry* free_slot = nullptr;
-    cache_entry* lru_slot = &m_cache[0];
+    cache_entry* lru_slot = nullptr;
 
     for (cache_entry& entry : m_cache)
     {
@@ -727,27 +786,30 @@ core::error icmpv6_layer::update_cache_and_flush(netif::network_interface& nif,
         {
             free_slot = &entry;
         }
-        if (entry.occupied && core::time_reached(lru_slot->last_used_ms, entry.last_used_ms))
-        {
-            // Keep lru_slot pointing to oldest entry.
-        }
-        else if (entry.occupied)
+        if (entry.occupied && (lru_slot == nullptr ||
+                               !core::time_reached(entry.last_used_ms, lru_slot->last_used_ms)))
         {
             lru_slot = &entry;
         }
     }
 
-    if (target_slot == nullptr)
+    const bool is_existing = (target_slot != nullptr);
+    if (!is_existing)
     {
         target_slot = (free_slot != nullptr) ? free_slot : lru_slot;
     }
 
-    target_slot->occupied = true;
-    target_slot->if_id = nif.id();
-    target_slot->addr = addr;
-    target_slot->mac = mac;
-    target_slot->expires_ms = expires;
-    target_slot->last_used_ms = now_ms;
+    if (!is_existing || allow_override)
+    {
+        target_slot->occupied = true;
+        target_slot->if_id = nif.id();
+        target_slot->addr = addr;
+        target_slot->mac = mac;
+        target_slot->expires_ms = expires;
+        target_slot->last_used_ms = now_ms;
+    }
+
+    const netif::mac_address resolved_mac = target_slot->mac;
 
     // Flush any queued IPv6 packets waiting on this neighbor.
     core::error first_err = core::error::ok;
@@ -758,7 +820,7 @@ core::error icmpv6_layer::update_cache_and_flush(netif::network_interface& nif,
             core::packet_lease pkt = std::move(p.packet);
             p.occupied = false;
             const core::error tx_err =
-                m_eth.transmit(nif, {mac, eth::ethertype::ipv6}, std::move(pkt));
+                m_eth.transmit(nif, {resolved_mac, eth::ethertype::ipv6}, std::move(pkt));
             if (tx_err != core::error::ok && first_err == core::error::ok)
             {
                 first_err = tx_err;
@@ -768,12 +830,35 @@ core::error icmpv6_layer::update_cache_and_flush(netif::network_interface& nif,
     return first_err;
 }
 
+bool icmpv6_layer::has_cache_entry(const core::interface_id if_id,
+                                   const netif::ipv6_address& addr) const noexcept
+{
+    for (const cache_entry& entry : m_cache)
+    {
+        if (entry.occupied && entry.if_id == if_id && entry.addr == addr)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool icmpv6_layer::has_pending_entry(const core::interface_id if_id,
+                                     const netif::ipv6_address& addr) const noexcept
+{
+    for (const pending_entry& entry : m_pending)
+    {
+        if (entry.occupied && entry.if_id == if_id && entry.next_hop == addr)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 core::error icmpv6_layer::handle_dad_conflict(netif::network_interface& nif,
                                               const netif::ipv6_address& target) noexcept
 {
-    ++m_stats.dad_conflicts;
-    m_state = slaac_state::conflict;
-
     netif::ipv6_config cfg = nif.ipv6();
     if (cfg.link_local == target)
     {
@@ -785,12 +870,23 @@ core::error icmpv6_layer::handle_dad_conflict(netif::network_interface& nif,
         cfg.global = netif::ipv6_address::unspecified();
         cfg.global_valid = false;
     }
+
     const core::error cfg_err = nif.set_ipv6_config(cfg);
+    if (cfg_err != core::error::ok)
+    {
+        return cfg_err;
+    }
+
+    ++m_stats.dad_conflicts;
+    if (nif.id() == m_slaac_if)
+    {
+        m_state = slaac_state::conflict;
+    }
     if (m_observer != nullptr)
     {
         m_observer->on_dad_conflict(nif.id(), target);
     }
-    return cfg_err;
+    return core::error::ok;
 }
 
 } // namespace charon::icmpv6

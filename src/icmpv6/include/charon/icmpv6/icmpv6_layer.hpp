@@ -76,11 +76,13 @@ struct icmpv6_deps
     icmpv6_observer* observer{nullptr}; ///< Optional observer for echo and SLAAC events.
 };
 
-/// @brief Tuning parameters for Neighbor Cache and DAD timers.
+/// @brief Tuning parameters for Neighbor Cache, NS retransmission, and DAD timers.
 struct icmpv6_config
 {
     uint32_t reachable_time_ms{30000U}; ///< RFC 4861 base reachable time (ms).
     uint32_t dad_wait_ms{1000U};        ///< RFC 4862 RetransTimer wait per DAD probe (ms).
+    uint32_t retrans_timer_ms{1000U};   ///< RFC 4861 RetransTimer for NS retries (ms).
+    uint8_t max_multicast_solicit{3U};  ///< RFC 4861 MAX_MULTICAST_SOLICIT attempts before drop.
 };
 
 /// @brief Cumulative ICMPv6 / NDP / SLAAC statistics.
@@ -97,6 +99,7 @@ struct icmpv6_stats
     uint32_t tx_na{0};            ///< Neighbor Advertisements transmitted.
     uint32_t tx_rs{0};            ///< Router Solicitations transmitted.
     uint32_t dad_conflicts{0};    ///< Duplicate Address Detection conflicts detected.
+    uint32_t pending_expired{0};  ///< Pending TX packets dropped after NS retry exhaustion.
     uint32_t rx_bad_checksum{0};  ///< Messages dropped due to invalid checksum.
     uint32_t rx_malformed{0};     ///< Messages dropped due to bad hop limit, code, or length.
 };
@@ -206,33 +209,55 @@ private:
         core::interface_id if_id{0};
         netif::ipv6_address next_hop{};
         core::packet_lease packet{};
+        core::timestamp_ms next_retransmit_ms{0};
+        uint8_t solicits_sent{0};
     };
 
-    // ── helpers ──────────────────────────────────────────────
+    // ── message handlers ─────────────────────────────────────
 
+    /// @brief Respond to a validated inbound ICMPv6 Echo Request.
     [[nodiscard]] core::error handle_echo_request(netif::network_interface& nif,
                                                   const ipv6::header& hdr,
                                                   std::span<const uint8_t> msg) noexcept;
 
+    /// @brief Process a validated inbound Neighbor Solicitation (RFC 4861 §7.2.3 / RFC 4862 §5.4).
     [[nodiscard]] core::error handle_ns(netif::network_interface& nif, const ipv6::header& hdr,
                                         std::span<const uint8_t> msg) noexcept;
 
+    /// @brief Process a validated inbound Neighbor Advertisement (RFC 4861 §7.2.5).
     [[nodiscard]] core::error handle_na(netif::network_interface& nif, const ipv6::header& hdr,
                                         std::span<const uint8_t> msg) noexcept;
 
+    /// @brief Process a validated inbound Router Advertisement (RFC 4861 §6.3.4 / RFC 4862 §5.5).
     [[nodiscard]] core::error handle_ra(netif::network_interface& nif, const ipv6::header& hdr,
                                         std::span<const uint8_t> msg) noexcept;
 
+    // ── TX helpers ───────────────────────────────────────────
+
+    /// @brief Transmit a Neighbor Solicitation (address resolution or DAD probe).
     [[nodiscard]] core::error send_ns(netif::network_interface& nif,
                                       const netif::ipv6_address& target, bool dad_probe) noexcept;
 
+    /// @brief Transmit a Neighbor Advertisement with TLLAO.
     [[nodiscard]] core::error send_na(netif::network_interface& nif, const netif::ipv6_address& dst,
                                       const netif::ipv6_address& target, bool solicited) noexcept;
 
+    /// @brief Insert or update a Neighbor Cache entry (evicting LRU when full) and flush pending
+    ///        packets.
     [[nodiscard]] core::error update_cache_and_flush(netif::network_interface& nif,
                                                      const netif::ipv6_address& addr,
-                                                     netif::mac_address mac) noexcept;
+                                                     netif::mac_address mac,
+                                                     bool allow_override) noexcept;
 
+    /// @brief Return true if a Neighbor Cache entry exists for @p addr on @p if_id.
+    [[nodiscard]] bool has_cache_entry(core::interface_id if_id,
+                                       const netif::ipv6_address& addr) const noexcept;
+
+    /// @brief Return true if any pending TX packet is awaiting resolution of @p addr on @p if_id.
+    [[nodiscard]] bool has_pending_entry(core::interface_id if_id,
+                                         const netif::ipv6_address& addr) const noexcept;
+
+    /// @brief Clear a conflicting tentative address and notify the observer.
     [[nodiscard]] core::error handle_dad_conflict(netif::network_interface& nif,
                                                   const netif::ipv6_address& target) noexcept;
 

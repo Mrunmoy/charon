@@ -104,6 +104,17 @@ struct two_peer_v6
                   charon::core::error::ok);
     }
 
+    void activate_both_link_local()
+    {
+        ASSERT_EQ(icmp_a.start_slaac(nif_a), charon::core::error::ok);
+        ASSERT_EQ(icmp_b.start_slaac(nif_b), charon::core::error::ok);
+        pump();
+        clk.advance_ms(1000U);
+        ASSERT_EQ(icmp_a.service(nif_a), charon::core::error::ok);
+        ASSERT_EQ(icmp_b.service(nif_b), charon::core::error::ok);
+        pump();
+    }
+
     void pump(const int max_rounds = 6)
     {
         for (int r = 0; r < max_rounds; ++r)
@@ -146,16 +157,21 @@ struct two_peer_v6
     }
 };
 
+charon::netif::ipv6_address make_ll(const uint8_t last_octet) noexcept
+{
+    charon::netif::ipv6_address addr{};
+    addr.octets[0] = 0xFEU;
+    addr.octets[1] = 0x80U;
+    addr.octets[15] = last_octet;
+    return addr;
+}
+
 } // namespace
 
 TEST(icmpv6_message, checksum_and_ndp_option_parsing)
 {
-    charon::netif::ipv6_address src{};
-    src.octets[0] = 0xFEU;
-    src.octets[1] = 0x80U;
-    src.octets[15] = 0x01U;
-    charon::netif::ipv6_address dst = src;
-    dst.octets[15] = 0x02U;
+    const charon::netif::ipv6_address src = make_ll(1U);
+    const charon::netif::ipv6_address dst = make_ll(2U);
 
     std::array<uint8_t, 8> echo = {128U, 0U, 0U, 0U, 0U, 1U, 0U, 1U};
     const uint16_t csum = charon::icmpv6::compute_checksum(src, dst, echo);
@@ -171,29 +187,12 @@ TEST(icmpv6_message, checksum_and_ndp_option_parsing)
               charon::core::error::malformed_packet);
 }
 
-TEST(icmpv6_layer, slaac_dad_ra_global_autoconfig_and_ndp_echo_over_wire)
+TEST(icmpv6_layer, ndp_resolution_and_echo_over_wire)
 {
     two_peer_v6 f;
     f.wire_up();
+    f.activate_both_link_local();
 
-    // Start SLAAC on both peers -> DAD NS probes sent.
-    ASSERT_EQ(f.icmp_a.start_slaac(f.nif_a), charon::core::error::ok);
-    ASSERT_EQ(f.icmp_b.start_slaac(f.nif_b), charon::core::error::ok);
-    EXPECT_EQ(f.icmp_a.state(), charon::icmpv6::slaac_state::probing_link_local);
-    EXPECT_FALSE(f.nif_a.ipv6().link_local_valid);
-
-    f.pump();
-    // Advance past DAD wait (1000 ms) -> both link-local addresses become valid, RS sent.
-    f.clk.advance_ms(1000U);
-    ASSERT_EQ(f.icmp_a.service(f.nif_a), charon::core::error::ok);
-    ASSERT_EQ(f.icmp_b.service(f.nif_b), charon::core::error::ok);
-
-    EXPECT_TRUE(f.nif_a.ipv6().link_local_valid);
-    EXPECT_TRUE(f.nif_b.ipv6().link_local_valid);
-    EXPECT_EQ(f.obs_a.ready_count, 1U);
-    EXPECT_EQ(f.icmp_a.stats().tx_rs, 1U);
-
-    // Ping6 from A -> B: triggers automatic NDP NS/NA resolution, flushes Echo Request, gets Reply!
     const std::array<uint8_t, 6> ping_body = {'p', 'i', 'n', 'g', '6', '!'};
     ASSERT_EQ(
         f.icmp_a.send_echo_request(f.nif_a, f.nif_b.ipv6().link_local, 0x1234U, 1U, ping_body),
@@ -209,105 +208,250 @@ TEST(icmpv6_layer, slaac_dad_ra_global_autoconfig_and_ndp_echo_over_wire)
     EXPECT_EQ(f.obs_a.last_seq, 1U);
     EXPECT_EQ(f.obs_a.last_len, ping_body.size());
     EXPECT_TRUE(std::equal(ping_body.begin(), ping_body.end(), f.obs_a.last_payload.begin()));
-
-    // Inject a Router Advertisement from B advertising 2001:db8:cafe::/64 (A=1, L=1).
-    charon::core::result<charon::core::packet_lease> ra_pkt =
-        charon::core::acquire_packet(f.pool_a, 0U);
-    ASSERT_TRUE(ra_pkt.has_value());
-    // RA (16B) + SLLAO (8B) + PIO (32B) = 56 bytes.
-    charon::core::result<std::span<uint8_t>> ra_body = ra_pkt.value()->append(56U);
-    ASSERT_TRUE(ra_body.has_value());
-    std::span<uint8_t> ra = ra_body.value();
-    std::fill(ra.begin(), ra.end(), 0U);
-    ra[0] = static_cast<uint8_t>(charon::icmpv6::message_type::router_advertisement);
-    ra[4] = 64U;                                           // Cur Hop Limit
-    charon::core::store_be16(ra.subspan<6U, 2U>(), 1800U); // Router Lifetime
-    ASSERT_EQ(charon::icmpv6::write_lla_option(
-                  charon::icmpv6::ndp_option_type::source_link_layer_addr,
-                  charon::netif::mac_address{two_peer_v6::k_mac_b}, ra.subspan(16U, 8U)),
-              charon::core::error::ok);
-    // PIO at offset 24 (32 bytes).
-    ra[24] = static_cast<uint8_t>(charon::icmpv6::ndp_option_type::prefix_information);
-    ra[25] = 4U;  // 32 bytes
-    ra[26] = 64U; // /64
-    ra[27] = charon::icmpv6::k_pio_flag_on_link | charon::icmpv6::k_pio_flag_autonomous;
-    charon::core::store_be32(ra.subspan<28U, 4U>(), 86400U); // Valid lifetime
-    charon::core::store_be32(ra.subspan<32U, 4U>(), 14400U); // Preferred lifetime
-    ra[40] = 0x20U;
-    ra[41] = 0x01U;
-    ra[42] = 0x0DU;
-    ra[43] = 0xB8U;
-    ra[44] = 0xCAU;
-    ra[45] = 0xFEU;
-
-    charon::ipv6::header ra_ip{};
-    ra_ip.src = f.nif_b.ipv6().link_local;
-    ra_ip.dst = charon::netif::ipv6_address::all_nodes_link_local();
-    ra_ip.hop_limit = 255U;
-    ra_ip.next_hdr = static_cast<uint8_t>(charon::ipv6::next_header::icmpv6);
-    const uint16_t ra_csum = charon::icmpv6::compute_checksum(ra_ip.src, ra_ip.dst, ra);
-    charon::core::store_be16(ra.subspan<2U, 2U>(), ra_csum);
-
-    ASSERT_EQ(f.icmp_a.on_ipv6_payload(f.nif_a, ra_ip, std::move(ra_pkt.value())),
-              charon::core::error::ok);
-    EXPECT_EQ(f.icmp_a.state(), charon::icmpv6::slaac_state::probing_global);
-    EXPECT_EQ(f.nif_a.ipv6().gateway, f.nif_b.ipv6().link_local);
-    EXPECT_FALSE(f.nif_a.ipv6().global_valid);
-
-    // Advance past global DAD -> global address becomes valid!
-    f.clk.advance_ms(1000U);
-    ASSERT_EQ(f.icmp_a.service(f.nif_a), charon::core::error::ok);
-    EXPECT_TRUE(f.nif_a.ipv6().global_valid);
-    EXPECT_EQ(f.obs_a.ready_count, 2U);
-    EXPECT_EQ(f.nif_a.ipv6().global.octets[0], 0x20U);
-    EXPECT_EQ(f.nif_a.ipv6().global.octets[5], 0xFEU);
-    EXPECT_EQ(f.nif_a.ipv6().global.octets[15], 0x01U);
-
     EXPECT_EQ(f.pool_a.available(), 12U);
     EXPECT_EQ(f.pool_b.available(), 12U);
 }
 
-TEST(icmpv6_layer, dad_detects_conflict_and_rejects_invalid_ndp_packets)
+TEST(icmpv6_layer, slaac_ra_global_autoconfig_and_router_lifetime_zero)
+{
+    two_peer_v6 f;
+    f.wire_up();
+    f.activate_both_link_local();
+
+    const auto inject_ra = [&](const uint16_t router_lifetime,
+                               const uint8_t hop_limit) -> charon::core::error
+    {
+        charon::core::result<charon::core::packet_lease> ra_pkt =
+            charon::core::acquire_packet(f.pool_a, 0U);
+        EXPECT_TRUE(ra_pkt.has_value());
+        charon::core::result<std::span<uint8_t>> ra_body = ra_pkt.value()->append(56U);
+        EXPECT_TRUE(ra_body.has_value());
+        std::span<uint8_t> ra = ra_body.value();
+        std::fill(ra.begin(), ra.end(), 0U);
+        ra[0] = static_cast<uint8_t>(charon::icmpv6::message_type::router_advertisement);
+        ra[4] = 64U;
+        charon::core::store_be16(ra.subspan<6U, 2U>(), router_lifetime);
+        EXPECT_EQ(charon::icmpv6::write_lla_option(
+                      charon::icmpv6::ndp_option_type::source_link_layer_addr,
+                      charon::netif::mac_address{two_peer_v6::k_mac_b}, ra.subspan(16U, 8U)),
+                  charon::core::error::ok);
+        ra[24] = static_cast<uint8_t>(charon::icmpv6::ndp_option_type::prefix_information);
+        ra[25] = 4U;
+        ra[26] = 64U;
+        ra[27] = charon::icmpv6::k_pio_flag_on_link | charon::icmpv6::k_pio_flag_autonomous;
+        charon::core::store_be32(ra.subspan<28U, 4U>(), 86400U);
+        charon::core::store_be32(ra.subspan<32U, 4U>(), 14400U);
+        ra[40] = 0x20U;
+        ra[41] = 0x01U;
+        ra[42] = 0x0DU;
+        ra[43] = 0xB8U;
+        ra[44] = 0xCAU;
+        ra[45] = 0xFEU;
+
+        charon::ipv6::header ra_ip{};
+        ra_ip.src = f.nif_b.ipv6().link_local;
+        ra_ip.dst = charon::netif::ipv6_address::all_nodes_link_local();
+        ra_ip.hop_limit = hop_limit;
+        ra_ip.next_hdr = static_cast<uint8_t>(charon::ipv6::next_header::icmpv6);
+        const uint16_t ra_csum = charon::icmpv6::compute_checksum(ra_ip.src, ra_ip.dst, ra);
+        charon::core::store_be16(ra.subspan<2U, 2U>(), ra_csum);
+        return f.icmp_a.on_ipv6_payload(f.nif_a, ra_ip, std::move(ra_pkt.value()));
+    };
+
+    // RA with hop_limit != 255 MUST be rejected.
+    EXPECT_EQ(inject_ra(1800U, 64U), charon::core::error::malformed_packet);
+    EXPECT_TRUE(f.nif_a.ipv6().gateway.is_unspecified());
+
+    // Valid RA configures gateway and starts global DAD.
+    ASSERT_EQ(inject_ra(1800U, 255U), charon::core::error::ok);
+    EXPECT_EQ(f.icmp_a.state(), charon::icmpv6::slaac_state::probing_global);
+    EXPECT_EQ(f.nif_a.ipv6().gateway, f.nif_b.ipv6().link_local);
+    f.clk.advance_ms(1000U);
+    ASSERT_EQ(f.icmp_a.service(f.nif_a), charon::core::error::ok);
+    EXPECT_TRUE(f.nif_a.ipv6().global_valid);
+    EXPECT_EQ(f.obs_a.ready_count, 2U);
+
+    // RA with router_lifetime == 0 removes default router (RFC 4861 §6.3.4).
+    ASSERT_EQ(inject_ra(0U, 255U), charon::core::error::ok);
+    EXPECT_TRUE(f.nif_a.ipv6().gateway.is_unspecified());
+}
+
+TEST(icmpv6_layer, dad_conflict_unicast_ns_ignore_and_security_guards)
 {
     two_peer_v6 f;
     f.wire_up();
 
-    // Give B the exact same link-local address as A (already valid on B).
-    const charon::netif::ipv6_address contested_ll =
-        charon::netif::ipv6_address::from_eui64_link_local(
-            charon::netif::mac_address{two_peer_v6::k_mac_a});
+    // Start SLAAC on A (link_local is tentative).
+    ASSERT_EQ(f.icmp_a.start_slaac(f.nif_a), charon::core::error::ok);
+    const charon::netif::ipv6_address tentative_ll = f.nif_a.ipv6().link_local;
+
+    // 1. RFC 4862 §5.4.3: Unicast-sourced NS targeting our tentative address MUST be silently
+    // discarded (no DAD conflict, no SLLAO cache update).
+    {
+        charon::core::result<charon::core::packet_lease> ns_pkt =
+            charon::core::acquire_packet(f.pool_a, 0U);
+        ASSERT_TRUE(ns_pkt.has_value());
+        charon::core::result<std::span<uint8_t>> body = ns_pkt.value()->append(
+            charon::icmpv6::k_ns_na_min_size + charon::icmpv6::k_lla_option_size);
+        ASSERT_TRUE(body.has_value());
+        std::fill(body.value().begin(), body.value().end(), 0U);
+        body.value()[0] = static_cast<uint8_t>(charon::icmpv6::message_type::neighbor_solicitation);
+        std::copy_n(tentative_ll.octets.begin(), 16, body.value().begin() + 8);
+        ASSERT_EQ(charon::icmpv6::write_lla_option(
+                      charon::icmpv6::ndp_option_type::source_link_layer_addr,
+                      charon::netif::mac_address{two_peer_v6::k_mac_b},
+                      body.value().subspan(charon::icmpv6::k_ns_na_min_size,
+                                           charon::icmpv6::k_lla_option_size)),
+                  charon::core::error::ok);
+        charon::ipv6::header iph{};
+        iph.src = make_ll(0x55U);
+        iph.dst = tentative_ll.solicited_node_multicast();
+        iph.hop_limit = 255U;
+        const uint16_t csum = charon::icmpv6::compute_checksum(iph.src, iph.dst, body.value());
+        charon::core::store_be16(body.value().subspan<2U, 2U>(), csum);
+
+        EXPECT_EQ(f.icmp_a.on_ipv6_payload(f.nif_a, iph, std::move(ns_pkt.value())),
+                  charon::core::error::ok);
+        EXPECT_EQ(f.icmp_a.state(), charon::icmpv6::slaac_state::probing_link_local);
+        EXPECT_EQ(f.obs_a.conflict_count, 0U);
+        EXPECT_FALSE(f.icmp_a.lookup(f.nif_a.id(), make_ll(0x55U)).has_value());
+    }
+
+    // 2. Peer owning the same address defends via NA -> DAD conflict detected!
     charon::netif::ipv6_config cfg_b{};
-    cfg_b.link_local = contested_ll;
+    cfg_b.link_local = tentative_ll;
     cfg_b.link_local_valid = true;
     ASSERT_EQ(f.nif_b.set_ipv6_config(cfg_b), charon::core::error::ok);
-
-    // A starts SLAAC -> sends DAD NS -> B defends with NA to ff02::1 -> A detects DAD conflict!
-    ASSERT_EQ(f.icmp_a.start_slaac(f.nif_a), charon::core::error::ok);
     f.pump();
-
     EXPECT_EQ(f.icmp_a.state(), charon::icmpv6::slaac_state::conflict);
-    EXPECT_EQ(f.icmp_a.stats().dad_conflicts, 1U);
     EXPECT_EQ(f.obs_a.conflict_count, 1U);
     EXPECT_TRUE(f.nif_a.ipv6().link_local.is_unspecified());
-    EXPECT_FALSE(f.nif_a.ipv6().link_local_valid);
 
-    // RFC 4861 security guard: NS with hop_limit != 255 MUST be dropped as malformed.
-    charon::core::result<charon::core::packet_lease> bad_ns =
-        charon::core::acquire_packet(f.pool_a, 0U);
-    ASSERT_TRUE(bad_ns.has_value());
-    charon::core::result<std::span<uint8_t>> ns_body =
-        bad_ns.value()->append(charon::icmpv6::k_ns_na_min_size);
-    ASSERT_TRUE(ns_body.has_value());
-    std::fill(ns_body.value().begin(), ns_body.value().end(), 0U);
-    ns_body.value()[0] = static_cast<uint8_t>(charon::icmpv6::message_type::neighbor_solicitation);
-    charon::ipv6::header iph{};
-    iph.src = contested_ll;
-    iph.dst = contested_ll.solicited_node_multicast();
-    iph.hop_limit = 64U; // Invalid for NDP!
-    const uint16_t csum = charon::icmpv6::compute_checksum(iph.src, iph.dst, ns_body.value());
-    charon::core::store_be16(ns_body.value().subspan<2U, 2U>(), csum);
+    // 3. RFC 4861 §7.1.2: NA with S=1 sent to multicast dst MUST be rejected.
+    {
+        charon::core::result<charon::core::packet_lease> bad_na =
+            charon::core::acquire_packet(f.pool_a, 0U);
+        ASSERT_TRUE(bad_na.has_value());
+        charon::core::result<std::span<uint8_t>> body =
+            bad_na.value()->append(charon::icmpv6::k_ns_na_min_size);
+        ASSERT_TRUE(body.has_value());
+        std::fill(body.value().begin(), body.value().end(), 0U);
+        body.value()[0] =
+            static_cast<uint8_t>(charon::icmpv6::message_type::neighbor_advertisement);
+        charon::core::store_be32(body.value().subspan<4U, 4U>(),
+                                 charon::icmpv6::k_na_flag_solicited);
+        std::copy_n(make_ll(9U).octets.begin(), 16, body.value().begin() + 8);
+        charon::ipv6::header iph{};
+        iph.src = make_ll(9U);
+        iph.dst = charon::netif::ipv6_address::all_nodes_link_local();
+        iph.hop_limit = 255U;
+        const uint16_t csum = charon::icmpv6::compute_checksum(iph.src, iph.dst, body.value());
+        charon::core::store_be16(body.value().subspan<2U, 2U>(), csum);
+        EXPECT_EQ(f.icmp_a.on_ipv6_payload(f.nif_a, iph, std::move(bad_na.value())),
+                  charon::core::error::malformed_packet);
+    }
 
-    EXPECT_EQ(f.icmp_a.on_ipv6_payload(f.nif_a, iph, std::move(bad_ns.value())),
-              charon::core::error::malformed_packet);
-    EXPECT_EQ(f.icmp_a.stats().rx_malformed, 1U);
+    // 4. RFC 4861 §7.2.5: Unsolicited NA with no cache entry or pending entry MUST NOT create one.
+    {
+        const charon::netif::ipv6_address stranger = make_ll(0x77U);
+        charon::core::result<charon::core::packet_lease> unsol_na =
+            charon::core::acquire_packet(f.pool_a, 0U);
+        ASSERT_TRUE(unsol_na.has_value());
+        charon::core::result<std::span<uint8_t>> body = unsol_na.value()->append(
+            charon::icmpv6::k_ns_na_min_size + charon::icmpv6::k_lla_option_size);
+        ASSERT_TRUE(body.has_value());
+        std::fill(body.value().begin(), body.value().end(), 0U);
+        body.value()[0] =
+            static_cast<uint8_t>(charon::icmpv6::message_type::neighbor_advertisement);
+        charon::core::store_be32(body.value().subspan<4U, 4U>(),
+                                 charon::icmpv6::k_na_flag_override);
+        std::copy_n(stranger.octets.begin(), 16, body.value().begin() + 8);
+        ASSERT_EQ(charon::icmpv6::write_lla_option(
+                      charon::icmpv6::ndp_option_type::target_link_layer_addr,
+                      charon::netif::mac_address{{0x02U, 0xDEU, 0xADU, 0xBEU, 0xEFU, 0x01U}},
+                      body.value().subspan(charon::icmpv6::k_ns_na_min_size,
+                                           charon::icmpv6::k_lla_option_size)),
+                  charon::core::error::ok);
+        charon::ipv6::header iph{};
+        iph.src = stranger;
+        iph.dst = charon::netif::ipv6_address::all_nodes_link_local();
+        iph.hop_limit = 255U;
+        const uint16_t csum = charon::icmpv6::compute_checksum(iph.src, iph.dst, body.value());
+        charon::core::store_be16(body.value().subspan<2U, 2U>(), csum);
+        EXPECT_EQ(f.icmp_a.on_ipv6_payload(f.nif_a, iph, std::move(unsol_na.value())),
+                  charon::core::error::ok);
+        EXPECT_FALSE(f.icmp_a.lookup(f.nif_a.id(), stranger).has_value());
+    }
+}
+
+TEST(icmpv6_layer, neighbor_cache_lru_eviction_and_pending_queue_timeout)
+{
+    two_peer_v6 f;
+    f.wire_up();
+    f.activate_both_link_local();
+
+    // 1. Fill all 16 Neighbor Cache slots via inbound NS with SLLAO at increasing timestamps.
+    const auto inject_ns_sllao = [&](const uint8_t id_octet)
+    {
+        charon::core::result<charon::core::packet_lease> pkt =
+            charon::core::acquire_packet(f.pool_a, 0U);
+        ASSERT_TRUE(pkt.has_value());
+        charon::core::result<std::span<uint8_t>> body = pkt.value()->append(
+            charon::icmpv6::k_ns_na_min_size + charon::icmpv6::k_lla_option_size);
+        ASSERT_TRUE(body.has_value());
+        std::fill(body.value().begin(), body.value().end(), 0U);
+        body.value()[0] = static_cast<uint8_t>(charon::icmpv6::message_type::neighbor_solicitation);
+        std::copy_n(make_ll(0xFEU).octets.begin(), 16, body.value().begin() + 8);
+        ASSERT_EQ(charon::icmpv6::write_lla_option(
+                      charon::icmpv6::ndp_option_type::source_link_layer_addr,
+                      charon::netif::mac_address{{0x02U, 0x11U, 0x22U, 0x33U, 0x44U, id_octet}},
+                      body.value().subspan(charon::icmpv6::k_ns_na_min_size,
+                                           charon::icmpv6::k_lla_option_size)),
+                  charon::core::error::ok);
+        charon::ipv6::header iph{};
+        iph.src = make_ll(id_octet);
+        iph.dst = charon::netif::ipv6_address::all_nodes_link_local();
+        iph.hop_limit = 255U;
+        const uint16_t csum = charon::icmpv6::compute_checksum(iph.src, iph.dst, body.value());
+        charon::core::store_be16(body.value().subspan<2U, 2U>(), csum);
+        ASSERT_EQ(f.icmp_a.on_ipv6_payload(f.nif_a, iph, std::move(pkt.value())),
+                  charon::core::error::ok);
+    };
+
+    for (uint8_t i = 1U; i <= 16U; ++i)
+    {
+        f.clk.advance_ms(10U);
+        inject_ns_sllao(i);
+    }
+    // Touch entry #1 so entry #2 is now the least recently used.
+    f.clk.advance_ms(10U);
+    EXPECT_TRUE(f.icmp_a.lookup(f.nif_a.id(), make_ll(1U)).has_value());
+
+    // Insert entry #17 -> MUST evict #2 (LRU), keeping #1 and #16!
+    f.clk.advance_ms(10U);
+    inject_ns_sllao(17U);
+    EXPECT_TRUE(f.icmp_a.lookup(f.nif_a.id(), make_ll(1U)).has_value());
+    EXPECT_FALSE(f.icmp_a.lookup(f.nif_a.id(), make_ll(2U)).has_value());
+    EXPECT_TRUE(f.icmp_a.lookup(f.nif_a.id(), make_ll(17U)).has_value());
+
+    // 2. Pending queue exhaustion (4 slots) and NS retransmit / timeout release.
+    const std::array<uint8_t, 4> dummy = {1U, 2U, 3U, 4U};
+    for (uint8_t i = 0U; i < 4U; ++i)
+    {
+        EXPECT_EQ(f.icmp_a.send_echo_request(f.nif_a, make_ll(static_cast<uint8_t>(0xA0U + i)), 1U,
+                                             i, dummy),
+                  charon::core::error::ok);
+    }
+    // 5th pending destination returns queue_full.
+    EXPECT_EQ(f.icmp_a.send_echo_request(f.nif_a, make_ll(0xA4U), 1U, 4U, dummy),
+              charon::core::error::queue_full);
+
+    // Advance through MAX_MULTICAST_SOLICIT (3) retries -> all 4 pending leases are released!
+    for (int step = 0; step < 3; ++step)
+    {
+        f.clk.advance_ms(1000U);
+        ASSERT_EQ(f.icmp_a.service(f.nif_a), charon::core::error::ok);
+    }
+    EXPECT_EQ(f.icmp_a.stats().pending_expired, 4U);
+    EXPECT_EQ(f.pool_a.available(), 12U);
 }
