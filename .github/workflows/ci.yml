@@ -24,6 +24,7 @@ jobs:
           DIRS="src"
           if [ -d examples ]; then DIRS="$DIRS examples"; fi
           if [ -d fuzz ]; then DIRS="$DIRS fuzz"; fi
+          if [ -d benchmarks ]; then DIRS="$DIRS benchmarks"; fi
           find $DIRS -type f \( -name "*.hpp" -o -name "*.cpp" \) -exec clang-format --dry-run --Werror {} +
 
       - name: Check no relative includes
@@ -31,6 +32,7 @@ jobs:
           DIRS="src/"
           if [ -d examples ]; then DIRS="$DIRS examples/"; fi
           if [ -d fuzz ]; then DIRS="$DIRS fuzz/"; fi
+          if [ -d benchmarks ]; then DIRS="$DIRS benchmarks/"; fi
           ! grep -rn '#include.*\.\.' $DIRS
 
       - name: Configure and test (host-debug)
@@ -51,6 +53,16 @@ jobs:
           cmake --build build/no-tests
           cmake --build build/no-tests --target charon_verify_no_alloc
           cmake --build build/no-tests --target charon_report_footprint
+
+      - name: Build benchmarks (charon vs lwIP 2.2.0) and report instance RAM
+        run: |
+          cmake -S . -B build/bench -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCHARON_BUILD_TESTS=OFF \
+            -DCHARON_BUILD_EXAMPLES=OFF \
+            -DCHARON_BUILD_BENCHMARKS=ON
+          cmake --build build/bench --target charon_ram_report bench_charon_vs_lwip
+          ./build/bench/benchmarks/charon_ram_report
 
       - name: Cross-compile ARM Cortex-M4F, verify no-alloc and report Thumb-2 footprint
         run: |

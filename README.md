@@ -1,57 +1,77 @@
 # charon
 
+[![CI](https://github.com/Mrunmoy/charon/actions/workflows/ci.yml/badge.svg)](https://github.com/Mrunmoy/charon/actions/workflows/ci.yml)
+![C++20](https://img.shields.io/badge/C%2B%2B-20-blue)
+![Zero Heap Alloc](https://img.shields.io/badge/heap%20alloc-0%20bytes-brightgreen)
+![ARM Cortex-M4F Flash](https://img.shields.io/badge/ARM%20Cortex--M4F%20Flash-41.4%20KiB-informational)
+![Sanitizers](https://img.shields.io/badge/sanitizers-ASan%20%2B%20UBSan-brightgreen)
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
+
 Native modern C++20 embedded networking stack designed for bare-metal microcontrollers, RTOS environments (including `ms-os`), and Linux host simulation.
 
 ## Design Pillars
 
-- **Zero dynamic allocation:** No heap usage anywhere in library code, verified automatically in CI via symbol table inspection (`tools/check_no_alloc.py`).
+- **Zero dynamic allocation:** No heap usage anywhere in library code, verified automatically in CI for both x86_64 and 32-bit ARM via symbol table inspection ([`tools/check_no_alloc.py`](tools/check_no_alloc.py)).
 - **Freestanding-ready C++20:** Compiles cleanly with `-fno-exceptions`, `-fno-rtti`, and `-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Werror`.
-- **SOLID & Event-Driven:** Dependency injection, non-blocking single-owner state machines, bounded static pools, and explicit error propagation.
-- **Hardware-Free TDD:** Co-located GoogleTest suites with deterministic mock clocks, entropy, and virtual-wire impairment drivers.
+- **SOLID & Event-Driven:** Dependency injection, non-blocking single-owner state machines, bounded caller-owned static pools (zero hidden globals), and explicit error propagation.
+- **Hardware-Free TDD & Fuzzing:** 95 unit, integration, and fuzz tests running under Debug + ASan/UBSan with deterministic mock clocks, entropy, and virtual-wire impairment drivers.
+
+## Performance & Footprint Snapshot
+
+Full measured tables (all 16 ARM Cortex-M4F archives, caller-owned instance `sizeof` RAM budget, and Google Benchmark methodology) live in **[docs/PERFORMANCE_REPORT.md](docs/PERFORMANCE_REPORT.md)** and **[docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md)**. Live footprint tables are also published to GitHub Actions Job Summaries on every CI run.
+
+| Metric | `charon` | `lwIP 2.2.0` (`NO_SYS=1`) | Relative |
+| :--- | ---: | ---: | :--- |
+| **ARM Cortex-M4F Flash** (`-Os`, 16 dual-stack libs) | **42,368 B (41.4 KiB)** | — | Measured via `arm-none-eabi-size` |
+| **ARM Cortex-M4F Library Static RAM** (`.data + .bss`) | **0 B** *(caller-owned)* | Global pools in `.bss` | Host x86_64 PIE adds 480 B `.data` |
+| **RFC 1071 Checksum (1460 B, `-O3`)** | **95.4 ns (14.25 GiB/s)** | 106 ns (12.85 GiB/s) | `charon` 1.11× faster |
+| **Packet Pool Alloc + Free (`-O3`)** | **7.64 ns (130.9 M/s)** | 13.4 ns (74.5 M/s) | `charon` 1.75× faster |
+| **UDP TX 1024 B (`-O3`, Eth+IPv4+ARP+UDP)** | 175 ns (5.46 GiB/s) | **123 ns (7.73 GiB/s)** | `lwIP` 1.42× faster |
+| **UDP RX 1024 B (`-O3`, Eth+IPv4+UDP)** | 241 ns (3.96 GiB/s) | **115 ns (8.31 GiB/s)** | `lwIP` 2.10× faster |
+| **ICMPv4 Echo 64 B (`-O3`, full stack)** | 326 ns (3.07 M pkt/s) | **115 ns (8.70 M pkt/s)** | `lwIP` 2.83× faster |
 
 ## Architecture Overview
 
 ```mermaid
 flowchart TD
-    app["Application / Socket Facade"]
-    transport["Transport (UDP, TCP)"]
-    network["Network (IPv4, ICMPv4, IPv6, NDP)"]
-    link["Link (Ethernet, ARP, Netif)"]
-    core["Core (result, byte_order, checksum, static pools, event_bus, timer_scheduler)"]
-    pal["PAL (monotonic_clock, entropy_source, frame_driver, logger, critical_section)"]
+    app["Application (HTTP/1.1, SNTPv4, DHCPv4, DNS, TLS seam)"]
+    transport["Transport (UDP, TCP — RFC 9293 + RFC 5961)"]
+    network["Network (IPv4, ICMPv4, IGMPv2, IPv6, ICMPv6/NDP/SLAAC)"]
+    link["Link (Ethernet II + 802.1Q VLAN, ARP, ACD, Netif)"]
+    core["Core (result, byte_order, checksum, packet_pool, event_bus, timer_scheduler)"]
+    pal["PAL (monotonic_clock, entropy_source, frame_driver, Linux TAP, ms-os adapter)"]
 
     app --> transport --> network --> link --> core --> pal
 ```
 
 ## Quick Start
 
-Enter the Nix dev shell (optional if tools are already installed):
+Enter the reproducible Nix dev shell (provides `gcc-arm-embedded`, `cmake`, `ninja`, `clang`, `clang-tools`, `gdb`, `python3`):
 
 ```bash
 nix develop
 ```
 
-Build and run tests:
+Build and run all tests (Debug and ASan + UBSan):
 
 ```bash
-cmake --preset host-debug
-cmake --build --preset host-debug
-ctest --preset host-debug --output-on-failure
+cmake --preset host-debug && cmake --build --preset host-debug && ctest --preset host-debug --output-on-failure
+cmake --preset host-sanitizers && cmake --build --preset host-sanitizers && ctest --preset host-sanitizers --output-on-failure
 ```
 
-Run with AddressSanitizer and UndefinedBehaviorSanitizer:
+Cross-compile for ARM Cortex-M4F, verify zero dynamic allocation, and report Thumb-2 footprint:
 
 ```bash
-cmake --preset host-sanitizers
-cmake --build --preset host-sanitizers
-ctest --preset host-sanitizers --output-on-failure
+nix develop .#arm --command bash tools/ci/arm_build.sh build/arm-m4
 ```
 
-Disable tests (or toggle a single module):
+Run the `charon` vs. `lwIP 2.2.0` Google Benchmark suite and caller-owned RAM report:
 
 ```bash
-cmake -S . -B build/lib-only -G Ninja -DCHARON_BUILD_TESTS=OFF
-cmake -S . -B build/core-only -G Ninja -DCHARON_BUILD_TESTS=OFF -DCHARON_BUILD_TESTS_CORE=ON
+cmake -S . -B build/bench -G Ninja -DCMAKE_BUILD_TYPE=Release -DCHARON_BUILD_TESTS=OFF -DCHARON_BUILD_EXAMPLES=OFF -DCHARON_BUILD_BENCHMARKS=ON
+cmake --build build/bench --target charon_ram_report bench_charon_vs_lwip
+./build/bench/benchmarks/charon_ram_report
+./build/bench/benchmarks/bench_charon_vs_lwip
 ```
 
 ## Authoritative RFC References
@@ -60,21 +80,22 @@ Raw RFC texts are not committed to Git. Use `tools/fetch_rfcs.py` to populate `r
 
 - **General:** [RFC 1122](https://www.rfc-editor.org/rfc/rfc1122.txt), [RFC 1123](https://www.rfc-editor.org/rfc/rfc1123.txt), [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119.txt), [RFC 8174](https://www.rfc-editor.org/rfc/rfc8174.txt)
 - **Checksum:** [RFC 1071](https://www.rfc-editor.org/rfc/rfc1071.txt)
-- **Ethernet & ARP:** [RFC 894](https://www.rfc-editor.org/rfc/rfc894.txt), [RFC 826](https://www.rfc-editor.org/rfc/rfc826.txt), [RFC 5227](https://www.rfc-editor.org/rfc/rfc5227.txt), [RFC 2464](https://www.rfc-editor.org/rfc/rfc2464.txt)
-- **IPv4 & ICMPv4:** [RFC 791](https://www.rfc-editor.org/rfc/rfc791.txt), [RFC 792](https://www.rfc-editor.org/rfc/rfc792.txt), [RFC 919](https://www.rfc-editor.org/rfc/rfc919.txt), [RFC 922](https://www.rfc-editor.org/rfc/rfc922.txt), [RFC 6864](https://www.rfc-editor.org/rfc/rfc6864.txt)
+- **Ethernet, VLAN & ARP:** [RFC 894](https://www.rfc-editor.org/rfc/rfc894.txt), [RFC 826](https://www.rfc-editor.org/rfc/rfc826.txt), [RFC 5227](https://www.rfc-editor.org/rfc/rfc5227.txt), [RFC 2464](https://www.rfc-editor.org/rfc/rfc2464.txt)
+- **IPv4, ICMPv4 & IGMP:** [RFC 791](https://www.rfc-editor.org/rfc/rfc791.txt), [RFC 792](https://www.rfc-editor.org/rfc/rfc792.txt), [RFC 815](https://www.rfc-editor.org/rfc/rfc815.txt), [RFC 2236](https://www.rfc-editor.org/rfc/rfc2236.txt), [RFC 6864](https://www.rfc-editor.org/rfc/rfc6864.txt)
 - **UDP:** [RFC 768](https://www.rfc-editor.org/rfc/rfc768.txt), [RFC 8085](https://www.rfc-editor.org/rfc/rfc8085.txt)
-- **TCP:** [RFC 9293](https://www.rfc-editor.org/rfc/rfc9293.txt), [RFC 5681](https://www.rfc-editor.org/rfc/rfc5681.txt), [RFC 6298](https://www.rfc-editor.org/rfc/rfc6298.txt), [RFC 7323](https://www.rfc-editor.org/rfc/rfc7323.txt), [RFC 2018](https://www.rfc-editor.org/rfc/rfc2018.txt), [RFC 6675](https://www.rfc-editor.org/rfc/rfc6675.txt), [RFC 6582](https://www.rfc-editor.org/rfc/rfc6582.txt), [RFC 5961](https://www.rfc-editor.org/rfc/rfc5961.txt)
-- **DHCP & DNS:** [RFC 2131](https://www.rfc-editor.org/rfc/rfc2131.txt), [RFC 2132](https://www.rfc-editor.org/rfc/rfc2132.txt), [RFC 9915](https://www.rfc-editor.org/rfc/rfc9915.txt), [RFC 1034](https://www.rfc-editor.org/rfc/rfc1034.txt), [RFC 1035](https://www.rfc-editor.org/rfc/rfc1035.txt), [RFC 6891](https://www.rfc-editor.org/rfc/rfc6891.txt)
-- **IPv6 & Multicast:** [RFC 8200](https://www.rfc-editor.org/rfc/rfc8200.txt), [RFC 4443](https://www.rfc-editor.org/rfc/rfc4443.txt), [RFC 4861](https://www.rfc-editor.org/rfc/rfc4861.txt), [RFC 4862](https://www.rfc-editor.org/rfc/rfc4862.txt), [RFC 9776](https://www.rfc-editor.org/rfc/rfc9776.txt), [RFC 9777](https://www.rfc-editor.org/rfc/rfc9777.txt)
+- **TCP:** [RFC 9293](https://www.rfc-editor.org/rfc/rfc9293.txt), [RFC 5681](https://www.rfc-editor.org/rfc/rfc5681.txt), [RFC 6298](https://www.rfc-editor.org/rfc/rfc6298.txt), [RFC 6582](https://www.rfc-editor.org/rfc/rfc6582.txt), [RFC 5961](https://www.rfc-editor.org/rfc/rfc5961.txt)
+- **DHCP, DNS, SNTP & HTTP:** [RFC 2131](https://www.rfc-editor.org/rfc/rfc2131.txt), [RFC 1035](https://www.rfc-editor.org/rfc/rfc1035.txt), [RFC 4330](https://www.rfc-editor.org/rfc/rfc4330.txt), [RFC 9110](https://www.rfc-editor.org/rfc/rfc9110.txt), [RFC 9112](https://www.rfc-editor.org/rfc/rfc9112.txt)
+- **IPv6 & NDP:** [RFC 8200](https://www.rfc-editor.org/rfc/rfc8200.txt), [RFC 4291](https://www.rfc-editor.org/rfc/rfc4291.txt), [RFC 4443](https://www.rfc-editor.org/rfc/rfc4443.txt), [RFC 4861](https://www.rfc-editor.org/rfc/rfc4861.txt), [RFC 4862](https://www.rfc-editor.org/rfc/rfc4862.txt), [RFC 5095](https://www.rfc-editor.org/rfc/rfc5095.txt), [RFC 6946](https://www.rfc-editor.org/rfc/rfc6946.txt)
 
 ## Documentation
 
+- [Performance Report (`charon` vs. `lwIP 2.2.0` + ARM Cortex-M4F Footprint)](docs/PERFORMANCE_REPORT.md)
+- [Security Review & Fuzzing Coverage](docs/SECURITY_REVIEW.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Design Decisions](docs/DESIGN_DECISIONS.md)
 - [Coding Standard](docs/CODING_STANDARD.md)
-- [Implementation Plan](docs/IMPLEMENTATION_PLAN.md)
+- [Implementation Plan](docs/IMPLEMENTATION_PLAN.md) & [Progress](docs/PROGRESS.md)
 - [RFC Manifest](docs/RFC_MANIFEST.md) & [RFC Traceability](docs/RFC_TRACEABILITY.md)
-- [Development Journal — M1 Core Infrastructure](docs/journal/m1-core-infrastructure.md)
 
 ## License
 

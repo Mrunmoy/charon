@@ -203,6 +203,65 @@ TEST(core_checksum, long_stream_does_not_overflow_accumulator)
     EXPECT_EQ(acc.finalize(), 0x0000U);
 }
 
+TEST(core_checksum, unaligned_offsets_mod4_lengths_streaming_odd_and_reference_equivalence)
+{
+    auto ref_checksum = [](const std::span<const uint8_t> data) noexcept -> uint16_t
+    {
+        uint32_t sum = 0U;
+        size_t i = 0U;
+        while (i + 1U < data.size())
+        {
+            sum += (static_cast<uint32_t>(data[i]) << 8U) | static_cast<uint32_t>(data[i + 1U]);
+            i += 2U;
+        }
+        if (i < data.size())
+        {
+            sum += static_cast<uint32_t>(data[i]) << 8U;
+        }
+        while ((sum >> 16U) != 0U)
+        {
+            sum = (sum & 0xFFFFU) + (sum >> 16U);
+        }
+        return static_cast<uint16_t>(~sum);
+    };
+
+    // Build a deterministic 4096-byte pattern and test unaligned offsets 0..3 and lengths 0..31.
+    std::array<uint8_t, 4100> buf{};
+    for (size_t i = 0U; i < buf.size(); ++i)
+    {
+        buf[i] = static_cast<uint8_t>((i * 73U + 19U) & 0xFFU);
+    }
+
+    for (size_t off = 0U; off < 4U; ++off)
+    {
+        for (size_t len = 0U; len < 32U; ++len)
+        {
+            const std::span<const uint8_t> slice(buf.data() + off, len);
+            EXPECT_EQ(charon::core::internet_checksum(slice), ref_checksum(slice))
+                << "off=" << off << " len=" << len;
+        }
+        const std::span<const uint8_t> large(buf.data() + off, 4096U);
+        EXPECT_EQ(charon::core::internet_checksum(large), ref_checksum(large)) << "off=" << off;
+    }
+
+    // Carry odd_pending across multiple odd-length chunks (1 + 3 + 5 + 7 + 1 = 17 bytes).
+    const std::span<const uint8_t> stream_slice(buf.data() + 1U, 17U);
+    charon::core::checksum_accumulator acc;
+    acc.add_bytes(stream_slice.subspan(0U, 1U));
+    acc.add_bytes(stream_slice.subspan(1U, 3U));
+    acc.add_bytes(stream_slice.subspan(4U, 5U));
+    acc.add_bytes(stream_slice.subspan(9U, 7U));
+    acc.add_bytes(stream_slice.subspan(16U, 1U));
+    EXPECT_EQ(acc.finalize(), ref_checksum(stream_slice));
+
+    // All-0xFF odd and even buffers (maximum carry propagation).
+    std::array<uint8_t, 37> all_ff{};
+    all_ff.fill(0xFFU);
+    EXPECT_EQ(charon::core::internet_checksum(all_ff), ref_checksum(all_ff));
+    EXPECT_EQ(charon::core::internet_checksum(std::span<const uint8_t>(all_ff).first(36U)),
+              0x0000U);
+}
+
 // ── ring_buffer ──────────────────────────────────────────────
 
 TEST(core_ring_buffer, fifo_wraparound_and_exhaustion)

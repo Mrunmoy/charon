@@ -15,6 +15,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(CHARON_BUILD_TESTS "Build host GoogleTest unit and integration tests" ON)
 option(CHARON_BUILD_EXAMPLES "Build example applications" ON)
+option(CHARON_BUILD_BENCHMARKS "Build Google Benchmark charon vs lwIP 2.2.0 suite" OFF)
 option(CHARON_ENABLE_SANITIZERS "Enable ASan and UBSan on host builds" OFF)
 option(CHARON_ENABLE_LINUX_ADAPTER "Build Linux TAP platform adapter" ON)
 option(CHARON_ENABLE_LIBFUZZER "Build standalone libFuzzer parser target (requires Clang)" OFF)
@@ -49,6 +50,11 @@ endif()
 
 if(CHARON_BUILD_EXAMPLES AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/CMakeLists.txt")
     add_subdirectory(examples)
+endif()
+
+if(CHARON_BUILD_BENCHMARKS AND NOT CMAKE_CROSSCOMPILING
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/CMakeLists.txt")
+    add_subdirectory(benchmarks)
 endif()
 
 charon_tests_enabled(fuzz _fuzz_tests_on)
