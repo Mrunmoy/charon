@@ -4,3 +4,4 @@
 add_subdirectory(core)
 add_subdirectory(pal)
 add_subdirectory(netif)
+add_subdirectory(eth)
