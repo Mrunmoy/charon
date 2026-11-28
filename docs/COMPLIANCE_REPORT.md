@@ -18,3 +18,6 @@
 | IPv6 PMTU / Text / Full Addr Select / DHCPv6 | RFC 8201, 5952, 6724, 9915 | Not Implemented (Scheduled M6+ / Future) |
 | Multicast (IGMPv2) | RFC 2236, 1112 | Implemented & Tested (`src/igmp/`; IP Router Alert RFC 2113, v1-router-present 400s timer, IGMPv3 RFC 9776, and MLD RFC 2710/9777 deferred) |
 | VLAN Tagging | IEEE 802.1Q | Implemented & Tested (`src/eth/`; single-tag 0x8100 TCI encode/decode) |
+| SNTPv4 | RFC 4330 | Implemented & Tested (`src/sntp/`; unicast client, anti-spoofing nonce, KoD handling) |
+| HTTP/1.1 | RFC 9110, 9112 | Implemented & Tested (`src/http/`; zero-alloc request writer & response header parser) |
+| TLS Boundary | RFC 8446, 6066 | Interface Defined (`src/tls/`; pluggable mbedTLS/wolfSSL seam) |

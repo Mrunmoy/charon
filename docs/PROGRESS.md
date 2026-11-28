@@ -9,9 +9,9 @@
   - **Milestone 4 — Network Configuration:** Complete (PR #7 `charon::acd`, PR #8 `charon::dhcp`, PR #9 `charon::dns`; 51/51 tests passing, 36.9 KiB `-Os` flash, 0 forbidden symbols)
   - **Milestone 5 — TCP:** Complete (PR #10 `charon::tcp` primitives + PR #11 `tcp_layer` engine; 65/65 tests passing, 0 forbidden symbols)
   - **Milestone 6 — IPv6, ICMPv6, NDP & SLAAC:** Complete (PR #12 `charon::ipv6` + PR #13 `charon::icmpv6`; 75/75 tests passing, 0 forbidden symbols)
-  - **Milestone 7 (1/2) — IEEE 802.1Q VLAN & IGMPv2:** Complete (`charon::eth` 802.1Q + `charon::igmp`)
-- **Next Milestone:** Milestone 7 (2/2) — SNTPv4, HTTP/1.1 Parser/Client & TLS Transport Seam
+  - **Milestone 7 — Advanced Embedded Protocols:** Complete (PR #14 802.1Q VLAN + `charon::igmp`, PR #15 `charon::sntp`, `charon::http`, `charon::tls`)
+- **Next Milestone:** Milestone 8 — Hardening, Fuzzing, Benchmarks & `ms-os` Integration
 - **Last Updated:** 2026-11-29
 
 ## Exact Next Actions
-1. Start **Milestone 7 (2/2) — SNTPv4, HTTP/1.1 & TLS Seam** (`feat/m7-sntp-http`): RFC 4330 SNTPv4 client, RFC 9110/9112 zero-allocation HTTP/1.1 codec, and `charon::tls` transport boundary.
+1. Start **Milestone 8 — Hardening, Fuzzing & `ms-os` Integration** (`feat/m8-hardening-msos`): parser fuzz targets (`fuzz/`), `ms-os` PAL adapter, ARM cross-compile verification, `docs/PERFORMANCE_REPORT.md`, and `docs/SECURITY_REVIEW.md`.
