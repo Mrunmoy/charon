@@ -51,6 +51,11 @@ const ipv4_config& network_interface::ipv4() const noexcept
     return m_ipv4;
 }
 
+const ipv6_config& network_interface::ipv6() const noexcept
+{
+    return m_ipv6;
+}
+
 const interface_stats& network_interface::stats() const noexcept
 {
     return m_stats;
@@ -68,6 +73,25 @@ core::error network_interface::set_ipv4_config(const ipv4_config& cfg) noexcept
     m_ipv4 = cfg;
     return m_events.publish(
         core::ipv4_address_event{m_id, m_ipv4.address.value, m_ipv4.netmask.value});
+}
+
+core::error network_interface::set_ipv6_config(const ipv6_config& cfg) noexcept
+{
+    if (cfg.prefix_len > 128U)
+    {
+        return core::error::invalid_argument;
+    }
+    if (!cfg.link_local.is_unspecified() && !cfg.link_local.is_link_local())
+    {
+        return core::error::invalid_argument;
+    }
+    if (cfg.global.is_multicast() || cfg.global.is_loopback() || cfg.gateway.is_multicast() ||
+        cfg.gateway.is_loopback())
+    {
+        return core::error::invalid_argument;
+    }
+    m_ipv6 = cfg;
+    return core::error::ok;
 }
 
 // ── polling & transmission ───────────────────────────────────

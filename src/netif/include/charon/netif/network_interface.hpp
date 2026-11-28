@@ -33,6 +33,17 @@ struct ipv4_config
     ipv4_address gateway{ipv4_address::any()}; ///< Default gateway.
 };
 
+/// @brief IPv6 interface configuration parameters.
+struct ipv6_config
+{
+    ipv6_address link_local{ipv6_address::unspecified()}; ///< Link-local IPv6 address (fe80::/10).
+    ipv6_address global{ipv6_address::unspecified()};     ///< Global/ULA IPv6 unicast address.
+    ipv6_address gateway{ipv6_address::unspecified()}; ///< Default IPv6 router link-local/global.
+    uint8_t prefix_len{64U};                           ///< On-link prefix length for @ref global.
+    bool link_local_valid{false};                      ///< True once DAD succeeded or static.
+    bool global_valid{false};                          ///< True once DAD/SLAAC succeeded.
+};
+
 /// @brief Per-interface traffic and error counters.
 struct interface_stats
 {
@@ -90,6 +101,9 @@ public:
     /// @brief Return the current IPv4 configuration.
     [[nodiscard]] const ipv4_config& ipv4() const noexcept;
 
+    /// @brief Return the current IPv6 configuration.
+    [[nodiscard]] const ipv6_config& ipv6() const noexcept;
+
     /// @brief Return cumulative interface statistics.
     [[nodiscard]] const interface_stats& stats() const noexcept;
 
@@ -100,8 +114,18 @@ public:
 
     /// @brief Update the interface's IPv4 configuration and publish an @ref
     /// core::ipv4_address_event.
+    /// @param cfg New IPv4 interface configuration.
     /// @return @ref core::error::ok or the error returned by @ref core::event_publisher::publish.
     [[nodiscard]] core::error set_ipv4_config(const ipv4_config& cfg) noexcept;
+
+    /// @brief Update the interface's IPv6 configuration after validating fields.
+    /// @param cfg New IPv6 interface configuration (`prefix_len <= 128`, non-unspecified
+    ///            `link_local` must be in `fe80::/10`, and `global`/`gateway` must not be multicast
+    ///            or loopback).
+    /// @note IPv6 address-change event publication on @ref core::event_publisher is deferred until
+    ///       NDP/SLAAC (Milestone 6 part 2) defines the 128-bit event payload.
+    /// @return @ref core::error::ok or @ref core::error::invalid_argument.
+    [[nodiscard]] core::error set_ipv6_config(const ipv6_config& cfg) noexcept;
 
     // ── polling & transmission ───────────────────────────────
 
@@ -126,6 +150,7 @@ private:
     core::packet_allocator& m_pool;
     core::event_publisher& m_events;
     ipv4_config m_ipv4{};
+    ipv6_config m_ipv6{};
     interface_stats m_stats{};
     bool m_link_up{false};
 };
