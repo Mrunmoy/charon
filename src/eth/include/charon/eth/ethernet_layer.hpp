@@ -43,6 +43,8 @@ struct tx_params
 {
     netif::mac_address dst{};        ///< Destination MAC address.
     ethertype type{ethertype::ipv4}; ///< EtherType to write in the frame header.
+    bool has_vlan{false};            ///< True to prepend an IEEE 802.1Q VLAN tag (0x8100).
+    vlan_tag vlan{};                 ///< 802.1Q TCI fields when @ref has_vlan is true.
 };
 
 /// @brief Cumulative Ethernet layer counters.

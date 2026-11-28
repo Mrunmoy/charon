@@ -266,3 +266,66 @@ TEST(eth_layer, handler_table_limits_and_error_paths)
     EXPECT_EQ(eth.transmit(nif, params, std::move(no_headroom.value())),
               charon::core::error::invalid_length);
 }
+
+TEST(eth_layer, vlan_8021q_tagging_round_trip_and_validation)
+{
+    const std::array<uint8_t, 6> mac_a = {0x02U, 0x10U, 0x00U, 0x00U, 0x00U, 0x01U};
+    const std::array<uint8_t, 6> mac_b = {0x02U, 0x10U, 0x00U, 0x00U, 0x00U, 0x02U};
+
+    charon::pal::mock::mock_frame_driver<4U> drv_a(mac_a);
+    charon::pal::mock::mock_frame_driver<4U> drv_b(mac_b);
+    charon::core::packet_pool<1600U, 4U, 64U> pool_a;
+    charon::core::packet_pool<1600U, 4U, 64U> pool_b;
+    charon::core::event_bus<4U, 8U> bus_a;
+    charon::core::event_bus<4U, 8U> bus_b;
+
+    charon::netif::network_interface nif_a(0U, {drv_a, pool_a, bus_a});
+    charon::netif::network_interface nif_b(1U, {drv_b, pool_b, bus_b});
+
+    charon::eth::ethernet_layer eth_a;
+    charon::eth::ethernet_layer eth_b;
+    capture_handler rx_ipv4;
+    ASSERT_EQ(eth_b.register_handler(charon::eth::ethertype::ipv4, rx_ipv4),
+              charon::core::error::ok);
+
+    charon::core::result<charon::core::packet_lease> tx = pool_a.acquire(64U);
+    ASSERT_TRUE(tx.has_value());
+    charon::core::result<std::span<uint8_t>> body = tx.value()->append(4U);
+    ASSERT_TRUE(body.has_value());
+    body.value()[0] = 0xAAU;
+    body.value()[1] = 0xBBU;
+    body.value()[2] = 0xCCU;
+    body.value()[3] = 0xDDU;
+
+    const charon::eth::tx_params params{
+        {mac_b}, charon::eth::ethertype::ipv4, true, {100U, 5U, true}};
+    ASSERT_EQ(eth_a.transmit(nif_a, params, std::move(tx.value())), charon::core::error::ok);
+
+    ASSERT_EQ(charon::pal::mock::mock_frame_driver<4U>::transfer_wire(drv_a, drv_b), 1U);
+    charon::core::result<charon::core::packet_lease> rx = nif_b.poll_rx();
+    ASSERT_TRUE(rx.has_value());
+    ASSERT_EQ(eth_b.on_rx(nif_b, std::move(rx.value())), charon::core::error::ok);
+
+    EXPECT_EQ(rx_ipv4.m_calls, 1U);
+    EXPECT_TRUE(rx_ipv4.m_last_header.has_vlan);
+    EXPECT_EQ(rx_ipv4.m_last_header.vlan.vid, 100U);
+    EXPECT_EQ(rx_ipv4.m_last_header.vlan.pcp, 5U);
+    EXPECT_TRUE(rx_ipv4.m_last_header.vlan.dei);
+    EXPECT_EQ(rx_ipv4.m_last_header.type, static_cast<uint16_t>(charon::eth::ethertype::ipv4));
+    EXPECT_EQ(rx_ipv4.m_first_byte, 0xAAU);
+
+    // Reserved VID 4095 rejected on both write and parse.
+    std::array<uint8_t, charon::eth::k_vlan_header_size> raw{};
+    charon::eth::frame_header bad_hdr{{mac_b},
+                                      {mac_a},
+                                      static_cast<uint16_t>(charon::eth::ethertype::ipv4),
+                                      true,
+                                      {4095U, 0U, false}};
+    EXPECT_EQ(charon::eth::write_header(bad_hdr, raw), charon::core::error::invalid_argument);
+
+    bad_hdr.vlan.vid = 42U;
+    ASSERT_EQ(charon::eth::write_header(bad_hdr, raw), charon::core::error::ok);
+    raw[14] = 0x0FU;
+    raw[15] = 0xFFU; // VID = 4095
+    EXPECT_EQ(charon::eth::parse_header(raw).err(), charon::core::error::malformed_packet);
+}
