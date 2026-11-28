@@ -378,3 +378,79 @@ TEST(ipv4_layer, rx_options_martians_fragments_and_handler_table)
               charon::core::error::malformed_packet);
     EXPECT_EQ(ip_layer.stats().rx_malformed, 1U);
 }
+
+TEST(ipv4_layer, cached_protocol_handlers_invalidate_and_reregister)
+{
+    const std::array<uint8_t, 6> mac = {0x02U, 0x33U, 0x00U, 0x00U, 0x00U, 0x01U};
+    charon::pal::mock::mock_frame_driver<4U> drv(mac);
+    charon::pal::mock::mock_clock clock;
+    charon::core::packet_pool<1600U, 8U, 64U> pool;
+    charon::core::event_bus<4U, 8U> bus;
+    charon::netif::network_interface nif(0U, {drv, pool, bus});
+    ASSERT_EQ(nif.set_ipv4_config({
+                  charon::netif::ipv4_address::from_octets(10U, 0U, 0U, 1U),
+                  charon::netif::ipv4_address::from_octets(255U, 255U, 255U, 0U),
+                  charon::netif::ipv4_address::any(),
+              }),
+              charon::core::error::ok);
+
+    charon::eth::ethernet_layer eth_layer;
+    charon::arp::arp_layer arp_layer({eth_layer, bus, clock});
+    charon::ipv4::ipv4_layer ip_layer({eth_layer, arp_layer});
+    const charon::eth::frame_header dummy_eth{
+        {mac},
+        {{0x02U, 0x33U, 0x00U, 0x00U, 0x00U, 0x02U}},
+        static_cast<uint16_t>(charon::eth::ethertype::ipv4),
+    };
+
+    const auto make_datagram = [&](const charon::ipv4::protocol proto) -> charon::core::packet_lease
+    {
+        charon::core::result<charon::core::packet_lease> pkt = pool.acquire(0U);
+        EXPECT_TRUE(pkt.has_value());
+        charon::core::result<std::span<uint8_t>> span = pkt.value()->append(24U);
+        EXPECT_TRUE(span.has_value());
+        charon::ipv4::header hdr{};
+        hdr.total_length = 24U;
+        hdr.ttl = 64U;
+        hdr.proto = static_cast<uint8_t>(proto);
+        hdr.src = charon::netif::ipv4_address::from_octets(10U, 0U, 0U, 2U);
+        hdr.dst = charon::netif::ipv4_address::from_octets(10U, 0U, 0U, 1U);
+        EXPECT_EQ(charon::ipv4::write_header(hdr, span.value()), charon::core::error::ok);
+        return std::move(pkt.value());
+    };
+
+    const std::array<charon::ipv4::protocol, 3> cached_protos = {
+        charon::ipv4::protocol::icmp,
+        charon::ipv4::protocol::tcp,
+        charon::ipv4::protocol::udp,
+    };
+
+    uint32_t expected_unknown = 0U;
+    for (const charon::ipv4::protocol proto : cached_protos)
+    {
+        ipv4_capture_handler first;
+        ipv4_capture_handler second;
+
+        ASSERT_EQ(ip_layer.register_handler(proto, first), charon::core::error::ok);
+        EXPECT_EQ(ip_layer.on_eth_payload(nif, dummy_eth, make_datagram(proto)),
+                  charon::core::error::ok);
+        EXPECT_EQ(first.m_calls, 1U);
+
+        // Unregister must invalidate the cached slot so no stale dispatch occurs.
+        ASSERT_EQ(ip_layer.unregister_handler(proto), charon::core::error::ok);
+        EXPECT_EQ(ip_layer.on_eth_payload(nif, dummy_eth, make_datagram(proto)),
+                  charon::core::error::unsupported_protocol);
+        ++expected_unknown;
+        EXPECT_EQ(first.m_calls, 1U);
+        EXPECT_EQ(ip_layer.stats().rx_unhandled, expected_unknown);
+
+        // Re-register with a new handler and confirm dispatch resumes.
+        ASSERT_EQ(ip_layer.register_handler(proto, second), charon::core::error::ok);
+        EXPECT_EQ(ip_layer.on_eth_payload(nif, dummy_eth, make_datagram(proto)),
+                  charon::core::error::ok);
+        EXPECT_EQ(first.m_calls, 1U);
+        EXPECT_EQ(second.m_calls, 1U);
+
+        ASSERT_EQ(ip_layer.unregister_handler(proto), charon::core::error::ok);
+    }
+}

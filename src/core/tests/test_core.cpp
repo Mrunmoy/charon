@@ -312,6 +312,98 @@ TEST(core_checksum, rfc1624_checksum_adjust_matches_full_recomputation_and_wraps
     EXPECT_TRUE(charon::core::verify_checksum(wrap_msg));
 }
 
+TEST(core_checksum, verify_checksum_20_matches_generic_and_rejects_corruption)
+{
+    // Standard IPv4 header: valid, payload bit-flip rejected, checksum field bit-flip rejected.
+    std::array<uint8_t, 20> hdr20 = {0x45U, 0x00U, 0x00U, 0x3CU, 0x1CU, 0x46U, 0x40U,
+                                     0x00U, 0x40U, 0x06U, 0x00U, 0x00U, 0xACU, 0x10U,
+                                     0x0AU, 0x63U, 0xACU, 0x10U, 0x0AU, 0x0CU};
+    const uint16_t hcsum = charon::core::internet_checksum(hdr20);
+    hdr20[10] = static_cast<uint8_t>((hcsum >> 8U) & 0xFFU);
+    hdr20[11] = static_cast<uint8_t>(hcsum & 0xFFU);
+    EXPECT_TRUE(charon::core::verify_checksum_20(hdr20));
+    EXPECT_EQ(charon::core::verify_checksum_20(hdr20), charon::core::verify_checksum(hdr20));
+
+    std::array<uint8_t, 20> bad_payload = hdr20;
+    bad_payload[19] ^= 0x01U;
+    EXPECT_FALSE(charon::core::verify_checksum_20(bad_payload));
+    EXPECT_EQ(charon::core::verify_checksum_20(bad_payload),
+              charon::core::verify_checksum(bad_payload));
+
+    std::array<uint8_t, 20> bad_csum = hdr20;
+    bad_csum[10] ^= 0x04U;
+    EXPECT_FALSE(charon::core::verify_checksum_20(bad_csum));
+    EXPECT_EQ(charon::core::verify_checksum_20(bad_csum), charon::core::verify_checksum(bad_csum));
+
+    // Edge headers: all-zero, all-0xFF, and carry-heavy patterns must match verify_checksum.
+    std::array<uint8_t, 20> zero20{};
+    EXPECT_EQ(charon::core::verify_checksum_20(zero20), charon::core::verify_checksum(zero20));
+    zero20[10] = 0xFFU;
+    zero20[11] = 0xFFU;
+    EXPECT_TRUE(charon::core::verify_checksum_20(zero20));
+    EXPECT_EQ(charon::core::verify_checksum_20(zero20), charon::core::verify_checksum(zero20));
+
+    std::array<uint8_t, 20> ff20{};
+    ff20.fill(0xFFU);
+    EXPECT_TRUE(charon::core::verify_checksum_20(ff20));
+    EXPECT_EQ(charon::core::verify_checksum_20(ff20), charon::core::verify_checksum(ff20));
+
+    std::array<uint8_t, 20> carry20{};
+    carry20.fill(0xFEU);
+    carry20[10] = 0x00U;
+    carry20[11] = 0x00U;
+    const uint16_t ccsum = charon::core::internet_checksum(carry20);
+    carry20[10] = static_cast<uint8_t>((ccsum >> 8U) & 0xFFU);
+    carry20[11] = static_cast<uint8_t>(ccsum & 0xFFU);
+    EXPECT_TRUE(charon::core::verify_checksum_20(carry20));
+    EXPECT_EQ(charon::core::verify_checksum_20(carry20), charon::core::verify_checksum(carry20));
+
+    // Deterministic varied headers (both valid and corrupted).
+    uint32_t rng = 0x12345678U;
+    for (uint32_t trial = 0U; trial < 32U; ++trial)
+    {
+        std::array<uint8_t, 20> buf{};
+        for (uint8_t& byte : buf)
+        {
+            rng = (rng * 1664525U) + 1013904223U;
+            byte = static_cast<uint8_t>(rng >> 24U);
+        }
+        EXPECT_EQ(charon::core::verify_checksum_20(buf), charon::core::verify_checksum(buf));
+        buf[10] = 0x00U;
+        buf[11] = 0x00U;
+        const uint16_t ck = charon::core::internet_checksum(buf);
+        buf[10] = static_cast<uint8_t>((ck >> 8U) & 0xFFU);
+        buf[11] = static_cast<uint8_t>(ck & 0xFFU);
+        EXPECT_TRUE(charon::core::verify_checksum_20(buf));
+        EXPECT_EQ(charon::core::verify_checksum_20(buf), charon::core::verify_checksum(buf));
+    }
+}
+
+TEST(core_checksum, streaming_add_u16_and_add_u32_no_overflow)
+{
+    // Over 65,536 calls to add_u16(0xFFFF) would wrap an unfolded uint32_t accumulator.
+    constexpr uint32_t k_u16_calls = 70000U;
+    charon::core::checksum_accumulator acc16;
+    for (uint32_t i = 0U; i < k_u16_calls; ++i)
+    {
+        acc16.add_u16(0xFFFFU);
+    }
+    acc16.add_u16(0x1234U);
+    const std::array<uint8_t, 2> ref_bytes = {0x12U, 0x34U};
+    EXPECT_EQ(acc16.finalize(), charon::core::internet_checksum(ref_bytes));
+
+    // Over 32,768 calls to add_u32(0xFFFFFFFF) would wrap an unfolded uint32_t accumulator.
+    constexpr uint32_t k_u32_calls = 40000U;
+    charon::core::checksum_accumulator acc32;
+    for (uint32_t i = 0U; i < k_u32_calls; ++i)
+    {
+        acc32.add_u32(0xFFFFFFFFU);
+    }
+    acc32.add_u32(0x12345678U);
+    const std::array<uint8_t, 4> ref32_bytes = {0x12U, 0x34U, 0x56U, 0x78U};
+    EXPECT_EQ(acc32.finalize(), charon::core::internet_checksum(ref32_bytes));
+}
+
 // ── ring_buffer ──────────────────────────────────────────────
 
 TEST(core_ring_buffer, fifo_wraparound_and_exhaustion)

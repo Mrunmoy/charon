@@ -35,3 +35,18 @@ An empirical `-flto` experiment confirmed that the remaining ~1.4× gap on tiny 
 3. Virtual `packet_allocator` indirection on pool acquire/release.
 
 Keeping the clean runtime-polymorphic SOLID architecture was chosen over moving the entire stack into header-only templates, since host throughput already reaches **3.31–5.15 Mpkt/s** (far beyond embedded 100 Mbps / 1 Gbps wire rates) while keeping compile times fast and ARM flash under `41 KiB`.
+
+## Inline Checksum & O(1) L2/L3 Handler Fast Paths (PR #22)
+
+### Environment & Build Flags
+- **Host:** Linux x86_64, `Intel(R) Core(TM) i7-8700K CPU @ 3.70GHz` (12 logical CPUs, up to 4.70 GHz turbo, CPU frequency scaling enabled).
+- **Host compiler & flags:** `g++ 11.4.0` (Ubuntu 22.04), `-DCMAKE_BUILD_TYPE=Release -DCHARON_BUILD_BENCHMARKS=ON` (`-O3 -DNDEBUG -std=c++20 -fno-exceptions -fno-rtti`).
+- **ARM compiler & flags:** `arm-none-eabi-g++ 12.3.1` (`nix develop .#arm`, `nixos-24.05`), `-Os -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections`.
+- **Benchmark invocation:** `./build/bench/benchmarks/bench_charon_vs_lwip --benchmark_repetitions=5 --benchmark_report_aggregates_only=true --benchmark_min_time=0.1s`.
+
+### Changes & Measured Impact
+- **Inline `core::checksum_accumulator` (`add_u16`, `add_u32`, `finalize`):** Moved the hot scalar accumulation methods into `checksum.hpp` (keeping per-call one's-complement folding via `detail::fold_to_u16` so unbounded streaming calls can never overflow `uint32_t`). Eliminated 5–8 cross-TU calls per IPv4/UDP packet.
+- **Fixed-extent `core::verify_checksum_20`:** Added an inline 20-byte header verifier used by `ipv4::parse_header` for standard option-free IPv4 headers.
+- **O(1) L2/L3 handler fast paths:** Added cached pointers for IPv4 in `eth::ethernet_layer` (`m_ipv4_handler`) and ICMP/TCP/UDP in `ipv4::ipv4_layer` (unified through `cached_slot()`), plus unicast-first ordering in `ipv4_layer::accept_destination`.
+- **Results & run-to-run variance:** On the same host under lower background load and higher turbo clock than the PR #20 run, both `charon` and `lwIP 2.2.0` measured faster in absolute nanoseconds (e.g., lwIP's 1460 B checksum moved from 142 ns to 51.9 ns while `charon` moved from 101 ns to 54.0 ns). Comparing within the same 5-run invocation, `charon` reached **142 ns (7.06 M pkt/s)** on full-stack ICMPv4 Echo (within 36 ns of lwIP's 106 ns), **78.5 / 137 ns** on UDP TX 64 B / 1024 B (within 11–21 ns of lwIP), **129 ns** on UDP RX 1024 B (within 27 ns of lwIP), and **7.98 ns** on Packet Pool alloc+free (**1.30× faster than lwIP**), at **42,134 B (`41.1 KiB`)** ARM Cortex-M4F flash and **0 B** static RAM with **102/102** tests passing.
+

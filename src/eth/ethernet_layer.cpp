@@ -43,6 +43,10 @@ core::error ethernet_layer::register_handler(const ethertype type,
         {
             entry.type = raw_type;
             entry.handler = &handler;
+            if (type == ethertype::ipv4)
+            {
+                m_ipv4_handler = &handler;
+            }
             return core::error::ok;
         }
     }
@@ -58,6 +62,10 @@ core::error ethernet_layer::unregister_handler(const ethertype type) noexcept
         {
             entry.type = 0U;
             entry.handler = nullptr;
+            if (type == ethertype::ipv4)
+            {
+                m_ipv4_handler = nullptr;
+            }
             return core::error::ok;
         }
     }
@@ -201,6 +209,10 @@ bool ethernet_layer::accept_destination(const netif::network_interface& nif,
 
 ethertype_handler* ethernet_layer::find_handler(const uint16_t type) const noexcept
 {
+    if (type == static_cast<uint16_t>(ethertype::ipv4))
+    {
+        return m_ipv4_handler;
+    }
     for (const handler_entry& entry : m_handlers)
     {
         if (entry.handler != nullptr && entry.type == type)

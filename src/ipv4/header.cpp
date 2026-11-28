@@ -32,7 +32,10 @@ core::result<header> parse_header(const std::span<const uint8_t> datagram) noexc
     }
 
     // RFC 1122 Section 3.2.1.2: silently discard datagrams with invalid header checksum.
-    if (!core::verify_checksum(datagram.subspan(0U, ihl_bytes)))
+    const bool cksum_ok = (ihl_bytes == k_min_header_size)
+                              ? core::verify_checksum_20(datagram.first<k_min_header_size>())
+                              : core::verify_checksum(datagram.subspan(0U, ihl_bytes));
+    if (!cksum_ok)
     {
         return core::error::bad_checksum;
     }

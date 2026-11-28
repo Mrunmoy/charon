@@ -49,6 +49,10 @@ core::error ipv4_layer::register_handler(const protocol proto, protocol_handler&
         {
             entry.proto = raw;
             entry.handler = &handler;
+            if (protocol_handler** const slot = cached_slot(raw); slot != nullptr)
+            {
+                *slot = &handler;
+            }
             return core::error::ok;
         }
     }
@@ -64,6 +68,10 @@ core::error ipv4_layer::unregister_handler(const protocol proto) noexcept
         {
             entry.proto = 0U;
             entry.handler = nullptr;
+            if (protocol_handler** const slot = cached_slot(raw); slot != nullptr)
+            {
+                *slot = nullptr;
+            }
             return core::error::ok;
         }
     }
@@ -283,6 +291,11 @@ core::error ipv4_layer::on_eth_payload(netif::network_interface& nif,
 bool ipv4_layer::accept_destination(const netif::network_interface& nif,
                                     const netif::ipv4_address dst) const noexcept
 {
+    const netif::ipv4_config& cfg = nif.ipv4();
+    if (!cfg.address.is_unspecified() && dst == cfg.address)
+    {
+        return true;
+    }
     if (dst.is_limited_broadcast() || dst == k_all_hosts_mcast)
     {
         return true;
@@ -292,20 +305,53 @@ bool ipv4_layer::accept_destination(const netif::network_interface& nif,
     {
         return true;
     }
-    const netif::ipv4_config& cfg = nif.ipv4();
     if (cfg.address.is_unspecified())
     {
         return false;
     }
-    if (dst == cfg.address)
-    {
-        return true;
-    }
     return dst.is_directed_broadcast(cfg.address, cfg.netmask);
+}
+
+protocol_handler** ipv4_layer::cached_slot(const uint8_t proto) noexcept
+{
+    if (proto == static_cast<uint8_t>(protocol::udp))
+    {
+        return &m_udp_handler;
+    }
+    if (proto == static_cast<uint8_t>(protocol::tcp))
+    {
+        return &m_tcp_handler;
+    }
+    if (proto == static_cast<uint8_t>(protocol::icmp))
+    {
+        return &m_icmp_handler;
+    }
+    return nullptr;
+}
+
+protocol_handler* const* ipv4_layer::cached_slot(const uint8_t proto) const noexcept
+{
+    if (proto == static_cast<uint8_t>(protocol::udp))
+    {
+        return &m_udp_handler;
+    }
+    if (proto == static_cast<uint8_t>(protocol::tcp))
+    {
+        return &m_tcp_handler;
+    }
+    if (proto == static_cast<uint8_t>(protocol::icmp))
+    {
+        return &m_icmp_handler;
+    }
+    return nullptr;
 }
 
 protocol_handler* ipv4_layer::find_handler(const uint8_t proto) const noexcept
 {
+    if (protocol_handler* const* const slot = cached_slot(proto); slot != nullptr)
+    {
+        return *slot;
+    }
     for (const handler_entry& entry : m_handlers)
     {
         if (entry.handler != nullptr && entry.proto == proto)

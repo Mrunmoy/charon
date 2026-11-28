@@ -158,12 +158,17 @@ private:
 
     [[nodiscard]] bool accept_destination(const netif::network_interface& nif,
                                           netif::ipv4_address dst) const noexcept;
+    [[nodiscard]] protocol_handler** cached_slot(uint8_t proto) noexcept;
+    [[nodiscard]] protocol_handler* const* cached_slot(uint8_t proto) const noexcept;
     [[nodiscard]] protocol_handler* find_handler(uint8_t proto) const noexcept;
 
     eth::ethernet_layer& m_eth;
     arp::arp_layer& m_arp;
     const multicast_filter* m_multicast_filter{nullptr};
     std::array<handler_entry, k_max_handlers> m_handlers{};
+    protocol_handler* m_icmp_handler{nullptr};
+    protocol_handler* m_tcp_handler{nullptr};
+    protocol_handler* m_udp_handler{nullptr};
     ipv4_stats m_stats{};
     uint16_t m_next_id{1U};
 };
