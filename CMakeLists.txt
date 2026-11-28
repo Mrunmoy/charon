@@ -50,6 +50,10 @@ if(CHARON_BUILD_EXAMPLES AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/CMakeL
     add_subdirectory(examples)
 endif()
 
+if(CHARON_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/fuzz/CMakeLists.txt")
+    add_subdirectory(fuzz)
+endif()
+
 # Static allocation verification target for all compiled charon libraries.
 get_property(_charon_libs GLOBAL PROPERTY CHARON_LIBRARY_TARGETS)
 if(_charon_libs AND NOT CMAKE_CROSSCOMPILING)
