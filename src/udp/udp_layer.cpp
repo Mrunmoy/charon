@@ -53,16 +53,16 @@ core::result<uint16_t> udp_layer::bind(const bind_params& params) noexcept
     }
 
     // Reserve a free slot before allocating an ephemeral port so table_full never shifts state.
-    endpoint_entry* slot = nullptr;
-    for (endpoint_entry& entry : m_endpoints)
+    size_t slot_idx = k_max_endpoints;
+    for (size_t i = 0U; i < k_max_endpoints; ++i)
     {
-        if (entry.observer == nullptr)
+        if (m_endpoints[i].observer == nullptr)
         {
-            slot = &entry;
+            slot_idx = i;
             break;
         }
     }
-    if (slot == nullptr)
+    if (slot_idx == k_max_endpoints)
     {
         return core::error::table_full;
     }
@@ -78,9 +78,24 @@ core::result<uint16_t> udp_layer::bind(const bind_params& params) noexcept
         port = eph.value();
     }
 
-    slot->local_port = port;
-    slot->local_ip = params.local_ip;
-    slot->observer = &params.observer;
+    endpoint_entry& slot = m_endpoints[slot_idx];
+    slot.local_port = port;
+    slot.local_ip = params.local_ip;
+    slot.observer = &params.observer;
+    ++m_bound_count;
+    if (!params.local_ip.is_unspecified())
+    {
+        ++m_exact_ip_count;
+    }
+    if (m_bound_count == 1U)
+    {
+        m_single_idx = static_cast<uint8_t>(slot_idx);
+    }
+    const uint8_t next_limit = static_cast<uint8_t>(slot_idx + 1U);
+    if (next_limit > m_active_limit)
+    {
+        m_active_limit = next_limit;
+    }
     return port;
 }
 
@@ -91,14 +106,32 @@ core::error udp_layer::unbind(const uint16_t local_port,
     {
         return core::error::invalid_argument;
     }
-    for (endpoint_entry& entry : m_endpoints)
+    for (size_t i = 0U; i < m_active_limit; ++i)
     {
+        endpoint_entry& entry = m_endpoints[i];
         if (entry.observer != nullptr && entry.local_port == local_port &&
             entry.local_ip == local_ip)
         {
             entry.local_port = 0U;
             entry.local_ip = netif::ipv4_address::any();
             entry.observer = nullptr;
+            --m_bound_count;
+            if (!local_ip.is_unspecified())
+            {
+                --m_exact_ip_count;
+            }
+            uint8_t new_limit = 0U;
+            uint8_t last_idx = 0U;
+            for (size_t j = 0U; j < m_active_limit; ++j)
+            {
+                if (m_endpoints[j].observer != nullptr)
+                {
+                    last_idx = static_cast<uint8_t>(j);
+                    new_limit = static_cast<uint8_t>(j + 1U);
+                }
+            }
+            m_active_limit = new_limit;
+            m_single_idx = last_idx;
             return core::error::ok;
         }
     }
@@ -298,9 +331,25 @@ core::result<uint16_t> udp_layer::allocate_ephemeral_port() noexcept
 datagram_observer* udp_layer::find_observer(const uint16_t dst_port,
                                             const netif::ipv4_address dst_ip) const noexcept
 {
-    datagram_observer* wildcard = nullptr;
-    for (const endpoint_entry& entry : m_endpoints)
+    if (m_bound_count == 0U)
     {
+        return nullptr;
+    }
+    if (m_bound_count == 1U)
+    {
+        const endpoint_entry& only = m_endpoints[m_single_idx];
+        if (only.local_port == dst_port &&
+            (only.local_ip == dst_ip || only.local_ip.is_unspecified()))
+        {
+            return only.observer;
+        }
+        return nullptr;
+    }
+
+    datagram_observer* wildcard = nullptr;
+    for (size_t i = 0U; i < m_active_limit; ++i)
+    {
+        const endpoint_entry& entry = m_endpoints[i];
         if (entry.observer == nullptr || entry.local_port != dst_port)
         {
             continue;
@@ -311,6 +360,10 @@ datagram_observer* udp_layer::find_observer(const uint16_t dst_port,
         }
         if (entry.local_ip.is_unspecified())
         {
+            if (m_exact_ip_count == 0U)
+            {
+                return entry.observer;
+            }
             wildcard = entry.observer;
         }
     }

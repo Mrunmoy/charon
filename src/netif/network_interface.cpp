@@ -21,53 +21,6 @@ network_interface::network_interface(const core::interface_id id, const interfac
 {
 }
 
-// ── observers ────────────────────────────────────────────────
-
-core::interface_id network_interface::id() const noexcept
-{
-    return m_id;
-}
-
-interface_kind network_interface::kind() const noexcept
-{
-    return m_kind;
-}
-
-mac_address network_interface::mac() const noexcept
-{
-    return m_mac;
-}
-
-uint16_t network_interface::mtu() const noexcept
-{
-    return m_mtu;
-}
-
-bool network_interface::link_up() const noexcept
-{
-    return m_link_up;
-}
-
-const ipv4_config& network_interface::ipv4() const noexcept
-{
-    return m_ipv4;
-}
-
-const ipv6_config& network_interface::ipv6() const noexcept
-{
-    return m_ipv6;
-}
-
-const interface_stats& network_interface::stats() const noexcept
-{
-    return m_stats;
-}
-
-core::packet_allocator& network_interface::allocator() noexcept
-{
-    return m_pool;
-}
-
 // ── configuration ────────────────────────────────────────────
 
 core::error network_interface::set_ipv4_config(const ipv4_config& cfg) noexcept
@@ -158,22 +111,6 @@ core::result<core::packet_lease> network_interface::poll_rx() noexcept
 
     ++m_stats.rx_frames;
     return pkt;
-}
-
-core::error network_interface::transmit(core::packet_lease pkt) noexcept
-{
-    if (!pkt)
-    {
-        return core::error::invalid_argument;
-    }
-    const core::error err = m_driver.send_frame(pkt->data());
-    if (err != core::error::ok)
-    {
-        ++m_stats.tx_errors;
-        return err;
-    }
-    ++m_stats.tx_frames;
-    return core::error::ok;
 }
 
 } // namespace charon::netif

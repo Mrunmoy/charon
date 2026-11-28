@@ -118,6 +118,13 @@ private:
 /// @return 16-bit checksum in host byte order.
 [[nodiscard]] uint16_t internet_checksum(std::span<const uint8_t> data) noexcept;
 
+/// @brief Compute the RFC 1071 16-bit Internet checksum over @p data with an initial word sum.
+/// @param seed_sum Pre-accumulated 16-bit host-order word sum (e.g. pseudo-header words).
+/// @param data Input buffer in network byte order, starting on an even 16-bit boundary.
+/// @return 16-bit checksum in host byte order.
+[[nodiscard]] uint16_t internet_checksum_seeded(uint32_t seed_sum,
+                                                std::span<const uint8_t> data) noexcept;
+
 /// @brief Verify that @p data (including its embedded checksum) sums to zero.
 /// @param data Complete header or packet span containing its checksum field.
 /// @return True if the checksum is valid.

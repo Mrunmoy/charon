@@ -404,6 +404,48 @@ TEST(core_checksum, streaming_add_u16_and_add_u32_no_overflow)
     EXPECT_EQ(acc32.finalize(), charon::core::internet_checksum(ref32_bytes));
 }
 
+TEST(core_checksum, internet_checksum_seeded_matches_accumulator_and_handles_large_blocks)
+{
+    // Compare seeded checksum against streaming accumulator across even, odd, and empty spans.
+    const std::array<uint8_t, 15> sample = {0x12U, 0x34U, 0x56U, 0x78U, 0x9AU, 0xBCU, 0xDEU, 0xF0U,
+                                            0xFEU, 0xDCU, 0xBAU, 0x98U, 0x76U, 0x54U, 0x32U};
+    const uint32_t seed_u32_a = 0xC0A8010AU;
+    const uint32_t seed_u32_b = 0xC0A80114U;
+    const uint16_t seed_proto = 17U;
+
+    for (size_t len = 0U; len <= sample.size(); ++len)
+    {
+        const uint16_t udp_len = static_cast<uint16_t>(8U + len);
+        const uint32_t seed = (seed_u32_a >> 16U) + (seed_u32_a & 0xFFFFU) + (seed_u32_b >> 16U) +
+                              (seed_u32_b & 0xFFFFU) + static_cast<uint32_t>(seed_proto) +
+                              static_cast<uint32_t>(udp_len);
+
+        charon::core::checksum_accumulator acc;
+        acc.add_u32(seed_u32_a);
+        acc.add_u32(seed_u32_b);
+        acc.add_u16(seed_proto);
+        acc.add_u16(udp_len);
+        acc.add_bytes(std::span<const uint8_t>(sample).first(len));
+
+        EXPECT_EQ(charon::core::internet_checksum_seeded(
+                      seed, std::span<const uint8_t>(sample).first(len)),
+                  acc.finalize());
+    }
+
+    // Exercise the > 64 KiB multi-block accumulation path (70,001 bytes = 17,500 pairs + 1 byte).
+    std::vector<uint8_t> large(70001U, 0xFEU);
+    large[0] = 0x12U;
+    large[32768] = 0x34U;
+    large[70000] = 0x56U;
+    charon::core::checksum_accumulator ref_acc;
+    for (size_t offset = 0U; offset < large.size(); offset += 4096U)
+    {
+        const size_t chunk = std::min<size_t>(4096U, large.size() - offset);
+        ref_acc.add_bytes(std::span<const uint8_t>(large.data() + offset, chunk));
+    }
+    EXPECT_EQ(charon::core::internet_checksum(large), ref_acc.finalize());
+}
+
 // ── ring_buffer ──────────────────────────────────────────────
 
 TEST(core_ring_buffer, fifo_wraparound_and_exhaustion)

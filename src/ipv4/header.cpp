@@ -87,20 +87,18 @@ core::error write_header(const header& hdr, const std::span<uint8_t> out) noexce
     core::store_be32(h.subspan<12U, 4U>(), hdr.src.value);
     core::store_be32(h.subspan<16U, 4U>(), hdr.dst.value);
 
-    // Compute the 20-byte IPv4 header checksum via checksum_accumulator using in-register fields.
+    // Compute the 20-byte IPv4 header checksum directly from in-register fields.
+    // Max sum of 9 x 16-bit words is 9 * 0xFFFF = 0x8FFF7, which cannot overflow uint32_t.
     const uint16_t w0 = static_cast<uint16_t>((static_cast<uint16_t>(k_ver_ihl) << 8U) |
                                               static_cast<uint16_t>(hdr.dscp_ecn));
     const uint16_t w4 = static_cast<uint16_t>((static_cast<uint16_t>(hdr.ttl) << 8U) |
                                               static_cast<uint16_t>(hdr.proto));
-    core::checksum_accumulator acc;
-    acc.add_u16(w0);
-    acc.add_u16(hdr.total_length);
-    acc.add_u16(hdr.identification);
-    acc.add_u16(hdr.flags_fragment);
-    acc.add_u16(w4);
-    acc.add_u32(hdr.src.value);
-    acc.add_u32(hdr.dst.value);
-    core::store_be16(h.subspan<10U, 2U>(), acc.finalize());
+    const uint32_t sum = static_cast<uint32_t>(w0) + static_cast<uint32_t>(hdr.total_length) +
+                         static_cast<uint32_t>(hdr.identification) +
+                         static_cast<uint32_t>(hdr.flags_fragment) + static_cast<uint32_t>(w4) +
+                         (hdr.src.value >> 16U) + (hdr.src.value & 0xFFFFU) +
+                         (hdr.dst.value >> 16U) + (hdr.dst.value & 0xFFFFU);
+    core::store_be16(h.subspan<10U, 2U>(), static_cast<uint16_t>(~core::detail::fold_to_u16(sum)));
     return core::error::ok;
 }
 

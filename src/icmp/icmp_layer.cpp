@@ -101,12 +101,6 @@ core::error icmp_layer::on_ipv4_payload(netif::network_interface& nif, const ipv
 
     const header& hdr = parsed.value();
 
-    if (is_deprecated_type(hdr.type))
-    {
-        ++m_stats.rx_deprecated_ignored;
-        return core::error::ok;
-    }
-
     if (hdr.type == static_cast<uint8_t>(message_type::echo_request))
     {
         if (hdr.code != 0U)
@@ -171,6 +165,12 @@ core::error icmp_layer::on_ipv4_payload(netif::network_interface& nif, const ipv
             const std::span<const uint8_t> echo_data = payload->data().subspan(k_header_size);
             m_reply_observer->on_echo_reply({ip_hdr.src, hdr.id, hdr.seq, echo_data});
         }
+        return core::error::ok;
+    }
+
+    if (is_deprecated_type(hdr.type))
+    {
+        ++m_stats.rx_deprecated_ignored;
         return core::error::ok;
     }
 

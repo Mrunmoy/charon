@@ -179,11 +179,17 @@ private:
     [[nodiscard]] datagram_observer* find_observer(uint16_t dst_port,
                                                    netif::ipv4_address dst_ip) const noexcept;
 
+    static_assert(k_max_endpoints <= 255U, "Endpoint index metadata uses uint8_t");
+
     ipv4::ipv4_layer& m_ipv4;
     pal::entropy_source* m_entropy{nullptr};
     std::array<endpoint_entry, k_max_endpoints> m_endpoints{};
     udp_stats m_stats{};
     uint16_t m_next_ephemeral{k_ephemeral_port_min};
+    uint8_t m_bound_count{0U};
+    uint8_t m_exact_ip_count{0U};
+    uint8_t m_active_limit{0U};
+    uint8_t m_single_idx{0U};
 };
 
 } // namespace charon::udp
