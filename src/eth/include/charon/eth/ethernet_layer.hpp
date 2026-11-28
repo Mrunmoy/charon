@@ -135,6 +135,7 @@ private:
     [[nodiscard]] ethertype_handler* find_handler(uint16_t type) const noexcept;
 
     std::array<handler_entry, k_max_handlers> m_handlers{};
+    ethertype_handler* m_ipv4_handler{nullptr};
     ethernet_stats m_stats{};
     bool m_promiscuous{false};
 };

@@ -3,7 +3,7 @@
 [![CI](https://github.com/Mrunmoy/charon/actions/workflows/ci.yml/badge.svg)](https://github.com/Mrunmoy/charon/actions/workflows/ci.yml)
 ![C++20](https://img.shields.io/badge/C%2B%2B-20-blue)
 ![Zero Heap Alloc](https://img.shields.io/badge/heap%20alloc-0%20bytes-brightgreen)
-![ARM Cortex-M4F Flash](https://img.shields.io/badge/ARM%20Cortex--M4F%20Flash-40.8%20KiB-informational)
+![ARM Cortex-M4F Flash](https://img.shields.io/badge/ARM%20Cortex--M4F%20Flash-41.1%20KiB-informational)
 ![Sanitizers](https://img.shields.io/badge/sanitizers-ASan%20%2B%20UBSan-brightgreen)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
@@ -22,13 +22,13 @@ Full measured tables (all 16 ARM Cortex-M4F archives, caller-owned instance `siz
 
 | Metric (5-run median, `-O3`) | `charon` | `lwIP 2.2.0` (`NO_SYS=1`) | Relative |
 | :--- | ---: | ---: | :--- |
-| **ARM Cortex-M4F Flash** (`-Os`, 16 dual-stack libs) | **41,730 B (40.8 KiB)** | — | Measured via `arm-none-eabi-size` |
+| **ARM Cortex-M4F Flash** (`-Os`, 16 dual-stack libs) | **42,064 B (41.1 KiB)** | — | Measured via `arm-none-eabi-size` |
 | **ARM Cortex-M4F Library Static RAM** (`.data + .bss`) | **0 B** *(caller-owned)* | Global pools in `.bss` | Host x86_64 PIE adds 480 B `.data` |
-| **RFC 1071 Checksum (1460 B)** | **101 ns (13.52 GiB/s)** | 142 ns (9.56 GiB/s) | `charon` 1.41× faster |
-| **Packet Pool Alloc + Free** | **9.05 ns (110.4 M/s)** | 14.1 ns (71.1 M/s) | `charon` 1.56× faster |
-| **UDP TX 1024 B (Eth+IPv4+ARP+UDP)** | 297 ns (3.21 GiB/s) | **216 ns (4.41 GiB/s)** | `lwIP` 1.38× faster |
-| **UDP RX 1024 B (Eth+IPv4+UDP)** | 323 ns (2.95 GiB/s) | **208 ns (4.58 GiB/s)** | `lwIP` 1.55× faster |
-| **ICMPv4 Echo 64 B (full stack)** | 302 ns (3.31 M pkt/s) | **208 ns (4.81 M pkt/s)** | `lwIP` 1.45× faster |
+| **Packet Pool Alloc + Free** | **7.98 ns (125.3 M/s)** | 10.4 ns (96.4 M/s) | `charon` 1.30× faster |
+| **RFC 1071 Checksum (1460 B)** | 54.0 ns (25.18 GiB/s) | **51.9 ns (26.22 GiB/s)** | Within 4% of lwIP |
+| **UDP TX 1024 B (Eth+IPv4+ARP+UDP)** | 137 ns (6.98 GiB/s) | **116 ns (8.25 GiB/s)** | Within 18% (21 ns) |
+| **UDP RX 1024 B (Eth+IPv4+UDP)** | 129 ns (7.39 GiB/s) | **102 ns (9.37 GiB/s)** | Within 26% (27 ns) |
+| **ICMPv4 Echo 64 B (full stack)** | 142 ns (7.06 M pkt/s) | **106 ns (9.41 M pkt/s)** | Within 34% (36 ns) |
 
 ## Architecture Overview
 

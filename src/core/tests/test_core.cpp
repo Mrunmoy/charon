@@ -310,6 +310,21 @@ TEST(core_checksum, rfc1624_checksum_adjust_matches_full_recomputation_and_wraps
     wrap_msg[2] = static_cast<uint8_t>((wrap_upd >> 8U) & 0xFFU);
     wrap_msg[3] = static_cast<uint8_t>(wrap_upd & 0xFFU);
     EXPECT_TRUE(charon::core::verify_checksum(wrap_msg));
+
+    // verify_checksum_20 fast path for 20-byte headers (valid, single-bit flip, all-0xFF).
+    std::array<uint8_t, 20> hdr20 = {0x45U, 0x00U, 0x00U, 0x3CU, 0x1CU, 0x46U, 0x40U,
+                                     0x00U, 0x40U, 0x06U, 0x00U, 0x00U, 0xACU, 0x10U,
+                                     0x0AU, 0x63U, 0xACU, 0x10U, 0x0AU, 0x0CU};
+    const uint16_t hcsum = charon::core::internet_checksum(hdr20);
+    hdr20[10] = static_cast<uint8_t>((hcsum >> 8U) & 0xFFU);
+    hdr20[11] = static_cast<uint8_t>(hcsum & 0xFFU);
+    EXPECT_TRUE(charon::core::verify_checksum_20(hdr20));
+    hdr20[19] ^= 0x01U;
+    EXPECT_FALSE(charon::core::verify_checksum_20(hdr20));
+
+    std::array<uint8_t, 20> ff20{};
+    ff20.fill(0xFFU);
+    EXPECT_TRUE(charon::core::verify_checksum_20(ff20));
 }
 
 // ── ring_buffer ──────────────────────────────────────────────

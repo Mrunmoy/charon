@@ -3,40 +3,12 @@
 
 #include "charon/core/checksum.hpp"
 
-#include "charon/core/byte_order.hpp"
-
-#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstring>
 
 namespace charon::core
 {
-
-// ── file-local ───────────────────────────────────────────────
-
-namespace
-{
-
-[[nodiscard]] constexpr uint16_t fold_sum(uint32_t sum) noexcept
-{
-    sum = (sum & 0xFFFFU) + (sum >> 16U);
-    sum = (sum & 0xFFFFU) + (sum >> 16U);
-    return static_cast<uint16_t>(sum);
-}
-
-[[nodiscard]] constexpr uint32_t fold_u64(const uint64_t sum) noexcept
-{
-    const uint64_t folded32 = (sum & 0xFFFFFFFFULL) + (sum >> 32U);
-    return static_cast<uint32_t>((folded32 & 0xFFFFFFFFULL) + (folded32 >> 32U));
-}
-
-[[nodiscard]] constexpr uint16_t swap16(const uint16_t v) noexcept
-{
-    return static_cast<uint16_t>((v << 8U) | (v >> 8U));
-}
-
-} // namespace
 
 // ── accumulation ─────────────────────────────────────────────
 
@@ -92,10 +64,10 @@ void checksum_accumulator::add_bytes(const std::span<const uint8_t> data) noexce
         remaining -= 2U;
     }
 
-    uint16_t chunk_folded = fold_sum(fold_u64(chunk_sum));
+    uint16_t chunk_folded = detail::fold_checksum32(detail::fold_checksum64(chunk_sum));
     if constexpr (std::endian::native == std::endian::little)
     {
-        chunk_folded = swap16(chunk_folded);
+        chunk_folded = detail::swap16_checksum(chunk_folded);
     }
     m_sum += static_cast<uint32_t>(chunk_folded);
 
@@ -106,38 +78,7 @@ void checksum_accumulator::add_bytes(const std::span<const uint8_t> data) noexce
         m_odd_pending = true;
     }
 
-    m_sum = fold_sum(m_sum);
-}
-
-void checksum_accumulator::add_u16(const uint16_t value) noexcept
-{
-    if (!m_odd_pending)
-    {
-        m_sum += static_cast<uint32_t>(value);
-        m_sum = fold_sum(m_sum);
-        return;
-    }
-    std::array<uint8_t, 2> bytes{};
-    store_be16(bytes, value);
-    add_bytes(bytes);
-}
-
-void checksum_accumulator::add_u32(const uint32_t value) noexcept
-{
-    if (!m_odd_pending)
-    {
-        m_sum += (value >> 16U) + (value & 0xFFFFU);
-        m_sum = fold_sum(m_sum);
-        return;
-    }
-    std::array<uint8_t, 4> bytes{};
-    store_be32(bytes, value);
-    add_bytes(bytes);
-}
-
-uint16_t checksum_accumulator::finalize() const noexcept
-{
-    return static_cast<uint16_t>(~fold_sum(m_sum));
+    m_sum = detail::fold_checksum32(m_sum);
 }
 
 // ── free helpers ─────────────────────────────────────────────

@@ -6,11 +6,37 @@
 
 #pragma once
 
+#include <array>
+#include <bit>
 #include <cstdint>
+#include <cstring>
 #include <span>
 
 namespace charon::core
 {
+
+namespace detail
+{
+
+[[nodiscard]] constexpr uint16_t fold_checksum32(uint32_t sum) noexcept
+{
+    sum = (sum & 0xFFFFU) + (sum >> 16U);
+    sum = (sum & 0xFFFFU) + (sum >> 16U);
+    return static_cast<uint16_t>(sum);
+}
+
+[[nodiscard]] constexpr uint32_t fold_checksum64(const uint64_t sum) noexcept
+{
+    const uint64_t folded32 = (sum & 0xFFFFFFFFULL) + (sum >> 32U);
+    return static_cast<uint32_t>((folded32 & 0xFFFFFFFFULL) + (folded32 >> 32U));
+}
+
+[[nodiscard]] constexpr uint16_t swap16_checksum(const uint16_t v) noexcept
+{
+    return static_cast<uint16_t>((v << 8U) | (v >> 8U));
+}
+
+} // namespace detail
 
 /// @brief Streaming RFC 1071 one's-complement checksum accumulator.
 /// @note Handles arbitrary chunk boundaries, including odd-length chunks.
@@ -30,15 +56,44 @@ public:
 
     /// @brief Accumulate a 16-bit value already in host byte order.
     /// @param value 16-bit unsigned integer to add.
-    void add_u16(uint16_t value) noexcept;
+    void add_u16(const uint16_t value) noexcept
+    {
+        if (!m_odd_pending)
+        {
+            m_sum += static_cast<uint32_t>(value);
+            return;
+        }
+        const std::array<uint8_t, 2> bytes = {
+            static_cast<uint8_t>((value >> 8U) & 0xFFU),
+            static_cast<uint8_t>(value & 0xFFU),
+        };
+        add_bytes(bytes);
+    }
 
     /// @brief Accumulate a 32-bit value already in host byte order.
     /// @param value 32-bit unsigned integer to add.
-    void add_u32(uint32_t value) noexcept;
+    void add_u32(const uint32_t value) noexcept
+    {
+        if (!m_odd_pending)
+        {
+            m_sum += (value >> 16U) + (value & 0xFFFFU);
+            return;
+        }
+        const std::array<uint8_t, 4> bytes = {
+            static_cast<uint8_t>((value >> 24U) & 0xFFU),
+            static_cast<uint8_t>((value >> 16U) & 0xFFU),
+            static_cast<uint8_t>((value >> 8U) & 0xFFU),
+            static_cast<uint8_t>(value & 0xFFU),
+        };
+        add_bytes(bytes);
+    }
 
     /// @brief Fold carries and return the one's-complement 16-bit checksum.
     /// @return 16-bit Internet checksum in host byte order (ready for @ref store_be16).
-    [[nodiscard]] uint16_t finalize() const noexcept;
+    [[nodiscard]] constexpr uint16_t finalize() const noexcept
+    {
+        return static_cast<uint16_t>(~detail::fold_checksum32(m_sum));
+    }
 
 private:
     uint32_t m_sum{0};
@@ -57,6 +112,28 @@ private:
 /// @return True if the checksum is valid.
 [[nodiscard]] bool verify_checksum(std::span<const uint8_t> data) noexcept;
 
+/// @brief Fast inline RFC 1071 checksum verification for fixed 20-byte headers (e.g. IPv4).
+/// @param header20 Exact 20-byte header span in network byte order.
+/// @return True if the header checksum is valid.
+[[nodiscard]] inline bool verify_checksum_20(const std::span<const uint8_t, 20> header20) noexcept
+{
+    uint32_t w0 = 0U;
+    uint32_t w1 = 0U;
+    uint32_t w2 = 0U;
+    uint32_t w3 = 0U;
+    uint32_t w4 = 0U;
+    std::memcpy(&w0, header20.data(), 4U);
+    std::memcpy(&w1, header20.data() + 4U, 4U);
+    std::memcpy(&w2, header20.data() + 8U, 4U);
+    std::memcpy(&w3, header20.data() + 12U, 4U);
+    std::memcpy(&w4, header20.data() + 16U, 4U);
+    const uint64_t sum = static_cast<uint64_t>(w0) + static_cast<uint64_t>(w1) +
+                         static_cast<uint64_t>(w2) + static_cast<uint64_t>(w3) +
+                         static_cast<uint64_t>(w4);
+    // Note: checking ~fold == 0 is endian-independent because ~0xFFFF == 0x0000 in both orders.
+    return detail::fold_checksum32(detail::fold_checksum64(sum)) == 0xFFFFU;
+}
+
 /// @brief Incrementally update an RFC 1071 checksum when one 16-bit word changes (RFC 1624 Eq. 3).
 /// @param old_csum Existing 16-bit checksum in host byte order.
 /// @param old_word Previous 16-bit data word in host byte order.
@@ -65,12 +142,10 @@ private:
 [[nodiscard]] constexpr uint16_t checksum_adjust(const uint16_t old_csum, const uint16_t old_word,
                                                  const uint16_t new_word) noexcept
 {
-    uint32_t sum = static_cast<uint32_t>(static_cast<uint16_t>(~old_csum)) +
-                   static_cast<uint32_t>(static_cast<uint16_t>(~old_word)) +
-                   static_cast<uint32_t>(new_word);
-    sum = (sum & 0xFFFFU) + (sum >> 16U);
-    sum = (sum & 0xFFFFU) + (sum >> 16U);
-    return static_cast<uint16_t>(~sum);
+    const uint32_t sum = static_cast<uint32_t>(static_cast<uint16_t>(~old_csum)) +
+                         static_cast<uint32_t>(static_cast<uint16_t>(~old_word)) +
+                         static_cast<uint32_t>(new_word);
+    return static_cast<uint16_t>(~detail::fold_checksum32(sum));
 }
 
 } // namespace charon::core

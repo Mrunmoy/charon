@@ -164,6 +164,9 @@ private:
     arp::arp_layer& m_arp;
     const multicast_filter* m_multicast_filter{nullptr};
     std::array<handler_entry, k_max_handlers> m_handlers{};
+    protocol_handler* m_icmp_handler{nullptr};
+    protocol_handler* m_tcp_handler{nullptr};
+    protocol_handler* m_udp_handler{nullptr};
     ipv4_stats m_stats{};
     uint16_t m_next_id{1U};
 };
