@@ -18,6 +18,13 @@ arp_layer::arp_layer(const arp_deps deps, const arp_config cfg) noexcept
 {
 }
 
+// ── configuration ────────────────────────────────────────────
+
+void arp_layer::set_observer(arp_observer* const observer) noexcept
+{
+    m_observer = observer;
+}
+
 // ── observers ────────────────────────────────────────────────
 
 const arp_stats& arp_layer::stats() const noexcept
@@ -255,6 +262,15 @@ core::error arp_layer::on_eth_payload(netif::network_interface& nif,
     bool merged = false;
     bool newly_resolved = false;
     core::error first_err = core::error::ok;
+
+    if (m_observer != nullptr)
+    {
+        const core::error obs_err = m_observer->on_arp_packet(nif, pkt);
+        if (obs_err != core::error::ok)
+        {
+            first_err = obs_err;
+        }
+    }
 
     // RFC 826: If sender IP is already in our table for this interface, update its MAC mapping.
     if (!pkt.sender_ip.is_unspecified())

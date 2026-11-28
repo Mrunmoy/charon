@@ -64,6 +64,22 @@ struct pending_tx
     core::packet_lease payload{};              ///< Owned packet buffer with L2 headroom.
 };
 
+/// @brief Optional non-owning observer notified of every validated inbound ARP packet.
+/// @note Used by RFC 5227 Address Conflict Detection (@ref charon::acd::acd_client).
+class arp_observer
+{
+public:
+    /// @brief Invoked after an inbound ARP packet passes format and sender-MAC validation.
+    /// @param nif Receiving network interface.
+    /// @param pkt Decoded ARP packet.
+    /// @return @ref core::error::ok or a transmission/processing error.
+    [[nodiscard]] virtual core::error on_arp_packet(netif::network_interface& nif,
+                                                    const packet& pkt) noexcept = 0;
+
+protected:
+    ~arp_observer() noexcept = default;
+};
+
 /// @brief Static RFC 826 ARP cache, responder, and bounded pending-packet queue.
 class arp_layer final : public eth::ethertype_handler
 {
@@ -85,6 +101,12 @@ public:
     arp_layer& operator=(const arp_layer&) = delete;
     arp_layer(arp_layer&&) = delete;
     arp_layer& operator=(arp_layer&&) = delete;
+
+    // ── configuration ────────────────────────────────────────
+
+    /// @brief Attach or detach an optional @ref arp_observer (must outlive attachment).
+    /// @param observer Non-owning observer pointer, or nullptr to detach.
+    void set_observer(arp_observer* observer) noexcept;
 
     // ── observers ────────────────────────────────────────────
 
@@ -189,6 +211,7 @@ private:
     core::event_publisher& m_events;
     pal::monotonic_clock& m_clock;
     arp_config m_config;
+    arp_observer* m_observer{nullptr};
     std::array<cache_entry, k_max_entries> m_entries{};
     std::array<pending_slot, k_max_pending> m_pending{};
     arp_stats m_stats{};
