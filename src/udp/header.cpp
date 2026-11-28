@@ -24,7 +24,7 @@ uint16_t compute_ipv4_checksum(const ipv4_pseudo_header& pseudo,
     return acc.finalize();
 }
 
-core::result<header> parse_header(const ipv4_pseudo_header& pseudo,
+core::result<header> parse_header(const ipv4_endpoints& endpoints,
                                   const std::span<const uint8_t> udp_segment) noexcept
 {
     if (udp_segment.size() < k_header_size)
@@ -46,7 +46,7 @@ core::result<header> parse_header(const ipv4_pseudo_header& pseudo,
     // RFC 768: A transmitted checksum of 0x0000 means the sender omitted the checksum over IPv4.
     if (hdr.checksum != 0U)
     {
-        const ipv4_pseudo_header verify_pseudo{pseudo.src, pseudo.dst, hdr.length};
+        const ipv4_pseudo_header verify_pseudo{endpoints.src, endpoints.dst, hdr.length};
         if (compute_ipv4_checksum(verify_pseudo, udp_segment.first(hdr.length)) != 0U)
         {
             return core::error::bad_checksum;
@@ -56,7 +56,7 @@ core::result<header> parse_header(const ipv4_pseudo_header& pseudo,
     return hdr;
 }
 
-core::error write_segment_header(const header& hdr, const ipv4_pseudo_header& pseudo,
+core::error write_segment_header(const port_pair& ports, const ipv4_endpoints& endpoints,
                                  const std::span<uint8_t> udp_segment) noexcept
 {
     if (udp_segment.size() < k_header_size ||
@@ -66,12 +66,12 @@ core::error write_segment_header(const header& hdr, const ipv4_pseudo_header& ps
     }
 
     const uint16_t seg_len = static_cast<uint16_t>(udp_segment.size());
-    core::store_be16(udp_segment.subspan<0U, 2U>(), hdr.src_port);
-    core::store_be16(udp_segment.subspan<2U, 2U>(), hdr.dst_port);
+    core::store_be16(udp_segment.subspan<0U, 2U>(), ports.src);
+    core::store_be16(udp_segment.subspan<2U, 2U>(), ports.dst);
     core::store_be16(udp_segment.subspan<4U, 2U>(), seg_len);
     core::store_be16(udp_segment.subspan<6U, 2U>(), 0U);
 
-    const ipv4_pseudo_header tx_pseudo{pseudo.src, pseudo.dst, seg_len};
+    const ipv4_pseudo_header tx_pseudo{endpoints.src, endpoints.dst, seg_len};
     uint16_t csum = compute_ipv4_checksum(tx_pseudo, udp_segment);
     // RFC 768: If the computed checksum is zero, it is transmitted as all ones (0xFFFF).
     if (csum == 0U)

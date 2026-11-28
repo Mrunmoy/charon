@@ -21,6 +21,11 @@ inline constexpr size_t k_tx_headroom =
 inline constexpr uint32_t k_ephemeral_span =
     static_cast<uint32_t>(k_ephemeral_port_max - k_ephemeral_port_min) + 1U;
 
+[[nodiscard]] constexpr bool is_valid(const send_params& params) noexcept
+{
+    return params.src_port != 0U && params.dst_port != 0U && !params.dst_ip.is_unspecified();
+}
+
 } // namespace
 
 // ── construction ─────────────────────────────────────────────
@@ -42,6 +47,26 @@ const udp_stats& udp_layer::stats() const noexcept
 
 core::result<uint16_t> udp_layer::bind(const bind_params& params) noexcept
 {
+    if (params.local_port != 0U && is_bound(params.local_port, params.local_ip))
+    {
+        return core::error::already_exists;
+    }
+
+    // Reserve a free slot before allocating an ephemeral port so table_full never shifts state.
+    endpoint_entry* slot = nullptr;
+    for (endpoint_entry& entry : m_endpoints)
+    {
+        if (entry.observer == nullptr)
+        {
+            slot = &entry;
+            break;
+        }
+    }
+    if (slot == nullptr)
+    {
+        return core::error::table_full;
+    }
+
     uint16_t port = params.local_port;
     if (port == 0U)
     {
@@ -52,22 +77,11 @@ core::result<uint16_t> udp_layer::bind(const bind_params& params) noexcept
         }
         port = eph.value();
     }
-    else if (is_bound(port, params.local_ip))
-    {
-        return core::error::already_exists;
-    }
 
-    for (endpoint_entry& entry : m_endpoints)
-    {
-        if (entry.observer == nullptr)
-        {
-            entry.local_port = port;
-            entry.local_ip = params.local_ip;
-            entry.observer = &params.observer;
-            return port;
-        }
-    }
-    return core::error::table_full;
+    slot->local_port = port;
+    slot->local_ip = params.local_ip;
+    slot->observer = &params.observer;
+    return port;
 }
 
 core::error udp_layer::unbind(const uint16_t local_port,
@@ -96,7 +110,7 @@ core::error udp_layer::unbind(const uint16_t local_port,
 core::error udp_layer::send(netif::network_interface& nif, const send_params& params,
                             const std::span<const uint8_t> payload) noexcept
 {
-    if (params.src_port == 0U || params.dst_port == 0U || params.dst_ip.is_unspecified())
+    if (!is_valid(params))
     {
         ++m_stats.tx_errors;
         return core::error::invalid_argument;
@@ -126,8 +140,7 @@ core::error udp_layer::send(netif::network_interface& nif, const send_params& pa
 core::error udp_layer::send_buffer(netif::network_interface& nif, const send_params& params,
                                    core::packet_lease payload) noexcept
 {
-    if (!payload || params.src_port == 0U || params.dst_port == 0U ||
-        params.dst_ip.is_unspecified())
+    if (!payload || !is_valid(params))
     {
         ++m_stats.tx_errors;
         return core::error::invalid_argument;
@@ -140,9 +153,9 @@ core::error udp_layer::send_buffer(netif::network_interface& nif, const send_par
         return hdr_span.err();
     }
 
-    const header udp_hdr{params.src_port, params.dst_port, 0U, 0U};
-    const ipv4_pseudo_header pseudo{nif.ipv4().address, params.dst_ip, 0U};
-    const core::error write_err = write_segment_header(udp_hdr, pseudo, payload->data());
+    const port_pair ports{params.src_port, params.dst_port};
+    const ipv4_endpoints endpoints{nif.ipv4().address, params.dst_ip};
+    const core::error write_err = write_segment_header(ports, endpoints, payload->data());
     if (write_err != core::error::ok)
     {
         ++m_stats.tx_errors;
@@ -174,8 +187,8 @@ core::error udp_layer::on_ipv4_payload(netif::network_interface& nif, const ipv4
         return core::error::invalid_argument;
     }
 
-    const ipv4_pseudo_header pseudo{ip_hdr.src, ip_hdr.dst, 0U};
-    const core::result<header> parsed = parse_header(pseudo, payload->data());
+    const ipv4_endpoints endpoints{ip_hdr.src, ip_hdr.dst};
+    const core::result<header> parsed = parse_header(endpoints, payload->data());
     if (!parsed)
     {
         if (parsed.err() == core::error::bad_checksum)
@@ -258,6 +271,12 @@ core::result<uint16_t> udp_layer::allocate_ephemeral_port() noexcept
         if (m_entropy->next_u32(rnd) == core::error::ok)
         {
             candidate = static_cast<uint16_t>(k_ephemeral_port_min + (rnd % k_ephemeral_span));
+        }
+        else
+        {
+            // Keep UDP usable on embedded targets if an entropy source transiently fails,
+            // while surfacing the degradation via udp_stats::entropy_failures.
+            ++m_stats.entropy_failures;
         }
     }
 

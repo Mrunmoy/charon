@@ -59,7 +59,11 @@ struct bind_params
 {
     uint16_t local_port{0};         ///< Local port (0 requests an ephemeral port in 49152..65535).
     netif::ipv4_address local_ip{}; ///< Specific local IPv4 address, or 0.0.0.0 for wildcard.
-    datagram_observer& observer;    ///< Callback receiving matching datagrams (must outlive bind).
+    /// @brief Callback receiving matching datagrams.
+    /// @warning The observer instance must remain alive until @ref udp_layer::unbind is called.
+    /// @note Calling @ref udp_layer::send, @ref udp_layer::send_buffer, @ref udp_layer::bind, or
+    ///       @ref udp_layer::unbind from inside @ref datagram_observer::on_udp_datagram is safe.
+    datagram_observer& observer;
 };
 
 /// @brief Parameters for sending an outbound UDP datagram.
@@ -81,6 +85,8 @@ struct udp_stats
     uint32_t rx_no_port{0};      ///< Valid datagrams with no matching bound endpoint.
     uint32_t tx_sent{0};         ///< Datagrams passed to IPv4 for transmission.
     uint32_t tx_errors{0};       ///< Outbound validation, buffer allocation, or IPv4 TX failures.
+    uint32_t entropy_failures{
+        0}; ///< Entropy source errors that fell back to sequential port selection.
 };
 
 /// @brief Layer-4 UDP demultiplexer and transmitter with fixed-capacity endpoint table.

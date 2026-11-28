@@ -9,6 +9,7 @@
 #include "charon/ipv4/ipv4_layer.hpp"
 #include "charon/netif/address.hpp"
 #include "charon/netif/network_interface.hpp"
+#include "charon/pal/entropy_source.hpp"
 #include "charon/pal/mock_platform.hpp"
 #include "charon/udp/header.hpp"
 #include "charon/udp/udp_layer.hpp"
@@ -31,22 +32,22 @@ public:
     void on_udp_datagram(const charon::udp::datagram_info& info,
                          const std::span<const uint8_t> payload) noexcept override
     {
-        ++m_count;
-        m_src_ip = info.src_ip;
-        m_dst_ip = info.dst_ip;
-        m_src_port = info.src_port;
-        m_dst_port = info.dst_port;
-        m_payload_len = std::min(payload.size(), m_payload.size());
-        std::copy_n(payload.begin(), m_payload_len, m_payload.begin());
+        ++count;
+        src_ip = info.src_ip;
+        dst_ip = info.dst_ip;
+        src_port = info.src_port;
+        dst_port = info.dst_port;
+        payload_len = std::min(payload.size(), last_payload.size());
+        std::copy_n(payload.begin(), payload_len, last_payload.begin());
     }
 
-    size_t m_count{0};
-    charon::netif::ipv4_address m_src_ip{};
-    charon::netif::ipv4_address m_dst_ip{};
-    uint16_t m_src_port{0};
-    uint16_t m_dst_port{0};
-    std::array<uint8_t, 64> m_payload{};
-    size_t m_payload_len{0};
+    size_t count{0};
+    charon::netif::ipv4_address src_ip{};
+    charon::netif::ipv4_address dst_ip{};
+    uint16_t src_port{0};
+    uint16_t dst_port{0};
+    std::array<uint8_t, 64> last_payload{};
+    size_t payload_len{0};
 };
 
 class echo_server final : public charon::udp::datagram_observer
@@ -60,31 +61,66 @@ public:
     void on_udp_datagram(const charon::udp::datagram_info& info,
                          const std::span<const uint8_t> payload) noexcept override
     {
-        ++m_received;
+        ++received;
         const charon::udp::send_params reply{
             info.dst_port,
             info.src_ip,
             info.src_port,
         };
-        m_last_err = m_udp.send(info.nif, reply, payload);
+        last_err = m_udp.send(info.nif, reply, payload);
     }
 
-    size_t m_received{0};
-    charon::core::error m_last_err{charon::core::error::ok};
+    size_t received{0};
+    charon::core::error last_err{charon::core::error::ok};
 
 private:
     charon::udp::udp_layer& m_udp;
+};
+
+class failing_entropy final : public charon::pal::entropy_source
+{
+public:
+    [[nodiscard]] charon::core::error fill_bytes(std::span<uint8_t> /*out*/) noexcept override
+    {
+        return charon::core::error::io_error;
+    }
 };
 
 } // namespace
 
 TEST(udp_header, round_trip_checksum_zero_mapping_and_validation)
 {
-    const charon::netif::ipv4_address src =
-        charon::netif::ipv4_address::from_octets(192U, 168U, 1U, 10U);
-    const charon::netif::ipv4_address dst =
-        charon::netif::ipv4_address::from_octets(192U, 168U, 1U, 20U);
-    const charon::udp::ipv4_pseudo_header pseudo{src, dst, 0U};
+    // Independent fixed test vector:
+    // src=192.168.1.1, dst=192.168.1.2, proto=17, len=12, sport=5001 (0x1389), dport=53 (0x0035),
+    // payload="abcd" (0x6162, 0x6364) -> expected RFC 768 checksum = 0xA3FD.
+    const charon::udp::ipv4_endpoints vec_ep{
+        charon::netif::ipv4_address::from_octets(192U, 168U, 1U, 1U),
+        charon::netif::ipv4_address::from_octets(192U, 168U, 1U, 2U),
+    };
+    std::array<uint8_t, 12> vec_seg{
+        0x13U, 0x89U, 0x00U, 0x35U, 0x00U, 0x0CU, 0xA3U, 0xFDU, 'a', 'b', 'c', 'd',
+    };
+    const charon::core::result<charon::udp::header> vec_parsed =
+        charon::udp::parse_header(vec_ep, vec_seg);
+    ASSERT_TRUE(vec_parsed.has_value());
+    EXPECT_EQ(vec_parsed.value().src_port, 5001U);
+    EXPECT_EQ(vec_parsed.value().dst_port, 53U);
+    EXPECT_EQ(vec_parsed.value().length, 12U);
+    EXPECT_EQ(vec_parsed.value().checksum, 0xA3FDU);
+
+    std::array<uint8_t, 12> vec_out{};
+    vec_out[8] = 'a';
+    vec_out[9] = 'b';
+    vec_out[10] = 'c';
+    vec_out[11] = 'd';
+    ASSERT_EQ(charon::udp::write_segment_header({5001U, 53U}, vec_ep, vec_out),
+              charon::core::error::ok);
+    EXPECT_EQ(vec_out, vec_seg);
+
+    const charon::udp::ipv4_endpoints ep{
+        charon::netif::ipv4_address::from_octets(192U, 168U, 1U, 10U),
+        charon::netif::ipv4_address::from_octets(192U, 168U, 1U, 20U),
+    };
 
     // Normal odd-length payload round-trip.
     std::array<uint8_t, 13> seg{};
@@ -94,13 +130,12 @@ TEST(udp_header, round_trip_checksum_zero_mapping_and_validation)
     seg[11] = 'l';
     seg[12] = 'o';
 
-    const charon::udp::header expected{12345U, 53U, 13U, 0U};
-    ASSERT_EQ(charon::udp::write_segment_header(expected, pseudo, seg), charon::core::error::ok);
+    ASSERT_EQ(charon::udp::write_segment_header({12345U, 53U}, ep, seg), charon::core::error::ok);
     const uint16_t wire_csum =
         charon::core::load_be16(std::span<const uint8_t>(seg).subspan<6U, 2U>());
     EXPECT_NE(wire_csum, 0U);
 
-    const charon::core::result<charon::udp::header> parsed = charon::udp::parse_header(pseudo, seg);
+    const charon::core::result<charon::udp::header> parsed = charon::udp::parse_header(ep, seg);
     ASSERT_TRUE(parsed.has_value());
     EXPECT_EQ(parsed.value().src_port, 12345U);
     EXPECT_EQ(parsed.value().dst_port, 53U);
@@ -109,43 +144,38 @@ TEST(udp_header, round_trip_checksum_zero_mapping_and_validation)
 
     // Flipping a payload bit triggers bad_checksum.
     seg[12] ^= 0x01U;
-    EXPECT_EQ(charon::udp::parse_header(pseudo, seg).err(), charon::core::error::bad_checksum);
+    EXPECT_EQ(charon::udp::parse_header(ep, seg).err(), charon::core::error::bad_checksum);
 
     // RFC 768: Zero checksum on wire means omitted over IPv4 and is accepted.
     charon::core::store_be16(std::span<uint8_t>(seg).subspan<6U, 2U>(), 0U);
-    const charon::core::result<charon::udp::header> no_csum =
-        charon::udp::parse_header(pseudo, seg);
+    const charon::core::result<charon::udp::header> no_csum = charon::udp::parse_header(ep, seg);
     ASSERT_TRUE(no_csum.has_value());
     EXPECT_EQ(no_csum.value().checksum, 0U);
 
     // RFC 768: A payload whose raw one's-complement checksum is 0x0000 MUST be encoded as 0xFFFF.
     std::array<uint8_t, 10> zero_seg{};
-    const charon::udp::header zhdr{1000U, 2000U, 10U, 0U};
-    ASSERT_EQ(charon::udp::write_segment_header(zhdr, pseudo, zero_seg), charon::core::error::ok);
-    // Compute the 2-byte payload value that drives the raw checksum to 0x0000.
+    const charon::udp::port_pair zports{1000U, 2000U};
+    ASSERT_EQ(charon::udp::write_segment_header(zports, ep, zero_seg), charon::core::error::ok);
     const uint16_t base_csum =
         charon::core::load_be16(std::span<const uint8_t>(zero_seg).subspan<6U, 2U>());
     charon::core::store_be16(std::span<uint8_t>(zero_seg).subspan<8U, 2U>(), base_csum);
-    ASSERT_EQ(charon::udp::write_segment_header(zhdr, pseudo, zero_seg), charon::core::error::ok);
+    ASSERT_EQ(charon::udp::write_segment_header(zports, ep, zero_seg), charon::core::error::ok);
     EXPECT_EQ(charon::core::load_be16(std::span<const uint8_t>(zero_seg).subspan<6U, 2U>()),
               0xFFFFU);
     const charon::core::result<charon::udp::header> zparsed =
-        charon::udp::parse_header(pseudo, zero_seg);
+        charon::udp::parse_header(ep, zero_seg);
     ASSERT_TRUE(zparsed.has_value());
     EXPECT_EQ(zparsed.value().checksum, 0xFFFFU);
 
     // Invalid lengths: truncated buffer, header length < 8, header length > buffer size.
     const std::array<uint8_t, 7> short_buf{};
-    EXPECT_EQ(charon::udp::parse_header(pseudo, short_buf).err(),
-              charon::core::error::invalid_length);
+    EXPECT_EQ(charon::udp::parse_header(ep, short_buf).err(), charon::core::error::invalid_length);
 
     std::array<uint8_t, 8> bad_len{};
     charon::core::store_be16(std::span<uint8_t>(bad_len).subspan<4U, 2U>(), 7U);
-    EXPECT_EQ(charon::udp::parse_header(pseudo, bad_len).err(),
-              charon::core::error::invalid_length);
+    EXPECT_EQ(charon::udp::parse_header(ep, bad_len).err(), charon::core::error::invalid_length);
     charon::core::store_be16(std::span<uint8_t>(bad_len).subspan<4U, 2U>(), 12U);
-    EXPECT_EQ(charon::udp::parse_header(pseudo, bad_len).err(),
-              charon::core::error::invalid_length);
+    EXPECT_EQ(charon::udp::parse_header(ep, bad_len).err(), charon::core::error::invalid_length);
 }
 
 TEST(udp_layer, end_to_end_two_peer_echo_and_zero_copy_send)
@@ -242,15 +272,15 @@ TEST(udp_layer, end_to_end_two_peer_echo_and_zero_copy_send)
     }
     EXPECT_EQ(total_frames_moved, 4U);
 
-    EXPECT_EQ(server.m_received, 1U);
-    EXPECT_EQ(server.m_last_err, charon::core::error::ok);
-    EXPECT_EQ(client_rx.m_count, 1U);
-    EXPECT_EQ(client_rx.m_src_ip, ip_b);
-    EXPECT_EQ(client_rx.m_dst_ip, ip_a);
-    EXPECT_EQ(client_rx.m_src_port, 7000U);
-    EXPECT_EQ(client_rx.m_dst_port, client_port.value());
-    ASSERT_EQ(client_rx.m_payload_len, msg.size());
-    EXPECT_TRUE(std::equal(msg.begin(), msg.end(), client_rx.m_payload.begin()));
+    EXPECT_EQ(server.received, 1U);
+    EXPECT_EQ(server.last_err, charon::core::error::ok);
+    EXPECT_EQ(client_rx.count, 1U);
+    EXPECT_EQ(client_rx.src_ip, ip_b);
+    EXPECT_EQ(client_rx.dst_ip, ip_a);
+    EXPECT_EQ(client_rx.src_port, 7000U);
+    EXPECT_EQ(client_rx.dst_port, client_port.value());
+    ASSERT_EQ(client_rx.payload_len, msg.size());
+    EXPECT_TRUE(std::equal(msg.begin(), msg.end(), client_rx.last_payload.begin()));
 
     // Zero-copy empty datagram via send_buffer().
     charon::core::result<charon::core::packet_lease> empty_buf = pool_a.acquire(48U);
@@ -269,8 +299,8 @@ TEST(udp_layer, end_to_end_two_peer_echo_and_zero_copy_send)
     ASSERT_TRUE(rx_a.has_value());
     EXPECT_EQ(eth_a.on_rx(nif_a, std::move(rx_a.value())), charon::core::error::ok);
 
-    EXPECT_EQ(client_rx.m_count, 2U);
-    EXPECT_EQ(client_rx.m_payload_len, 0U);
+    EXPECT_EQ(client_rx.count, 2U);
+    EXPECT_EQ(client_rx.payload_len, 0U);
     EXPECT_EQ(pool_a.available(), 8U);
     EXPECT_EQ(pool_b.available(), 8U);
 }
@@ -286,6 +316,7 @@ TEST(udp_layer, endpoint_table_precedence_and_error_paths)
         charon::netif::ipv4_address::from_octets(255U, 255U, 255U, 0U);
 
     charon::pal::mock::mock_clock clk(0U);
+    failing_entropy bad_rng;
     charon::pal::mock::mock_frame_driver<8U> drv(mac);
     charon::core::packet_pool<256U, 4U, 64U> pool;
     charon::core::event_bus<4U, 8U> bus;
@@ -296,7 +327,7 @@ TEST(udp_layer, endpoint_table_precedence_and_error_paths)
     charon::eth::ethernet_layer eth;
     charon::arp::arp_layer arp({eth, bus, clk});
     charon::ipv4::ipv4_layer ipv4({eth, arp});
-    charon::udp::udp_layer udp({ipv4, nullptr});
+    charon::udp::udp_layer udp({ipv4, &bad_rng});
 
     datagram_recorder wild_rec;
     datagram_recorder exact_rec;
@@ -312,19 +343,26 @@ TEST(udp_layer, endpoint_table_precedence_and_error_paths)
     ip_hdr.dst = local_ip;
     ip_hdr.proto = static_cast<uint8_t>(charon::ipv4::protocol::udp);
 
-    // Unicast to local_ip:5000 hits exact_rec.
+    // Unicast to local_ip:5000 with trailing bytes beyond UDP length exercises trim(hdr.length).
     charon::core::result<charon::core::packet_lease> p1 = pool.acquire(0U);
     ASSERT_TRUE(p1.has_value());
-    charon::core::result<std::span<uint8_t>> s1 = p1.value()->append(10U);
+    charon::core::result<std::span<uint8_t>> s1 = p1.value()->append(14U);
     ASSERT_TRUE(s1.has_value());
     s1.value()[8] = 0xAAU;
     s1.value()[9] = 0xBBU;
-    ASSERT_EQ(charon::udp::write_segment_header({4000U, 5000U, 10U, 0U}, {peer_ip, local_ip, 10U},
-                                                s1.value()),
+    s1.value()[10] = 0xDEU;
+    s1.value()[11] = 0xADU;
+    s1.value()[12] = 0xBEU;
+    s1.value()[13] = 0xEFU;
+    ASSERT_EQ(charon::udp::write_segment_header({4000U, 5000U}, {peer_ip, local_ip},
+                                                s1.value().first(10U)),
               charon::core::error::ok);
     EXPECT_EQ(udp.on_ipv4_payload(nif, ip_hdr, std::move(p1.value())), charon::core::error::ok);
-    EXPECT_EQ(exact_rec.m_count, 1U);
-    EXPECT_EQ(wild_rec.m_count, 0U);
+    EXPECT_EQ(exact_rec.count, 1U);
+    EXPECT_EQ(exact_rec.payload_len, 2U);
+    EXPECT_EQ(exact_rec.last_payload[0], 0xAAU);
+    EXPECT_EQ(exact_rec.last_payload[1], 0xBBU);
+    EXPECT_EQ(wild_rec.count, 0U);
 
     // Broadcast to 255.255.255.255:5000 hits wild_rec.
     charon::ipv4::header bcast_ip = ip_hdr;
@@ -333,19 +371,18 @@ TEST(udp_layer, endpoint_table_precedence_and_error_paths)
     ASSERT_TRUE(p2.has_value());
     charon::core::result<std::span<uint8_t>> s2 = p2.value()->append(8U);
     ASSERT_TRUE(s2.has_value());
-    ASSERT_EQ(charon::udp::write_segment_header({4000U, 5000U, 8U, 0U}, {peer_ip, bcast_ip.dst, 8U},
-                                                s2.value()),
-              charon::core::error::ok);
+    ASSERT_EQ(
+        charon::udp::write_segment_header({4000U, 5000U}, {peer_ip, bcast_ip.dst}, s2.value()),
+        charon::core::error::ok);
     EXPECT_EQ(udp.on_ipv4_payload(nif, bcast_ip, std::move(p2.value())), charon::core::error::ok);
-    EXPECT_EQ(wild_rec.m_count, 1U);
+    EXPECT_EQ(wild_rec.count, 1U);
 
     // Unbound port increments rx_no_port and returns ok.
     charon::core::result<charon::core::packet_lease> p3 = pool.acquire(0U);
     ASSERT_TRUE(p3.has_value());
     charon::core::result<std::span<uint8_t>> s3 = p3.value()->append(8U);
     ASSERT_TRUE(s3.has_value());
-    ASSERT_EQ(charon::udp::write_segment_header({4000U, 9999U, 8U, 0U}, {peer_ip, local_ip, 8U},
-                                                s3.value()),
+    ASSERT_EQ(charon::udp::write_segment_header({4000U, 9999U}, {peer_ip, local_ip}, s3.value()),
               charon::core::error::ok);
     EXPECT_EQ(udp.on_ipv4_payload(nif, ip_hdr, std::move(p3.value())), charon::core::error::ok);
     EXPECT_EQ(udp.stats().rx_no_port, 1U);
@@ -355,9 +392,8 @@ TEST(udp_layer, endpoint_table_precedence_and_error_paths)
     ASSERT_TRUE(p4.has_value());
     charon::core::result<std::span<uint8_t>> s4 = p4.value()->append(8U);
     ASSERT_TRUE(s4.has_value());
-    ASSERT_EQ(
-        charon::udp::write_segment_header({4000U, 0U, 8U, 0U}, {peer_ip, local_ip, 8U}, s4.value()),
-        charon::core::error::ok);
+    ASSERT_EQ(charon::udp::write_segment_header({4000U, 0U}, {peer_ip, local_ip}, s4.value()),
+              charon::core::error::ok);
     EXPECT_EQ(udp.on_ipv4_payload(nif, ip_hdr, std::move(p4.value())),
               charon::core::error::malformed_packet);
     EXPECT_EQ(udp.stats().rx_malformed, 1U);
@@ -367,24 +403,32 @@ TEST(udp_layer, endpoint_table_precedence_and_error_paths)
     ASSERT_TRUE(p5.has_value());
     charon::core::result<std::span<uint8_t>> s5 = p5.value()->append(8U);
     ASSERT_TRUE(s5.has_value());
-    ASSERT_EQ(charon::udp::write_segment_header({4000U, 5000U, 8U, 0U}, {peer_ip, local_ip, 8U},
-                                                s5.value()),
+    ASSERT_EQ(charon::udp::write_segment_header({4000U, 5000U}, {peer_ip, local_ip}, s5.value()),
               charon::core::error::ok);
     s5.value()[6] ^= 0xFFU;
     EXPECT_EQ(udp.on_ipv4_payload(nif, ip_hdr, std::move(p5.value())),
               charon::core::error::bad_checksum);
     EXPECT_EQ(udp.stats().rx_bad_checksum, 1U);
 
-    // Fill remaining 6 endpoint slots and verify table_full.
+    // Fill remaining 6 endpoint slots using failing_entropy: increments entropy_failures and falls
+    // back to sequential ephemeral ports starting at k_ephemeral_port_min.
     for (size_t i = 0U; i < 6U; ++i)
     {
-        ASSERT_TRUE(udp.bind({0U, charon::netif::ipv4_address::any(), wild_rec}).has_value());
+        const charon::core::result<uint16_t> p =
+            udp.bind({0U, charon::netif::ipv4_address::any(), wild_rec});
+        ASSERT_TRUE(p.has_value());
+        EXPECT_EQ(p.value(), static_cast<uint16_t>(charon::udp::k_ephemeral_port_min + i));
     }
-    EXPECT_EQ(udp.bind({6000U, charon::netif::ipv4_address::any(), wild_rec}).err(),
+    EXPECT_EQ(udp.stats().entropy_failures, 6U);
+    // Ephemeral bind on a full table fails without calling entropy or advancing the cursor.
+    EXPECT_EQ(udp.bind({0U, charon::netif::ipv4_address::any(), wild_rec}).err(),
               charon::core::error::table_full);
+    EXPECT_EQ(udp.stats().entropy_failures, 6U);
 
-    // Unbind frees a slot; unbinding unknown returns not_found.
+    // Test unbind error paths: port 0 (invalid_argument), never-bound port (not_found),
+    // valid unbind (ok), and duplicate unbind (not_found).
     EXPECT_EQ(udp.unbind(0U), charon::core::error::invalid_argument);
+    EXPECT_EQ(udp.unbind(12345U), charon::core::error::not_found);
     EXPECT_EQ(udp.unbind(5000U, local_ip), charon::core::error::ok);
     EXPECT_EQ(udp.unbind(5000U, local_ip), charon::core::error::not_found);
 
@@ -393,5 +437,11 @@ TEST(udp_layer, endpoint_table_precedence_and_error_paths)
     EXPECT_EQ(udp.send(nif, {5000U, peer_ip, 0U}, {}), charon::core::error::invalid_argument);
     EXPECT_EQ(udp.send(nif, {5000U, charon::netif::ipv4_address::any(), 5000U}, {}),
               charon::core::error::invalid_argument);
-    EXPECT_EQ(udp.stats().tx_errors, 3U);
+
+    // send_buffer with insufficient headroom (< 8 bytes for UDP) fails and increments tx_errors.
+    charon::core::result<charon::core::packet_lease> low_hr = pool.acquire(4U);
+    ASSERT_TRUE(low_hr.has_value());
+    EXPECT_EQ(udp.send_buffer(nif, {5000U, peer_ip, 5001U}, std::move(low_hr.value())),
+              charon::core::error::invalid_length);
+    EXPECT_EQ(udp.stats().tx_errors, 4U);
 }

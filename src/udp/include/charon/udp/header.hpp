@@ -35,6 +35,20 @@ struct header
     uint16_t checksum{0}; ///< Transmitted UDP checksum (0x0000 indicates omitted over IPv4).
 };
 
+/// @brief Source and destination UDP port pair for segment serialization.
+struct port_pair
+{
+    uint16_t src{0}; ///< Source UDP port.
+    uint16_t dst{0}; ///< Destination UDP port.
+};
+
+/// @brief Source and destination IPv4 addresses used in the UDP pseudo-header.
+struct ipv4_endpoints
+{
+    netif::ipv4_address src{}; ///< IPv4 source address.
+    netif::ipv4_address dst{}; ///< IPv4 destination address.
+};
+
 /// @brief IPv4 pseudo-header fields required for RFC 768 UDP checksum calculation.
 struct ipv4_pseudo_header
 {
@@ -52,22 +66,21 @@ struct ipv4_pseudo_header
                                              std::span<const uint8_t> udp_segment) noexcept;
 
 /// @brief Parse and validate a UDP segment header and its IPv4 pseudo-header checksum.
-/// @param pseudo IPv4 pseudo-header (src and dst are used; udp_length is taken from the UDP
-/// header).
+/// @param endpoints Source and destination IPv4 addresses for pseudo-header verification.
 /// @param udp_segment Complete IPv4 payload beginning at the UDP header.
 /// @return Decoded @ref header, @ref core::error::invalid_length, or @ref
 /// core::error::bad_checksum.
-[[nodiscard]] core::result<header> parse_header(const ipv4_pseudo_header& pseudo,
+[[nodiscard]] core::result<header> parse_header(const ipv4_endpoints& endpoints,
                                                 std::span<const uint8_t> udp_segment) noexcept;
 
 /// @brief Serialize a UDP header into @p udp_segment and populate the RFC 768 IPv4 checksum.
-/// @param hdr Header fields (src_port and dst_port are used; length is derived from @p
-/// udp_segment).
-/// @param pseudo IPv4 pseudo-header (src and dst addresses).
+/// @param ports Source and destination UDP ports.
+/// @param endpoints Source and destination IPv4 addresses for pseudo-header checksum calculation.
 /// @param udp_segment Complete UDP segment buffer (8-byte header followed by payload bytes).
 /// @return @ref core::error::ok or @ref core::error::invalid_length.
 /// @note Per RFC 768, a computed checksum of 0x0000 is encoded on the wire as 0xFFFF.
-[[nodiscard]] core::error write_segment_header(const header& hdr, const ipv4_pseudo_header& pseudo,
+[[nodiscard]] core::error write_segment_header(const port_pair& ports,
+                                               const ipv4_endpoints& endpoints,
                                                std::span<uint8_t> udp_segment) noexcept;
 
 } // namespace charon::udp
