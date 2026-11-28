@@ -215,6 +215,7 @@ private:
     std::array<cache_entry, k_max_entries> m_entries{};
     std::array<pending_slot, k_max_pending> m_pending{};
     arp_stats m_stats{};
+    uint8_t m_last_hit{0U};
 };
 
 } // namespace charon::arp
