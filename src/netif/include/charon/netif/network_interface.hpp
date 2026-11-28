@@ -152,6 +152,8 @@ private:
     ipv4_config m_ipv4{};
     ipv6_config m_ipv6{};
     interface_stats m_stats{};
+    mac_address m_mac{};
+    uint16_t m_mtu{1500U};
     bool m_link_up{false};
 };
 
