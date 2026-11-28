@@ -4,21 +4,20 @@
 name: PR Review
 
 on:
-  pull_request:
-    types: [ opened, synchronize, reopened ]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull request number to review"
+        required: true
+        type: number
 
 permissions:
   contents: read
   pull-requests: write
 
-concurrency:
-  group: pr-review-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
-
 jobs:
   review:
     name: Automated Code Review
-    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [ self-hosted, linux, x64, charon ]
     timeout-minutes: 10
 
@@ -30,7 +29,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          HEAD_SHA=$(gh pr view "${{ inputs.pr_number }}" --repo "${{ github.repository }}" --json headRefOid --jq .headRefOid)
           python3 tools/claude_pr_review.py \
             --repo "${{ github.repository }}" \
-            --pr "${{ github.event.pull_request.number }}" \
-            --commit "${{ github.event.pull_request.head.sha }}"
+            --pr "${{ inputs.pr_number }}" \
+            --commit "${HEAD_SHA}"

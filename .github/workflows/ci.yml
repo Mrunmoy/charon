@@ -41,8 +41,9 @@ jobs:
           cmake --build --preset host-sanitizers
           ctest --preset host-sanitizers --output-on-failure
 
-      - name: Configure and build (no tests)
+      - name: Build MinSizeRel (no tests), verify no-alloc and report footprint
         run: |
-          cmake -S . -B build/no-tests -G Ninja -DCHARON_BUILD_TESTS=OFF
+          cmake -S . -B build/no-tests -G Ninja -DCMAKE_BUILD_TYPE=MinSizeRel -DCHARON_BUILD_TESTS=OFF
           cmake --build build/no-tests
           cmake --build build/no-tests --target charon_verify_no_alloc
+          cmake --build build/no-tests --target charon_report_footprint

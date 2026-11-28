@@ -64,6 +64,12 @@ if(_charon_libs AND NOT CMAKE_CROSSCOMPILING)
         COMMENT "Verifying zero dynamic allocation symbols in charon static libraries"
     )
 
+    add_custom_target(charon_report_footprint
+        COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/report_footprint.py" ${_lib_files}
+        DEPENDS ${_charon_libs}
+        COMMENT "Reporting static code and RAM footprint for charon libraries"
+    )
+
     if(CHARON_BUILD_TESTS)
         add_test(
             NAME charon_no_dynamic_allocation
