@@ -12,6 +12,7 @@ on:
 jobs:
   build-and-test:
     name: Build, Test, Sanitizers & Format
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [ self-hosted, linux, x64, charon ]
 
     steps:
@@ -20,7 +21,9 @@ jobs:
 
       - name: Check formatting
         run: |
-          find src -type f \( -name "*.hpp" -o -name "*.cpp" \) -exec clang-format --dry-run --Werror {} +
+          DIRS="src"
+          if [ -d examples ]; then DIRS="$DIRS examples"; fi
+          find $DIRS -type f \( -name "*.hpp" -o -name "*.cpp" \) -exec clang-format --dry-run --Werror {} +
 
       - name: Check no relative includes
         run: |

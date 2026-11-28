@@ -70,21 +70,24 @@ public:
     /// @brief Handle a dispatched network event.
     /// @param event Dispatched event payload.
     /// @note Executed synchronously in the stack's service context. Must not block.
+    /// @note Under @c -fno-exceptions, inspect @p event using @c std::get_if or
+    ///       @c std::holds_alternative rather than @c std::get.
     virtual void on_event(const network_event& event) noexcept = 0;
 
 protected:
     ~event_observer() noexcept = default;
 };
 
-/// @brief Opaque handle identifying a subscription in an @ref event_bus.
+/// @brief Generational handle identifying a subscription in an @ref event_bus.
 struct subscription_handle
 {
-    uint32_t id{0}; ///< Non-zero unique handle ID (0 denotes invalid).
+    uint16_t slot{0};       ///< Subscriber slot index.
+    uint16_t generation{0}; ///< Non-zero generation counter (0 denotes invalid).
 
     /// @brief Return true if this handle refers to a valid subscription.
     [[nodiscard]] constexpr bool valid() const noexcept
     {
-        return id != 0U;
+        return generation != 0U;
     }
 };
 
@@ -109,6 +112,9 @@ class event_bus final : public event_publisher
 {
 public:
     static_assert(MaxSubscribers > 0U, "MaxSubscribers must be non-zero");
+    static_assert(MaxSubscribers <= 0xFFFFU, "MaxSubscribers must fit in uint16_t");
+    static_assert(QueueCapacity > 0U && (QueueCapacity & (QueueCapacity - 1U)) == 0U,
+                  "QueueCapacity must be a non-zero power of two");
 
     static constexpr size_t k_max_subscribers = MaxSubscribers;
     static constexpr size_t k_queue_capacity = QueueCapacity;
@@ -151,37 +157,38 @@ public:
     {
         for (size_t i = 0U; i < k_max_subscribers; ++i)
         {
-            if (m_subscribers[i].observer == nullptr)
+            subscriber_slot& slot = m_subscribers[i];
+            if (slot.observer == nullptr)
             {
-                const uint32_t next_id = allocate_id();
-                m_subscribers[i].observer = &observer;
-                m_subscribers[i].id = next_id;
+                ++slot.generation;
+                if (slot.generation == 0U)
+                {
+                    slot.generation = 1U;
+                }
+                slot.observer = &observer;
                 ++m_subscriber_count;
-                return subscription_handle{next_id};
+                return subscription_handle{static_cast<uint16_t>(i), slot.generation};
             }
         }
         return error::table_full;
     }
 
-    /// @brief Unregister the subscriber identified by @p handle.
+    /// @brief Unregister the subscriber identified by @p handle in O(1).
     /// @return @ref error::ok or @ref error::not_found.
     [[nodiscard]] error unsubscribe(const subscription_handle handle) noexcept
     {
-        if (!handle.valid())
+        if (!handle.valid() || handle.slot >= k_max_subscribers)
         {
             return error::not_found;
         }
-        for (size_t i = 0U; i < k_max_subscribers; ++i)
+        subscriber_slot& slot = m_subscribers[handle.slot];
+        if (slot.observer == nullptr || slot.generation != handle.generation)
         {
-            if (m_subscribers[i].observer != nullptr && m_subscribers[i].id == handle.id)
-            {
-                m_subscribers[i].observer = nullptr;
-                m_subscribers[i].id = 0U;
-                --m_subscriber_count;
-                return error::ok;
-            }
+            return error::not_found;
         }
-        return error::not_found;
+        slot.observer = nullptr;
+        --m_subscriber_count;
+        return error::ok;
     }
 
     // ── publishing & dispatching ─────────────────────────────
@@ -231,23 +238,12 @@ private:
     struct subscriber_slot
     {
         event_observer* observer{nullptr};
-        uint32_t id{0};
+        uint16_t generation{0};
     };
-
-    uint32_t allocate_id() noexcept
-    {
-        ++m_next_id;
-        if (m_next_id == 0U)
-        {
-            m_next_id = 1U;
-        }
-        return m_next_id;
-    }
 
     std::array<subscriber_slot, k_max_subscribers> m_subscribers{};
     ring_buffer<network_event, k_queue_capacity> m_queue{};
     size_t m_subscriber_count{0};
-    uint32_t m_next_id{0};
     uint32_t m_dropped_events{0};
     bool m_dispatching{false};
 };

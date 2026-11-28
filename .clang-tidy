@@ -2,6 +2,7 @@
 # Copyright (c) 2026 Mrunmoy <mrunmoy@gmail.com>
 #
 # Naming and correctness rules from docs/CODING_STANDARD.md sections 2 and 6.
+# Requires clang-tidy >= 15 for misc-const-correctness (provided by flake.nix).
 ---
 Checks: >
   -*,

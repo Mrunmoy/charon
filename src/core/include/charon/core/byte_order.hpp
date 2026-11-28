@@ -17,38 +17,34 @@
 namespace charon::core
 {
 
-// ── big-endian load / store ──────────────────────────────────
+namespace detail
+{
 
-/// @brief Decode an unsigned 16-bit big-endian integer from two octets.
-[[nodiscard]] constexpr uint16_t load_be16(const uint8_t* ptr) noexcept
+[[nodiscard]] constexpr uint16_t load_be16_unchecked(const uint8_t* ptr) noexcept
 {
     return static_cast<uint16_t>((static_cast<uint16_t>(ptr[0]) << 8U) |
                                  static_cast<uint16_t>(ptr[1]));
 }
 
-/// @brief Decode an unsigned 32-bit big-endian integer from four octets.
-[[nodiscard]] constexpr uint32_t load_be32(const uint8_t* ptr) noexcept
+[[nodiscard]] constexpr uint32_t load_be32_unchecked(const uint8_t* ptr) noexcept
 {
     return (static_cast<uint32_t>(ptr[0]) << 24U) | (static_cast<uint32_t>(ptr[1]) << 16U) |
            (static_cast<uint32_t>(ptr[2]) << 8U) | static_cast<uint32_t>(ptr[3]);
 }
 
-/// @brief Decode an unsigned 64-bit big-endian integer from eight octets.
-[[nodiscard]] constexpr uint64_t load_be64(const uint8_t* ptr) noexcept
+[[nodiscard]] constexpr uint64_t load_be64_unchecked(const uint8_t* ptr) noexcept
 {
-    return (static_cast<uint64_t>(load_be32(ptr)) << 32U) |
-           static_cast<uint64_t>(load_be32(ptr + 4));
+    return (static_cast<uint64_t>(load_be32_unchecked(ptr)) << 32U) |
+           static_cast<uint64_t>(load_be32_unchecked(ptr + 4));
 }
 
-/// @brief Encode an unsigned 16-bit integer into two octets in big-endian order.
-constexpr void store_be16(uint8_t* ptr, const uint16_t val) noexcept
+constexpr void store_be16_unchecked(uint8_t* ptr, const uint16_t val) noexcept
 {
     ptr[0] = static_cast<uint8_t>((val >> 8U) & 0xFFU);
     ptr[1] = static_cast<uint8_t>(val & 0xFFU);
 }
 
-/// @brief Encode an unsigned 32-bit integer into four octets in big-endian order.
-constexpr void store_be32(uint8_t* ptr, const uint32_t val) noexcept
+constexpr void store_be32_unchecked(uint8_t* ptr, const uint32_t val) noexcept
 {
     ptr[0] = static_cast<uint8_t>((val >> 24U) & 0xFFU);
     ptr[1] = static_cast<uint8_t>((val >> 16U) & 0xFFU);
@@ -56,11 +52,50 @@ constexpr void store_be32(uint8_t* ptr, const uint32_t val) noexcept
     ptr[3] = static_cast<uint8_t>(val & 0xFFU);
 }
 
-/// @brief Encode an unsigned 64-bit integer into eight octets in big-endian order.
-constexpr void store_be64(uint8_t* ptr, const uint64_t val) noexcept
+constexpr void store_be64_unchecked(uint8_t* ptr, const uint64_t val) noexcept
 {
-    store_be32(ptr, static_cast<uint32_t>((val >> 32U) & 0xFFFFFFFFU));
-    store_be32(ptr + 4, static_cast<uint32_t>(val & 0xFFFFFFFFU));
+    store_be32_unchecked(ptr, static_cast<uint32_t>((val >> 32U) & 0xFFFFFFFFU));
+    store_be32_unchecked(ptr + 4, static_cast<uint32_t>(val & 0xFFFFFFFFU));
+}
+
+} // namespace detail
+
+// ── big-endian load / store ──────────────────────────────────
+
+/// @brief Decode an unsigned 16-bit big-endian integer from a fixed 2-byte span.
+[[nodiscard]] constexpr uint16_t load_be16(const std::span<const uint8_t, 2> bytes) noexcept
+{
+    return detail::load_be16_unchecked(bytes.data());
+}
+
+/// @brief Decode an unsigned 32-bit big-endian integer from a fixed 4-byte span.
+[[nodiscard]] constexpr uint32_t load_be32(const std::span<const uint8_t, 4> bytes) noexcept
+{
+    return detail::load_be32_unchecked(bytes.data());
+}
+
+/// @brief Decode an unsigned 64-bit big-endian integer from a fixed 8-byte span.
+[[nodiscard]] constexpr uint64_t load_be64(const std::span<const uint8_t, 8> bytes) noexcept
+{
+    return detail::load_be64_unchecked(bytes.data());
+}
+
+/// @brief Encode an unsigned 16-bit integer into a fixed 2-byte span in big-endian order.
+constexpr void store_be16(const std::span<uint8_t, 2> bytes, const uint16_t val) noexcept
+{
+    detail::store_be16_unchecked(bytes.data(), val);
+}
+
+/// @brief Encode an unsigned 32-bit integer into a fixed 4-byte span in big-endian order.
+constexpr void store_be32(const std::span<uint8_t, 4> bytes, const uint32_t val) noexcept
+{
+    detail::store_be32_unchecked(bytes.data(), val);
+}
+
+/// @brief Encode an unsigned 64-bit integer into a fixed 8-byte span in big-endian order.
+constexpr void store_be64(const std::span<uint8_t, 8> bytes, const uint64_t val) noexcept
+{
+    detail::store_be64_unchecked(bytes.data(), val);
 }
 
 // ── byte_reader ──────────────────────────────────────────────
@@ -119,7 +154,7 @@ public:
         {
             return error::invalid_length;
         }
-        const uint16_t val = load_be16(m_data.data() + m_offset);
+        const uint16_t val = detail::load_be16_unchecked(m_data.data() + m_offset);
         m_offset += 2U;
         return val;
     }
@@ -131,7 +166,7 @@ public:
         {
             return error::invalid_length;
         }
-        const uint32_t val = load_be32(m_data.data() + m_offset);
+        const uint32_t val = detail::load_be32_unchecked(m_data.data() + m_offset);
         m_offset += 4U;
         return val;
     }
@@ -143,7 +178,7 @@ public:
         {
             return error::invalid_length;
         }
-        const uint64_t val = load_be64(m_data.data() + m_offset);
+        const uint64_t val = detail::load_be64_unchecked(m_data.data() + m_offset);
         m_offset += 8U;
         return val;
     }
@@ -232,7 +267,7 @@ public:
         {
             return error::invalid_length;
         }
-        store_be16(m_data.data() + m_offset, val);
+        detail::store_be16_unchecked(m_data.data() + m_offset, val);
         m_offset += 2U;
         return error::ok;
     }
@@ -244,7 +279,7 @@ public:
         {
             return error::invalid_length;
         }
-        store_be32(m_data.data() + m_offset, val);
+        detail::store_be32_unchecked(m_data.data() + m_offset, val);
         m_offset += 4U;
         return error::ok;
     }
@@ -256,12 +291,12 @@ public:
         {
             return error::invalid_length;
         }
-        store_be64(m_data.data() + m_offset, val);
+        detail::store_be64_unchecked(m_data.data() + m_offset, val);
         m_offset += 8U;
         return error::ok;
     }
 
-    /// @brief Copy @p bytes into the output buffer.
+    /// @brief Copy @p bytes into the output buffer (safe for overlapping ranges).
     [[nodiscard]] error write_bytes(const std::span<const uint8_t> bytes) noexcept
     {
         if (remaining() < bytes.size())
@@ -270,7 +305,7 @@ public:
         }
         if (!bytes.empty())
         {
-            std::memcpy(m_data.data() + m_offset, bytes.data(), bytes.size());
+            std::memmove(m_data.data() + m_offset, bytes.data(), bytes.size());
             m_offset += bytes.size();
         }
         return error::ok;

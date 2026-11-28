@@ -5,6 +5,7 @@
 
 #include "charon/core/byte_order.hpp"
 
+#include <array>
 #include <cstddef>
 
 namespace charon::core
@@ -40,9 +41,14 @@ void checksum_accumulator::add_bytes(const std::span<const uint8_t> data) noexce
         idx = 1U;
     }
 
+    // Fold periodically so arbitrarily long streams never overflow the 32-bit accumulator.
     while (idx + 1U < data.size())
     {
-        m_sum += static_cast<uint32_t>(load_be16(data.data() + idx));
+        m_sum += static_cast<uint32_t>(detail::load_be16_unchecked(data.data() + idx));
+        if ((m_sum & 0xFFFF0000U) != 0U)
+        {
+            m_sum = (m_sum & 0xFFFFU) + (m_sum >> 16U);
+        }
         idx += 2U;
     }
 
@@ -52,18 +58,20 @@ void checksum_accumulator::add_bytes(const std::span<const uint8_t> data) noexce
         m_sum += static_cast<uint32_t>(data[idx]) << 8U;
         m_odd_pending = true;
     }
+
+    m_sum = fold_sum(m_sum);
 }
 
 void checksum_accumulator::add_u16(const uint16_t value) noexcept
 {
-    uint8_t bytes[2];
+    std::array<uint8_t, 2> bytes{};
     store_be16(bytes, value);
     add_bytes(bytes);
 }
 
 void checksum_accumulator::add_u32(const uint32_t value) noexcept
 {
-    uint8_t bytes[4];
+    std::array<uint8_t, 4> bytes{};
     store_be32(bytes, value);
     add_bytes(bytes);
 }

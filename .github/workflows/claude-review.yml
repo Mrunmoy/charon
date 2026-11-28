@@ -18,6 +18,7 @@ concurrency:
 jobs:
   review:
     name: Automated Code Review
+    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [ self-hosted, linux, x64, charon ]
     timeout-minutes: 10
 

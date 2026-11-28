@@ -177,7 +177,7 @@ TEST(core_checksum, rfc1071_section3_worked_example_and_streaming)
     {
         with_cksum[i] = sample[i];
     }
-    charon::core::store_be16(with_cksum.data() + 8U, 0x220DU);
+    charon::core::store_be16(std::span<uint8_t, 2>(with_cksum.data() + 8U, 2U), 0x220DU);
     EXPECT_TRUE(charon::core::verify_checksum(with_cksum));
     with_cksum[2] ^= 0x01U;
     EXPECT_FALSE(charon::core::verify_checksum(with_cksum));
@@ -188,6 +188,19 @@ TEST(core_checksum, odd_length_buffer)
     const std::array<uint8_t, 3> odd = {0x12U, 0x34U, 0x56U};
     // Words: 0x1234 + 0x5600 = 0x6834 -> ~0x6834 = 0x97CB
     EXPECT_EQ(charon::core::internet_checksum(odd), 0x97CBU);
+}
+
+TEST(core_checksum, long_stream_does_not_overflow_accumulator)
+{
+    // Stream >132 KiB of 0xFF words: one's-complement sum of all-ones is 0xFFFF -> checksum 0x0000.
+    std::array<uint8_t, 1024> chunk{};
+    chunk.fill(0xFFU);
+    charon::core::checksum_accumulator acc;
+    for (size_t i = 0U; i < 140U; ++i)
+    {
+        acc.add_bytes(chunk);
+    }
+    EXPECT_EQ(acc.finalize(), 0x0000U);
 }
 
 // ── ring_buffer ──────────────────────────────────────────────

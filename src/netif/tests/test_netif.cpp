@@ -20,16 +20,16 @@ class event_counter final : public charon::core::event_observer
 public:
     void on_event(const charon::core::network_event& event) noexcept override
     {
-        if (std::holds_alternative<charon::core::link_state_event>(event))
+        if (const auto* link = std::get_if<charon::core::link_state_event>(&event))
         {
             ++m_link_events;
-            m_last_link_up = std::get<charon::core::link_state_event>(event).up;
+            m_last_link_up = link->up;
         }
-        else if (std::holds_alternative<charon::core::ipv4_address_event>(event))
+        else if (std::get_if<charon::core::ipv4_address_event>(&event) != nullptr)
         {
             ++m_addr_events;
         }
-        else if (std::holds_alternative<charon::core::resource_exhausted_event>(event))
+        else if (std::get_if<charon::core::resource_exhausted_event>(&event) != nullptr)
         {
             ++m_exhaust_events;
         }
