@@ -18,6 +18,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <utility>
 
@@ -87,7 +88,6 @@ TEST(acd_client, clean_probe_announce_defend_lifecycle)
     EXPECT_EQ(acd.target_ip(), cand_ip);
 
     // Midpoint fallback: initial delay = 500ms, probe interval = 1500ms, announce_wait = 2000ms.
-    // T = 0ms: not yet due.
     EXPECT_EQ(acd.service(nif), charon::core::error::ok);
     EXPECT_EQ(acd.stats().probes_sent, 0U);
 
@@ -171,7 +171,6 @@ TEST(acd_client, detects_conflict_over_wire_during_probing)
 
     charon::netif::network_interface nif_a(0U, {drv_a, pool_a, bus_a});
     charon::netif::network_interface nif_b(1U, {drv_b, pool_b, bus_b});
-    // Peer B already owns shared_ip.
     ASSERT_EQ(nif_b.set_ipv4_config({shared_ip, mask, charon::netif::ipv4_address::any()}),
               charon::core::error::ok);
 
@@ -188,7 +187,6 @@ TEST(acd_client, detects_conflict_over_wire_during_probing)
 
     ASSERT_EQ(acd_a.start(nif_a, shared_ip, &rec_a), charon::core::error::ok);
 
-    // Advance past max PROBE_WAIT (1000ms) so Probe 1 is sent.
     clk.advance_ms(1000U);
     ASSERT_EQ(acd_a.service(nif_a), charon::core::error::ok);
     EXPECT_EQ(acd_a.stats().probes_sent, 1U);
@@ -213,22 +211,21 @@ TEST(acd_client, detects_conflict_over_wire_during_probing)
     EXPECT_EQ(pool_b.available(), 8U);
 }
 
-TEST(acd_client, probe_collision_defense_interval_and_validation)
+TEST(acd_client, validates_arguments_config_and_entropy_jitter)
 {
     const std::array<uint8_t, 6> mac_a = {0x02U, 0xAAU, 0x00U, 0x00U, 0x00U, 0x01U};
-    const charon::netif::mac_address other_mac{{0x02U, 0xBBU, 0x00U, 0x00U, 0x00U, 0x02U}};
     const charon::netif::ipv4_address ip =
         charon::netif::ipv4_address::from_octets(10U, 0U, 0U, 99U);
 
     charon::pal::mock::mock_clock clk(0U);
+    charon::pal::mock::mock_entropy good_rng(0x9E3779B9U);
     failing_entropy bad_rng;
-    charon::pal::mock::mock_frame_driver<16U> drv(mac_a);
-    charon::core::packet_pool<256U, 8U, 32U> pool;
+    charon::pal::mock::mock_frame_driver<8U> drv(mac_a);
+    charon::core::packet_pool<256U, 4U, 32U> pool;
     charon::core::event_bus<4U, 8U> bus;
     charon::netif::network_interface nif(0U, {drv, pool, bus});
     charon::eth::ethernet_layer eth;
 
-    // Invalid candidate IPs rejected.
     charon::acd::acd_client acd({eth, clk, &bad_rng});
     EXPECT_EQ(acd.start(nif, charon::netif::ipv4_address::any()),
               charon::core::error::invalid_argument);
@@ -237,26 +234,57 @@ TEST(acd_client, probe_collision_defense_interval_and_validation)
     EXPECT_EQ(acd.start(nif, charon::netif::ipv4_address::from_octets(224U, 0U, 0U, 1U)),
               charon::core::error::invalid_argument);
 
-    // Invalid config rejected.
     charon::acd::acd_config bad_cfg{};
     bad_cfg.probe_min_ms = 2000U;
     bad_cfg.probe_max_ms = 1000U;
     charon::acd::acd_client bad_acd({eth, clk, nullptr}, bad_cfg);
     EXPECT_EQ(bad_acd.start(nif, ip), charon::core::error::invalid_argument);
 
-    // Simultaneous probe collision during probing (SPA == 0.0.0.0, TPA == ip, other MAC).
-    event_recorder rec;
-    ASSERT_EQ(acd.start(nif, ip, &rec), charon::core::error::ok);
+    // Failing entropy falls back to midpoint and increments entropy_failures.
+    ASSERT_EQ(acd.start(nif, ip), charon::core::error::ok);
     EXPECT_EQ(acd.stats().entropy_failures, 1U);
 
-    // Self-MAC probe is ignored.
+    // Full uint32_t range does not trigger divide-by-zero UB.
+    charon::acd::acd_config max_span_cfg{};
+    max_span_cfg.probe_wait_ms = std::numeric_limits<uint32_t>::max();
+    charon::acd::acd_client max_acd({eth, clk, &good_rng}, max_span_cfg);
+    ASSERT_EQ(max_acd.start(nif, ip), charon::core::error::ok);
+
+    // Successful mock_entropy schedules first probe within [0, probe_wait_ms].
+    charon::acd::acd_client rng_acd({eth, clk, &good_rng});
+    ASSERT_EQ(rng_acd.start(nif, ip), charon::core::error::ok);
+    EXPECT_EQ(rng_acd.stats().entropy_failures, 0U);
+    clk.advance_ms(1000U);
+    EXPECT_EQ(rng_acd.service(nif), charon::core::error::ok);
+    EXPECT_EQ(rng_acd.stats().probes_sent, 1U);
+}
+
+TEST(acd_client, detects_probe_collision_and_ignores_self_mac)
+{
+    const std::array<uint8_t, 6> mac_a = {0x02U, 0xAAU, 0x00U, 0x00U, 0x00U, 0x01U};
+    const charon::netif::mac_address other_mac{{0x02U, 0xBBU, 0x00U, 0x00U, 0x00U, 0x02U}};
+    const charon::netif::ipv4_address ip =
+        charon::netif::ipv4_address::from_octets(10U, 0U, 0U, 99U);
+
+    charon::pal::mock::mock_clock clk(0U);
+    charon::pal::mock::mock_frame_driver<8U> drv(mac_a);
+    charon::core::packet_pool<256U, 4U, 32U> pool;
+    charon::core::event_bus<4U, 8U> bus;
+    charon::netif::network_interface nif(0U, {drv, pool, bus});
+    charon::eth::ethernet_layer eth;
+
+    charon::acd::acd_client acd({eth, clk, nullptr});
+    event_recorder rec;
+    ASSERT_EQ(acd.start(nif, ip, &rec), charon::core::error::ok);
+
+    // Reflected self-MAC probe is ignored.
     const charon::arp::packet self_probe{charon::arp::opcode::request, nif.mac(),
                                          charon::netif::ipv4_address::any(),
                                          charon::netif::mac_address{}, ip};
     EXPECT_EQ(acd.on_arp_packet(nif, self_probe), charon::core::error::ok);
     EXPECT_EQ(acd.state(), charon::acd::acd_state::probing);
 
-    // Foreign probe triggers immediate conflict.
+    // Foreign simultaneous probe triggers immediate conflict.
     const charon::arp::packet foreign_probe{charon::arp::opcode::request, other_mac,
                                             charon::netif::ipv4_address::any(),
                                             charon::netif::mac_address{}, ip};
@@ -264,52 +292,97 @@ TEST(acd_client, probe_collision_defense_interval_and_validation)
     EXPECT_EQ(acd.state(), charon::acd::acd_state::conflict);
     EXPECT_EQ(rec.conflict_count, 1U);
 
-    // Stop resets to idle.
     acd.stop();
     EXPECT_EQ(acd.state(), charon::acd::acd_state::idle);
+}
 
-    // Fast config to reach defending state and test RFC 5227 Section 2.4 defense + retreat.
-    charon::acd::acd_config fast_cfg{};
-    fast_cfg.probe_wait_ms = 0U;
-    fast_cfg.probe_num = 1U;
-    fast_cfg.probe_min_ms = 0U;
-    fast_cfg.probe_max_ms = 0U;
-    fast_cfg.announce_wait_ms = 10U;
-    fast_cfg.announce_num = 1U;
-    fast_cfg.defend_interval_ms = 10000U;
+TEST(acd_client, defends_once_per_interval_and_handles_announcing_conflict)
+{
+    const std::array<uint8_t, 6> mac_a = {0x02U, 0xAAU, 0x00U, 0x00U, 0x00U, 0x01U};
+    const charon::netif::mac_address other_mac{{0x02U, 0xBBU, 0x00U, 0x00U, 0x00U, 0x02U}};
+    const charon::netif::ipv4_address ip =
+        charon::netif::ipv4_address::from_octets(10U, 0U, 0U, 99U);
 
-    charon::acd::acd_client def_acd({eth, clk, nullptr}, fast_cfg);
-    event_recorder def_rec;
-    ASSERT_EQ(def_acd.start(nif, ip, &def_rec), charon::core::error::ok);
-    EXPECT_EQ(def_acd.service(nif), charon::core::error::ok); // Probe 1
+    charon::pal::mock::mock_clock clk(0U);
+    charon::pal::mock::mock_frame_driver<16U> drv(mac_a);
+    charon::core::packet_pool<256U, 4U, 32U> pool;
+    charon::core::event_bus<4U, 8U> bus;
+    charon::netif::network_interface nif(0U, {drv, pool, bus});
+    charon::eth::ethernet_layer eth;
+    charon::arp::arp_layer arp({eth, bus, clk});
+
+    charon::acd::acd_config cfg{};
+    cfg.probe_wait_ms = 0U;
+    cfg.probe_num = 1U;
+    cfg.probe_min_ms = 0U;
+    cfg.probe_max_ms = 0U;
+    cfg.announce_wait_ms = 10U;
+    cfg.announce_num = 2U;
+    cfg.announce_interval_ms = 2000U;
+    cfg.defend_interval_ms = 10000U;
+
+    charon::acd::acd_client acd({eth, clk, nullptr}, cfg);
+    arp.set_observer(&acd);
+    event_recorder rec;
+    ASSERT_EQ(acd.start(nif, ip, &rec), charon::core::error::ok);
+    EXPECT_EQ(acd.service(nif), charon::core::error::ok); // Probe 1
     clk.advance_ms(10U);
-    EXPECT_EQ(def_acd.service(nif), charon::core::error::ok); // Announcement 1 -> defending
-    EXPECT_EQ(def_acd.state(), charon::acd::acd_state::defending);
-    EXPECT_EQ(def_rec.bound_count, 1U);
+    EXPECT_EQ(acd.service(nif), charon::core::error::ok); // Announcement 1 -> announcing
+    EXPECT_EQ(acd.state(), charon::acd::acd_state::announcing);
+    EXPECT_EQ(rec.bound_count, 1U);
 
-    // First conflict during defending: sends 1 defensive announcement and stays defending.
+    // Conflict during announcing defends once and stays announcing.
     const charon::arp::packet conflict_pkt{charon::arp::opcode::request, other_mac, ip,
                                            charon::netif::mac_address{}, ip};
-    EXPECT_EQ(def_acd.on_arp_packet(nif, conflict_pkt), charon::core::error::ok);
-    EXPECT_EQ(def_acd.state(), charon::acd::acd_state::defending);
-    EXPECT_EQ(def_acd.stats().defenses_sent, 1U);
-    EXPECT_EQ(def_rec.defended_count, 1U);
+    EXPECT_EQ(acd.on_arp_packet(nif, conflict_pkt), charon::core::error::ok);
+    EXPECT_EQ(acd.state(), charon::acd::acd_state::announcing);
+    EXPECT_EQ(acd.stats().defenses_sent, 1U);
+    EXPECT_EQ(rec.defended_count, 1U);
 
-    // Conflict after DEFEND_INTERVAL elapses: defends again.
+    // Announcement 2 transitions to defending.
+    clk.advance_ms(2000U);
+    EXPECT_EQ(acd.service(nif), charon::core::error::ok);
+    EXPECT_EQ(acd.state(), charon::acd::acd_state::defending);
+
+    // Conflict after DEFEND_INTERVAL elapses defends again.
     clk.advance_ms(10000U);
-    EXPECT_EQ(def_acd.on_arp_packet(nif, conflict_pkt), charon::core::error::ok);
-    EXPECT_EQ(def_acd.state(), charon::acd::acd_state::defending);
-    EXPECT_EQ(def_acd.stats().defenses_sent, 2U);
+    EXPECT_EQ(acd.on_arp_packet(nif, conflict_pkt), charon::core::error::ok);
+    EXPECT_EQ(acd.state(), charon::acd::acd_state::defending);
+    EXPECT_EQ(acd.stats().defenses_sent, 2U);
 
-    // Second conflict within DEFEND_INTERVAL: retreats to conflict.
-    clk.advance_ms(5000U);
-    EXPECT_EQ(def_acd.on_arp_packet(nif, conflict_pkt), charon::core::error::ok);
-    EXPECT_EQ(def_acd.state(), charon::acd::acd_state::conflict);
-    EXPECT_EQ(def_rec.conflict_count, 1U);
+    // Observer TX failure during defense is surfaced through arp_layer::on_eth_payload AND
+    // still records conflict arrival time so a follow-up conflict within DEFEND_INTERVAL retreats.
+    clk.advance_ms(10000U);
+    charon::core::result<charon::core::packet_lease> rx_pkt = pool.acquire(0U);
+    ASSERT_TRUE(rx_pkt.has_value());
+    charon::core::result<std::span<uint8_t>> rx_span =
+        rx_pkt.value()->append(charon::arp::k_packet_size);
+    ASSERT_TRUE(rx_span.has_value());
+    ASSERT_EQ(charon::arp::write_packet(conflict_pkt, rx_span.value()), charon::core::error::ok);
+    // Exhaust remaining 3 pool buffers so ACD's defensive send_arp fails with no_buffer.
+    std::array<charon::core::packet_lease, 3> held{};
+    for (charon::core::packet_lease& h : held)
+    {
+        charon::core::result<charon::core::packet_lease> got = pool.acquire(0U);
+        ASSERT_TRUE(got.has_value());
+        h = std::move(got.value());
+    }
+    const charon::eth::frame_header dummy_eth{charon::netif::mac_address::broadcast(), other_mac,
+                                              static_cast<uint16_t>(charon::eth::ethertype::arp)};
+    EXPECT_EQ(arp.on_eth_payload(nif, dummy_eth, std::move(rx_pkt.value())),
+              charon::core::error::no_buffer);
+    EXPECT_EQ(acd.stats().tx_errors, 1U);
+    // Release pool; another conflict 1s later (< DEFEND_INTERVAL) must retreat immediately.
+    held = {};
+    clk.advance_ms(1000U);
+    EXPECT_EQ(acd.on_arp_packet(nif, conflict_pkt), charon::core::error::ok);
+    EXPECT_EQ(acd.state(), charon::acd::acd_state::conflict);
+    EXPECT_EQ(rec.conflict_count, 1U);
 
     // retreat_immediately policy retreats on the first conflict without defending.
-    fast_cfg.policy = charon::acd::defense_policy::retreat_immediately;
-    charon::acd::acd_client retreat_acd({eth, clk, nullptr}, fast_cfg);
+    cfg.announce_num = 1U;
+    cfg.policy = charon::acd::defense_policy::retreat_immediately;
+    charon::acd::acd_client retreat_acd({eth, clk, nullptr}, cfg);
     event_recorder retreat_rec;
     ASSERT_EQ(retreat_acd.start(nif, ip, &retreat_rec), charon::core::error::ok);
     EXPECT_EQ(retreat_acd.service(nif), charon::core::error::ok);
@@ -320,4 +393,109 @@ TEST(acd_client, probe_collision_defense_interval_and_validation)
     EXPECT_EQ(retreat_acd.state(), charon::acd::acd_state::conflict);
     EXPECT_EQ(retreat_acd.stats().defenses_sent, 0U);
     EXPECT_EQ(retreat_rec.conflict_count, 1U);
+}
+
+TEST(acd_client, retries_first_announcement_after_tx_pool_exhaustion)
+{
+    const std::array<uint8_t, 6> mac_a = {0x02U, 0xAAU, 0x00U, 0x00U, 0x00U, 0x01U};
+    const charon::netif::ipv4_address ip =
+        charon::netif::ipv4_address::from_octets(10U, 0U, 0U, 55U);
+
+    charon::pal::mock::mock_clock clk(0U);
+    charon::pal::mock::mock_frame_driver<8U> drv(mac_a);
+    charon::core::packet_pool<256U, 2U, 32U> pool;
+    charon::core::event_bus<4U, 8U> bus;
+    charon::netif::network_interface nif(0U, {drv, pool, bus});
+    charon::eth::ethernet_layer eth;
+
+    charon::acd::acd_config cfg{};
+    cfg.probe_wait_ms = 0U;
+    cfg.probe_num = 1U;
+    cfg.probe_min_ms = 0U;
+    cfg.probe_max_ms = 0U;
+    cfg.announce_wait_ms = 10U;
+    cfg.announce_num = 2U;
+
+    charon::acd::acd_client acd({eth, clk, nullptr}, cfg);
+    event_recorder rec;
+    ASSERT_EQ(acd.start(nif, ip, &rec), charon::core::error::ok);
+
+    // Exhaust pool during Probe 1 -> returns no_buffer and increments tx_errors.
+    std::array<charon::core::packet_lease, 2> held{};
+    for (charon::core::packet_lease& h : held)
+    {
+        charon::core::result<charon::core::packet_lease> got = pool.acquire(0U);
+        ASSERT_TRUE(got.has_value());
+        h = std::move(got.value());
+    }
+    EXPECT_EQ(acd.service(nif), charon::core::error::no_buffer);
+    EXPECT_EQ(acd.stats().probes_sent, 0U);
+    EXPECT_EQ(acd.stats().tx_errors, 1U);
+
+    // Release pool -> Probe 1 succeeds.
+    held = {};
+    EXPECT_EQ(acd.service(nif), charon::core::error::ok);
+    EXPECT_EQ(acd.stats().probes_sent, 1U);
+
+    // Exhaust pool when first announcement is due -> state stays probing, bound not yet emitted.
+    clk.advance_ms(10U);
+    for (charon::core::packet_lease& h : held)
+    {
+        charon::core::result<charon::core::packet_lease> got = pool.acquire(0U);
+        ASSERT_TRUE(got.has_value());
+        h = std::move(got.value());
+    }
+    EXPECT_EQ(acd.service(nif), charon::core::error::no_buffer);
+    EXPECT_EQ(acd.state(), charon::acd::acd_state::probing);
+    EXPECT_EQ(rec.bound_count, 0U);
+    EXPECT_EQ(acd.stats().tx_errors, 2U);
+
+    // Release pool -> retry succeeds, transitions to announcing, AND emits bound!
+    held = {};
+    EXPECT_EQ(acd.service(nif), charon::core::error::ok);
+    EXPECT_EQ(acd.state(), charon::acd::acd_state::announcing);
+    EXPECT_EQ(acd.stats().announcements_sent, 1U);
+    EXPECT_EQ(rec.bound_count, 1U);
+}
+
+TEST(acd_client, rate_limits_probing_after_max_conflicts)
+{
+    const std::array<uint8_t, 6> mac_a = {0x02U, 0xAAU, 0x00U, 0x00U, 0x00U, 0x01U};
+    const charon::netif::mac_address other_mac{{0x02U, 0xBBU, 0x00U, 0x00U, 0x00U, 0x02U}};
+    const charon::netif::ipv4_address ip =
+        charon::netif::ipv4_address::from_octets(169U, 254U, 1U, 1U);
+
+    charon::pal::mock::mock_clock clk(0U);
+    charon::pal::mock::mock_frame_driver<8U> drv(mac_a);
+    charon::core::packet_pool<256U, 4U, 32U> pool;
+    charon::core::event_bus<4U, 8U> bus;
+    charon::netif::network_interface nif(0U, {drv, pool, bus});
+    charon::eth::ethernet_layer eth;
+
+    charon::acd::acd_config cfg{};
+    cfg.probe_wait_ms = 100U;
+    cfg.max_conflicts = 2U;
+    cfg.rate_limit_interval_ms = 60000U;
+
+    charon::acd::acd_client acd({eth, clk, nullptr}, cfg);
+    const charon::arp::packet conflict_pkt{charon::arp::opcode::reply, other_mac, ip, nif.mac(),
+                                           ip};
+
+    // Trigger 2 consecutive conflicts to reach max_conflicts.
+    for (uint8_t i = 0U; i < 2U; ++i)
+    {
+        ASSERT_EQ(acd.start(nif, ip), charon::core::error::ok);
+        EXPECT_EQ(acd.on_arp_packet(nif, conflict_pkt), charon::core::error::ok);
+        EXPECT_EQ(acd.state(), charon::acd::acd_state::conflict);
+    }
+
+    // Third start() is rate-limited to 60,000 ms instead of probe_wait_ms (100 ms).
+    ASSERT_EQ(acd.start(nif, ip), charon::core::error::ok);
+    clk.advance_ms(59999U);
+    EXPECT_EQ(acd.service(nif), charon::core::error::ok);
+    EXPECT_EQ(acd.stats().probes_sent, 0U);
+
+    clk.advance_ms(1U);
+    EXPECT_EQ(acd.service(nif), charon::core::error::ok);
+    EXPECT_EQ(acd.stats().probes_sent, 1U);
 }

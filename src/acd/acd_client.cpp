@@ -76,8 +76,12 @@ core::error acd_client::start(netif::network_interface& nif, const netif::ipv4_a
     m_last_defend_ms = 0U;
 
     const core::timestamp_ms now_ms = m_clock.now_ms();
-    m_next_action_ms =
-        now_ms + static_cast<core::timestamp_ms>(random_delay_ms(0U, m_config.probe_wait_ms));
+    // RFC 5227 Section 2.1.1: Rate-limit probing after MAX_CONFLICTS consecutive conflicts.
+    const uint32_t initial_delay =
+        (m_config.max_conflicts > 0U && m_recent_conflicts >= m_config.max_conflicts)
+            ? m_config.rate_limit_interval_ms
+            : random_delay_ms(0U, m_config.probe_wait_ms);
+    m_next_action_ms = now_ms + static_cast<core::timestamp_ms>(initial_delay);
     return core::error::ok;
 }
 
@@ -130,51 +134,12 @@ core::error acd_client::service(netif::network_interface& nif) noexcept
             return core::error::ok;
         }
 
-        // ANNOUNCE_WAIT elapsed with no conflict: claim the address and send first announcement.
-        m_state = acd_state::announcing;
-        const core::error tx_err = send_arp(nif, m_target_ip);
-        if (tx_err != core::error::ok)
-        {
-            return tx_err;
-        }
-        ++m_announces_sent;
-        ++m_stats.announcements_sent;
-
-        if (m_announces_sent >= m_config.announce_num)
-        {
-            m_state = acd_state::defending;
-        }
-        else
-        {
-            m_next_action_ms =
-                now_ms + static_cast<core::timestamp_ms>(m_config.announce_interval_ms);
-        }
-
-        if (m_observer != nullptr)
-        {
-            m_observer->on_acd_event(acd_event::bound, m_target_ip);
-        }
-        return core::error::ok;
+        // ANNOUNCE_WAIT elapsed with no conflict: send first announcement before transitioning.
+        return send_announcement(nif, now_ms, true);
     }
 
     // m_state == acd_state::announcing
-    const core::error tx_err = send_arp(nif, m_target_ip);
-    if (tx_err != core::error::ok)
-    {
-        return tx_err;
-    }
-    ++m_announces_sent;
-    ++m_stats.announcements_sent;
-
-    if (m_announces_sent >= m_config.announce_num)
-    {
-        m_state = acd_state::defending;
-    }
-    else
-    {
-        m_next_action_ms = now_ms + static_cast<core::timestamp_ms>(m_config.announce_interval_ms);
-    }
-    return core::error::ok;
+    return send_announcement(nif, now_ms, false);
 }
 
 // ── arp::arp_observer interface ──────────────────────────────
@@ -205,6 +170,10 @@ core::error acd_client::on_arp_packet(netif::network_interface& nif,
         {
             m_state = acd_state::conflict;
             ++m_stats.conflicts_detected;
+            if (m_recent_conflicts < 255U)
+            {
+                ++m_recent_conflicts;
+            }
             if (m_observer != nullptr)
             {
                 m_observer->on_acd_event(acd_event::conflict, m_target_ip);
@@ -229,13 +198,15 @@ core::error acd_client::on_arp_packet(netif::network_interface& nif,
 
     if (can_defend)
     {
+        // RFC 5227 Section 2.4(b): Record arrival time of the conflicting packet before transmit
+        // so a second conflict within DEFEND_INTERVAL retreats even if the defense TX fails.
+        m_last_defend_ms = now_ms;
+        m_has_defended = true;
         const core::error tx_err = send_arp(nif, m_target_ip);
         if (tx_err != core::error::ok)
         {
             return tx_err;
         }
-        m_last_defend_ms = now_ms;
-        m_has_defended = true;
         ++m_stats.defenses_sent;
         if (m_observer != nullptr)
         {
@@ -245,6 +216,10 @@ core::error acd_client::on_arp_packet(netif::network_interface& nif,
     }
 
     m_state = acd_state::conflict;
+    if (m_recent_conflicts < 255U)
+    {
+        ++m_recent_conflicts;
+    }
     if (m_observer != nullptr)
     {
         m_observer->on_acd_event(acd_event::conflict, m_target_ip);
@@ -260,18 +235,51 @@ uint32_t acd_client::random_delay_ms(const uint32_t min_ms, const uint32_t max_m
     {
         return min_ms;
     }
-    const uint32_t span = (max_ms - min_ms) + 1U;
+    // Use uint64_t so (UINT32_MAX - 0) + 1 cannot wrap to 0; minor modulo bias is acceptable for
+    // probe jitter.
+    const uint64_t span = static_cast<uint64_t>(max_ms - min_ms) + 1ULL;
     if (m_entropy != nullptr)
     {
         uint32_t rnd = 0U;
         if (m_entropy->next_u32(rnd) == core::error::ok)
         {
-            return min_ms + (rnd % span);
+            return min_ms + static_cast<uint32_t>(static_cast<uint64_t>(rnd) % span);
         }
         ++m_stats.entropy_failures;
     }
     // Deterministic midpoint fallback when no entropy source is attached or entropy fails.
     return min_ms + ((max_ms - min_ms) / 2U);
+}
+
+core::error acd_client::send_announcement(netif::network_interface& nif,
+                                          const core::timestamp_ms now_ms,
+                                          const bool notify_bound) noexcept
+{
+    const core::error tx_err = send_arp(nif, m_target_ip);
+    if (tx_err != core::error::ok)
+    {
+        return tx_err;
+    }
+
+    ++m_announces_sent;
+    ++m_stats.announcements_sent;
+    m_recent_conflicts = 0U;
+
+    if (m_announces_sent >= m_config.announce_num)
+    {
+        m_state = acd_state::defending;
+    }
+    else
+    {
+        m_state = acd_state::announcing;
+        m_next_action_ms = now_ms + static_cast<core::timestamp_ms>(m_config.announce_interval_ms);
+    }
+
+    if (notify_bound && m_observer != nullptr)
+    {
+        m_observer->on_acd_event(acd_event::bound, m_target_ip);
+    }
+    return core::error::ok;
 }
 
 core::error acd_client::send_arp(netif::network_interface& nif,

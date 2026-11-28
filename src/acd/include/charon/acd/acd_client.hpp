@@ -49,9 +49,12 @@ enum class defense_policy : uint8_t
 class acd_observer
 {
 public:
-    /// @brief Invoked when the ACD state machine claims, defends, or retreats from an address.
+    /// @brief Invoked synchronously when the ACD state machine claims, defends, or retreats.
     /// @param event Transition event.
     /// @param addr Candidate or active IPv4 address associated with @p event.
+    /// @note Invoked at the tail of @ref acd_client::service and @ref acd_client::on_arp_packet;
+    ///       calling @ref acd_client::stop or @ref acd_client::start from inside this callback is
+    ///       safe.
     virtual void on_acd_event(acd_event event, netif::ipv4_address addr) noexcept = 0;
 
 protected:
@@ -69,14 +72,16 @@ struct acd_deps
 /// @brief RFC 5227 Section 1.1 timing constants and defense policy.
 struct acd_config
 {
-    uint32_t probe_wait_ms{1000U};        ///< Maximum initial random delay before 1st probe.
-    uint8_t probe_num{3U};                ///< Number of ARP Probes transmitted.
-    uint32_t probe_min_ms{1000U};         ///< Minimum delay between successive probes.
-    uint32_t probe_max_ms{2000U};         ///< Maximum delay between successive probes.
-    uint32_t announce_wait_ms{2000U};     ///< Wait after final probe before claiming address.
-    uint8_t announce_num{2U};             ///< Number of ARP Announcements transmitted.
-    uint32_t announce_interval_ms{2000U}; ///< Delay between successive announcements.
-    uint32_t defend_interval_ms{10000U};  ///< Minimum interval between defensive announcements.
+    uint32_t probe_wait_ms{1000U};           ///< Maximum initial random delay before 1st probe.
+    uint8_t probe_num{3U};                   ///< Number of ARP Probes transmitted.
+    uint32_t probe_min_ms{1000U};            ///< Minimum delay between successive probes.
+    uint32_t probe_max_ms{2000U};            ///< Maximum delay between successive probes.
+    uint32_t announce_wait_ms{2000U};        ///< Wait after final probe before claiming address.
+    uint8_t announce_num{2U};                ///< Number of ARP Announcements transmitted.
+    uint32_t announce_interval_ms{2000U};    ///< Delay between successive announcements.
+    uint8_t max_conflicts{10U};              ///< Conflicts before rate-limiting (RFC 5227 §2.1.1).
+    uint32_t rate_limit_interval_ms{60000U}; ///< Delay between probe starts when rate-limited.
+    uint32_t defend_interval_ms{10000U};     ///< Minimum interval between defensive announcements.
     defense_policy policy{defense_policy::defend_once}; ///< Active conflict-defense policy.
 };
 
@@ -127,6 +132,9 @@ public:
     /// @param observer Optional non-owning observer (must outlive active session or until @ref
     /// stop).
     /// @return @ref core::error::ok or @ref core::error::invalid_argument.
+    /// @note Enforces RFC 5227 Section 2.1.1 rate limiting after @ref acd_config::max_conflicts
+    ///       consecutive conflicts by delaying the first probe by @ref
+    ///       acd_config::rate_limit_interval_ms.
     [[nodiscard]] core::error start(netif::network_interface& nif, netif::ipv4_address candidate_ip,
                                     acd_observer* observer = nullptr) noexcept;
 
@@ -153,6 +161,12 @@ private:
     /// @brief Compute a delay in [min_ms, max_ms] using entropy if available.
     [[nodiscard]] uint32_t random_delay_ms(uint32_t min_ms, uint32_t max_ms) noexcept;
 
+    /// @brief Transmit one ARP Announcement, advance state, and optionally notify @ref
+    /// acd_event::bound.
+    [[nodiscard]] core::error send_announcement(netif::network_interface& nif,
+                                                core::timestamp_ms now_ms,
+                                                bool notify_bound) noexcept;
+
     /// @brief Build and broadcast an RFC 5227 ARP Probe or ARP Announcement.
     [[nodiscard]] core::error send_arp(netif::network_interface& nif,
                                        netif::ipv4_address sender_ip) noexcept;
@@ -169,6 +183,7 @@ private:
     core::timestamp_ms m_last_defend_ms{0};
     uint8_t m_probes_sent{0};
     uint8_t m_announces_sent{0};
+    uint8_t m_recent_conflicts{0};
     bool m_has_defended{false};
     acd_stats m_stats{};
 };
