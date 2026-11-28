@@ -64,7 +64,7 @@ void checksum_accumulator::add_bytes(const std::span<const uint8_t> data) noexce
         remaining -= 2U;
     }
 
-    uint16_t chunk_folded = detail::fold_checksum32(detail::fold_checksum64(chunk_sum));
+    uint16_t chunk_folded = detail::fold_to_u16(detail::fold_u64_to_u32(chunk_sum));
     if constexpr (std::endian::native == std::endian::little)
     {
         chunk_folded = detail::swap16_checksum(chunk_folded);
@@ -78,7 +78,7 @@ void checksum_accumulator::add_bytes(const std::span<const uint8_t> data) noexce
         m_odd_pending = true;
     }
 
-    m_sum = detail::fold_checksum32(m_sum);
+    m_sum = detail::fold_to_u16(m_sum);
 }
 
 // ── free helpers ─────────────────────────────────────────────

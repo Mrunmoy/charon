@@ -14,21 +14,21 @@ Native modern C++20 embedded networking stack designed for bare-metal microcontr
 - **Zero dynamic allocation:** No heap usage anywhere in library code, verified automatically in CI for both x86_64 and 32-bit ARM via symbol table inspection ([`tools/check_no_alloc.py`](tools/check_no_alloc.py)).
 - **Freestanding-ready C++20:** Compiles cleanly with `-fno-exceptions`, `-fno-rtti`, and `-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Werror`.
 - **SOLID & Event-Driven:** Dependency injection, non-blocking single-owner state machines, bounded caller-owned static pools (zero hidden globals), and explicit error propagation.
-- **Hardware-Free TDD & Fuzzing:** 98 unit, integration, and fuzz tests running under Debug + ASan/UBSan with deterministic mock clocks, entropy, and virtual-wire impairment drivers.
+- **Hardware-Free TDD & Fuzzing:** 102 unit, integration, and fuzz tests running under Debug + ASan/UBSan with deterministic mock clocks, entropy, and virtual-wire impairment drivers.
 
 ## Performance & Footprint Snapshot
 
-Full measured tables (all 16 ARM Cortex-M4F archives, caller-owned instance `sizeof` RAM budget, and Google Benchmark methodology) live in **[docs/PERFORMANCE_REPORT.md](docs/PERFORMANCE_REPORT.md)** and **[docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md)**. Live footprint tables are also published to GitHub Actions Job Summaries on every CI run.
+Full measured tables (all 16 ARM Cortex-M4F archives, caller-owned instance `sizeof` RAM budget, and Google Benchmark methodology) live in **[docs/PERFORMANCE_REPORT.md](docs/PERFORMANCE_REPORT.md)**, **[docs/journal/perf-arm-and-lwip-benchmarks.md](docs/journal/perf-arm-and-lwip-benchmarks.md)**, and **[docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md)**. Live footprint tables are also published to GitHub Actions Job Summaries on every CI run.
 
 | Metric (5-run median, `-O3`) | `charon` | `lwIP 2.2.0` (`NO_SYS=1`) | Relative |
 | :--- | ---: | ---: | :--- |
-| **ARM Cortex-M4F Flash** (`-Os`, 16 dual-stack libs) | **42,064 B (41.1 KiB)** | — | Measured via `arm-none-eabi-size` |
+| **ARM Cortex-M4F Flash** (`-Os`, 16 dual-stack libs) | **42,134 B (41.1 KiB)** | — | Measured via `arm-none-eabi-size` |
 | **ARM Cortex-M4F Library Static RAM** (`.data + .bss`) | **0 B** *(caller-owned)* | Global pools in `.bss` | Host x86_64 PIE adds 480 B `.data` |
 | **Packet Pool Alloc + Free** | **7.98 ns (125.3 M/s)** | 10.4 ns (96.4 M/s) | `charon` 1.30× faster |
-| **RFC 1071 Checksum (1460 B)** | 54.0 ns (25.18 GiB/s) | **51.9 ns (26.22 GiB/s)** | Within 4% of lwIP |
-| **UDP TX 1024 B (Eth+IPv4+ARP+UDP)** | 137 ns (6.98 GiB/s) | **116 ns (8.25 GiB/s)** | Within 18% (21 ns) |
-| **UDP RX 1024 B (Eth+IPv4+UDP)** | 129 ns (7.39 GiB/s) | **102 ns (9.37 GiB/s)** | Within 26% (27 ns) |
-| **ICMPv4 Echo 64 B (full stack)** | 142 ns (7.06 M pkt/s) | **106 ns (9.41 M pkt/s)** | Within 34% (36 ns) |
+| **RFC 1071 Checksum (1460 B)** | 54.0 ns (25.18 GiB/s) | **51.9 ns (26.22 GiB/s)** | `lwIP` 1.04× faster (2.1 ns) |
+| **UDP TX 1024 B (Eth+IPv4+ARP+UDP)** | 137 ns (6.98 GiB/s) | **116 ns (8.25 GiB/s)** | `lwIP` 1.18× faster (21 ns) |
+| **UDP RX 1024 B (Eth+IPv4+UDP)** | 129 ns (7.39 GiB/s) | **102 ns (9.37 GiB/s)** | `lwIP` 1.26× faster (27 ns) |
+| **ICMPv4 Echo 64 B (full stack)** | 142 ns (7.06 M pkt/s) | **106 ns (9.41 M pkt/s)** | `lwIP` 1.34× faster (36 ns) |
 
 ## Architecture Overview
 

@@ -158,6 +158,8 @@ private:
 
     [[nodiscard]] bool accept_destination(const netif::network_interface& nif,
                                           netif::ipv4_address dst) const noexcept;
+    [[nodiscard]] protocol_handler** cached_slot(uint8_t proto) noexcept;
+    [[nodiscard]] protocol_handler* const* cached_slot(uint8_t proto) const noexcept;
     [[nodiscard]] protocol_handler* find_handler(uint8_t proto) const noexcept;
 
     eth::ethernet_layer& m_eth;

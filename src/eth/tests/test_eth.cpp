@@ -267,6 +267,63 @@ TEST(eth_layer, handler_table_limits_and_error_paths)
               charon::core::error::invalid_length);
 }
 
+TEST(eth_layer, ipv4_cached_handler_register_unregister_reregister_and_other_type)
+{
+    const std::array<uint8_t, 6> local_mac = {0x02U, 0x00U, 0x00U, 0x00U, 0x00U, 0x01U};
+    const std::array<uint8_t, 6> peer_mac = {0x02U, 0x00U, 0x00U, 0x00U, 0x00U, 0x02U};
+
+    charon::pal::mock::mock_frame_driver<4U> drv(local_mac);
+    charon::core::packet_pool<1600U, 8U, 64U> pool;
+    charon::core::event_bus<4U, 8U> bus;
+    charon::netif::network_interface nif(0U, {drv, pool, bus});
+
+    charon::eth::ethernet_layer eth;
+    capture_handler ipv4_first;
+    capture_handler ipv4_second;
+    capture_handler arp_handler;
+
+    const charon::eth::frame_header ipv4_hdr{
+        {local_mac},
+        {peer_mac},
+        static_cast<uint16_t>(charon::eth::ethertype::ipv4),
+    };
+    const charon::eth::frame_header arp_hdr{
+        {local_mac},
+        {peer_mac},
+        static_cast<uint16_t>(charon::eth::ethertype::arp),
+    };
+
+    // Register IPv4 and non-IPv4 (ARP) handlers; both dispatch cleanly.
+    ASSERT_EQ(eth.register_handler(charon::eth::ethertype::ipv4, ipv4_first),
+              charon::core::error::ok);
+    ASSERT_EQ(eth.register_handler(charon::eth::ethertype::arp, arp_handler),
+              charon::core::error::ok);
+    EXPECT_EQ(eth.register_handler(charon::eth::ethertype::ipv4, ipv4_second),
+              charon::core::error::already_exists);
+
+    EXPECT_EQ(eth.on_rx(nif, make_frame(pool, ipv4_hdr)), charon::core::error::ok);
+    EXPECT_EQ(eth.on_rx(nif, make_frame(pool, arp_hdr)), charon::core::error::ok);
+    EXPECT_EQ(ipv4_first.m_calls, 1U);
+    EXPECT_EQ(arp_handler.m_calls, 1U);
+
+    // Unregister IPv4: cache must be cleared so subsequent IPv4 is unhandled (no stale dispatch),
+    // while ARP continues dispatching normally.
+    ASSERT_EQ(eth.unregister_handler(charon::eth::ethertype::ipv4), charon::core::error::ok);
+    EXPECT_EQ(eth.on_rx(nif, make_frame(pool, ipv4_hdr)),
+              charon::core::error::unsupported_protocol);
+    EXPECT_EQ(ipv4_first.m_calls, 1U);
+    EXPECT_EQ(eth.stats().rx_unhandled, 1U);
+    EXPECT_EQ(eth.on_rx(nif, make_frame(pool, arp_hdr)), charon::core::error::ok);
+    EXPECT_EQ(arp_handler.m_calls, 2U);
+
+    // Re-register IPv4 with a different handler: dispatch resumes to the new handler.
+    ASSERT_EQ(eth.register_handler(charon::eth::ethertype::ipv4, ipv4_second),
+              charon::core::error::ok);
+    EXPECT_EQ(eth.on_rx(nif, make_frame(pool, ipv4_hdr)), charon::core::error::ok);
+    EXPECT_EQ(ipv4_first.m_calls, 1U);
+    EXPECT_EQ(ipv4_second.m_calls, 1U);
+}
+
 TEST(eth_layer, vlan_8021q_tagging_round_trip_and_validation)
 {
     const std::array<uint8_t, 6> mac_a = {0x02U, 0x10U, 0x00U, 0x00U, 0x00U, 0x01U};

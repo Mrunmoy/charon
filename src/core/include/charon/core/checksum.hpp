@@ -15,25 +15,36 @@
 namespace charon::core
 {
 
+// ── detail ───────────────────────────────────────────────────
+
 namespace detail
 {
 
-[[nodiscard]] constexpr uint16_t fold_checksum32(uint32_t sum) noexcept
+/// @brief Fold a 32-bit one's-complement sum with end-around carries into 16 bits.
+/// @param sum Accumulated 32-bit sum.
+/// @return Folded 16-bit one's-complement sum.
+[[nodiscard]] constexpr uint16_t fold_to_u16(uint32_t sum) noexcept
 {
     sum = (sum & 0xFFFFU) + (sum >> 16U);
     sum = (sum & 0xFFFFU) + (sum >> 16U);
     return static_cast<uint16_t>(sum);
 }
 
-[[nodiscard]] constexpr uint32_t fold_checksum64(const uint64_t sum) noexcept
+/// @brief Fold a 64-bit one's-complement sum with end-around carries into 32 bits.
+/// @param sum Accumulated 64-bit sum.
+/// @return Folded 32-bit one's-complement sum.
+[[nodiscard]] constexpr uint32_t fold_u64_to_u32(const uint64_t sum) noexcept
 {
     const uint64_t folded32 = (sum & 0xFFFFFFFFULL) + (sum >> 32U);
     return static_cast<uint32_t>((folded32 & 0xFFFFFFFFULL) + (folded32 >> 32U));
 }
 
-[[nodiscard]] constexpr uint16_t swap16_checksum(const uint16_t v) noexcept
+/// @brief Swap the two bytes of a 16-bit folded checksum word.
+/// @param value 16-bit value to byte-swap.
+/// @return Byte-swapped 16-bit value.
+[[nodiscard]] constexpr uint16_t swap16_checksum(const uint16_t value) noexcept
 {
-    return static_cast<uint16_t>((v << 8U) | (v >> 8U));
+    return static_cast<uint16_t>((value << 8U) | (value >> 8U));
 }
 
 } // namespace detail
@@ -60,7 +71,7 @@ public:
     {
         if (!m_odd_pending)
         {
-            m_sum += static_cast<uint32_t>(value);
+            m_sum = detail::fold_to_u16(m_sum + static_cast<uint32_t>(value));
             return;
         }
         const std::array<uint8_t, 2> bytes = {
@@ -76,7 +87,7 @@ public:
     {
         if (!m_odd_pending)
         {
-            m_sum += (value >> 16U) + (value & 0xFFFFU);
+            m_sum = detail::fold_to_u16(m_sum + (value >> 16U) + (value & 0xFFFFU));
             return;
         }
         const std::array<uint8_t, 4> bytes = {
@@ -92,7 +103,7 @@ public:
     /// @return 16-bit Internet checksum in host byte order (ready for @ref store_be16).
     [[nodiscard]] constexpr uint16_t finalize() const noexcept
     {
-        return static_cast<uint16_t>(~detail::fold_checksum32(m_sum));
+        return static_cast<uint16_t>(~detail::fold_to_u16(m_sum));
     }
 
 private:
@@ -130,8 +141,9 @@ private:
     const uint64_t sum = static_cast<uint64_t>(w0) + static_cast<uint64_t>(w1) +
                          static_cast<uint64_t>(w2) + static_cast<uint64_t>(w3) +
                          static_cast<uint64_t>(w4);
-    // Note: checking ~fold == 0 is endian-independent because ~0xFFFF == 0x0000 in both orders.
-    return detail::fold_checksum32(detail::fold_checksum64(sum)) == 0xFFFFU;
+    // The one's-complement sum is byte-order independent (RFC 1071 §2(B)), and a sum of 0xFFFF
+    // is byte-swap invariant, so no swap is needed.
+    return detail::fold_to_u16(detail::fold_u64_to_u32(sum)) == 0xFFFFU;
 }
 
 /// @brief Incrementally update an RFC 1071 checksum when one 16-bit word changes (RFC 1624 Eq. 3).
@@ -145,7 +157,7 @@ private:
     const uint32_t sum = static_cast<uint32_t>(static_cast<uint16_t>(~old_csum)) +
                          static_cast<uint32_t>(static_cast<uint16_t>(~old_word)) +
                          static_cast<uint32_t>(new_word);
-    return static_cast<uint16_t>(~detail::fold_checksum32(sum));
+    return static_cast<uint16_t>(~detail::fold_to_u16(sum));
 }
 
 } // namespace charon::core
