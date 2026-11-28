@@ -105,6 +105,7 @@ struct header
 
 /// @brief Map an IPv4 multicast address (224.0.0.0/4) to its RFC 1112 Ethernet MAC address.
 /// @param mcast IPv4 multicast address.
+/// @pre @p mcast.is_multicast() is true.
 /// @return Ethernet multicast MAC (`01:00:5E:...`).
 [[nodiscard]] constexpr netif::mac_address
 multicast_mac_for(const netif::ipv4_address mcast) noexcept

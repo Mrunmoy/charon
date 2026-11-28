@@ -9,6 +9,29 @@
 namespace charon::ipv4
 {
 
+// ── file-local ───────────────────────────────────────────────
+
+namespace
+{
+
+inline constexpr netif::ipv4_address k_all_hosts_mcast =
+    netif::ipv4_address::from_octets(224U, 0U, 0U, 1U);
+
+// Directed subnet broadcast exists only for prefixes <= /30 (RFC 922 / RFC 3021).
+[[nodiscard]] constexpr bool has_directed_broadcast(const netif::ipv4_address netmask) noexcept
+{
+    return !netmask.is_unspecified() && (~netmask.value) > 1U;
+}
+
+[[nodiscard]] constexpr bool is_directed_broadcast(const netif::ipv4_address addr,
+                                                   const netif::ipv4_config& cfg) noexcept
+{
+    return !cfg.address.is_unspecified() && has_directed_broadcast(cfg.netmask) &&
+           addr == cfg.address.subnet_broadcast(cfg.netmask);
+}
+
+} // namespace
+
 // ── construction ─────────────────────────────────────────────
 
 ipv4_layer::ipv4_layer(const ipv4_deps deps) noexcept
@@ -81,15 +104,21 @@ core::error ipv4_layer::transmit(netif::network_interface& nif, const tx_params&
 
     const netif::ipv4_config& cfg = nif.ipv4();
     const bool is_bcast =
-        params.dst.is_limited_broadcast() ||
-        (!cfg.netmask.is_unspecified() && params.dst == cfg.address.subnet_broadcast(cfg.netmask));
+        params.dst.is_limited_broadcast() || is_directed_broadcast(params.dst, cfg);
     const bool is_mcast = params.dst.is_multicast();
+
+    // Unconfigured interfaces may only send limited broadcast (e.g., DHCPv4 DISCOVER).
+    if (cfg.address.is_unspecified() && !params.dst.is_limited_broadcast())
+    {
+        ++m_stats.tx_errors;
+        return core::error::unreachable;
+    }
 
     // Determine next-hop IP for unicast routing before mutating the packet buffer.
     netif::ipv4_address next_hop = params.dst;
     if (!is_bcast && !is_mcast)
     {
-        if (!cfg.address.same_subnet(params.dst, cfg.netmask))
+        if (cfg.netmask.is_unspecified() || !cfg.address.same_subnet(params.dst, cfg.netmask))
         {
             if (cfg.gateway.is_unspecified())
             {
@@ -209,9 +238,11 @@ core::error ipv4_layer::on_eth_payload(netif::network_interface& nif,
     }
 
     const header& hdr = parsed.value();
+    const netif::ipv4_config& cfg = nif.ipv4();
 
-    // Reject invalid broadcast or multicast source addresses (RFC 1122 / RFC 1812).
-    if (hdr.src.is_limited_broadcast() || hdr.src.is_multicast())
+    // RFC 1122 Section 3.2.1.3: discard datagrams with broadcast or multicast source addresses.
+    if (hdr.src.is_limited_broadcast() || hdr.src.is_multicast() ||
+        is_directed_broadcast(hdr.src, cfg))
     {
         ++m_stats.rx_malformed;
         return core::error::malformed_packet;
@@ -260,7 +291,7 @@ core::error ipv4_layer::on_eth_payload(netif::network_interface& nif,
 bool ipv4_layer::accept_destination(const netif::network_interface& nif,
                                     const netif::ipv4_address dst) const noexcept
 {
-    if (dst.is_limited_broadcast() || dst.is_multicast())
+    if (dst.is_limited_broadcast() || dst == k_all_hosts_mcast)
     {
         return true;
     }
@@ -273,11 +304,7 @@ bool ipv4_layer::accept_destination(const netif::network_interface& nif,
     {
         return true;
     }
-    if (!cfg.netmask.is_unspecified() && dst == cfg.address.subnet_broadcast(cfg.netmask))
-    {
-        return true;
-    }
-    return false;
+    return is_directed_broadcast(dst, cfg);
 }
 
 protocol_handler* ipv4_layer::find_handler(const uint8_t proto) const noexcept

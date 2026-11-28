@@ -118,7 +118,7 @@ core::error write_header(const header& hdr, const std::span<uint8_t> out) noexce
     {
         return core::error::invalid_length;
     }
-    if (hdr.total_length < k_min_header_size)
+    if (hdr.ihl_bytes != k_min_header_size || hdr.total_length < k_min_header_size)
     {
         return core::error::invalid_argument;
     }
@@ -179,7 +179,7 @@ core::error write_header(const header& hdr, const std::span<uint8_t> out) noexce
     }
 
     const uint16_t cksum = core::internet_checksum(out.subspan(0U, k_min_header_size));
-    core::store_be16(std::span<uint8_t, 2>(out.data() + 10U, 2U), cksum);
+    core::store_be16(out.first<k_min_header_size>().subspan<10U, 2U>(), cksum);
     return core::error::ok;
 }
 
