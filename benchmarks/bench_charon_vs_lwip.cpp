@@ -94,6 +94,9 @@ public:
         return 1500U;
     }
 
+    /// @warning Stores a non-owning view of @p frame; the caller's buffer must outlive the next
+    ///          @ref recv_frame() call. Both charon (`recv_frame`) and lwIP (`memcpy` into `pbuf`)
+    ///          perform exactly one copy of the RX frame per iteration.
     void stage_rx(const std::span<const uint8_t> frame) noexcept
     {
         m_rx_view = frame;

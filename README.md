@@ -3,7 +3,7 @@
 [![CI](https://github.com/Mrunmoy/charon/actions/workflows/ci.yml/badge.svg)](https://github.com/Mrunmoy/charon/actions/workflows/ci.yml)
 ![C++20](https://img.shields.io/badge/C%2B%2B-20-blue)
 ![Zero Heap Alloc](https://img.shields.io/badge/heap%20alloc-0%20bytes-brightgreen)
-![ARM Cortex-M4F Flash](https://img.shields.io/badge/ARM%20Cortex--M4F%20Flash-41.1%20KiB-informational)
+![ARM Cortex-M4F Flash](https://img.shields.io/badge/ARM%20Cortex--M4F%20Flash-41.2%20KiB-informational)
 ![Sanitizers](https://img.shields.io/badge/sanitizers-ASan%20%2B%20UBSan-brightgreen)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
@@ -14,7 +14,7 @@ Native modern C++20 embedded networking stack designed for bare-metal microcontr
 - **Zero dynamic allocation:** No heap usage anywhere in library code, verified automatically in CI for both x86_64 and 32-bit ARM via symbol table inspection ([`tools/check_no_alloc.py`](tools/check_no_alloc.py)).
 - **Freestanding-ready C++20:** Compiles cleanly with `-fno-exceptions`, `-fno-rtti`, and `-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Werror`.
 - **SOLID & Event-Driven:** Dependency injection, non-blocking single-owner state machines, bounded caller-owned static pools (zero hidden globals), and explicit error propagation.
-- **Hardware-Free TDD & Fuzzing:** 96 unit, integration, and fuzz tests running under Debug + ASan/UBSan with deterministic mock clocks, entropy, and virtual-wire impairment drivers.
+- **Hardware-Free TDD & Fuzzing:** 98 unit, integration, and fuzz tests running under Debug + ASan/UBSan with deterministic mock clocks, entropy, and virtual-wire impairment drivers.
 
 ## Performance & Footprint Snapshot
 
@@ -22,7 +22,7 @@ Full measured tables (all 16 ARM Cortex-M4F archives, caller-owned instance `siz
 
 | Metric | `charon` | `lwIP 2.2.0` (`NO_SYS=1`) | Relative |
 | :--- | ---: | ---: | :--- |
-| **ARM Cortex-M4F Flash** (`-Os`, 16 dual-stack libs) | **42,112 B (41.1 KiB)** | — | Measured via `arm-none-eabi-size` |
+| **ARM Cortex-M4F Flash** (`-Os`, 16 dual-stack libs) | **42,158 B (41.2 KiB)** | — | Measured via `arm-none-eabi-size` |
 | **ARM Cortex-M4F Library Static RAM** (`.data + .bss`) | **0 B** *(caller-owned)* | Global pools in `.bss` | Host x86_64 PIE adds 480 B `.data` |
 | **Packet Pool Alloc + Free (`-O3`)** | **4.86 ns (206.0 M/s)** | 9.62 ns (104.0 M/s) | `charon` 1.98× faster |
 | **RFC 1071 Checksum (1460 B, `-O3`)** | 53.1 ns (25.61 GiB/s) | **48.5 ns (28.04 GiB/s)** | Within 9% of lwIP |

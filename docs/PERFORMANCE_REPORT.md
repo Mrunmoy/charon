@@ -16,7 +16,7 @@ Measured on x86_64 Linux (12-core 4.7 GHz host, `--benchmark_min_time=0.25s`):
 | :--- | ---: | ---: | ---: | ---: | :--- |
 | RFC 1071 Checksum (64 B) | 9.63 ns | 6.19 GiB/s | **6.35 ns** | **9.38 GiB/s** | 2-accumulator 32-bit `memcpy` loop |
 | RFC 1071 Checksum (512 B) | 24.1 ns | 19.82 GiB/s | **20.2 ns** | **23.60 GiB/s** | Within 19% of lwIP |
-| RFC 1071 Checksum (1460 B) | 53.1 ns | 25.61 GiB/s | **48.5 ns** | **28.04 GiB/s** | 21.5× faster than initial implementation |
+| RFC 1071 Checksum (1460 B) | 53.1 ns | 25.61 GiB/s | **48.5 ns** | **28.04 GiB/s** | 1.8× faster than prior single-accumulator loop (95.4 ns → 53.1 ns) |
 | Packet Pool Alloc + Free | **4.86 ns** | **206.0 M/s** | 9.62 ns | 104.0 M/s | **`charon` 1.98× faster** (O(1) static free-list vs `pbuf_pool`) |
 | Full-Stack ICMPv4 Echo (64 B) | 170 ns | 5.87 M pkt/s | **87.5 ns** | **11.42 M pkt/s** | In-place zero-copy Echo Reply + O(1) RFC 1624 checksum |
 | Full-Stack UDP RX (64 B) | 115 ns | 8.73 M pkt/s | **63.1 ns** | **15.86 M pkt/s** | Eth → IPv4 → UDP → callback |
@@ -24,7 +24,7 @@ Measured on x86_64 Linux (12-core 4.7 GHz host, `--benchmark_min_time=0.25s`):
 | Full-Stack UDP TX (64 B) | 95.3 ns | 10.49 M pkt/s | **67.8 ns** | **14.76 M pkt/s** | UDP → IPv4 → ARP → Eth |
 | Full-Stack UDP TX (1024 B) | 136 ns | 7.00 GiB/s | **115 ns** | **8.29 GiB/s** | `7.34 M pkt/s` (`charon`, within 18% of lwIP) |
 
-> **Notes on full-stack numbers:** On embedded Ethernet links (100 Mbps = ~148 kpkt/s max, 1 Gbps = ~1.48 Mpkt/s max), `charon` processes **5.87–10.49 Mpkt/s** on host while preserving strict bounds checking, zero raw struct casts, and zero global mutable state.
+> **Notes on full-stack numbers:** Absolute nanoseconds vary with host CPU frequency scaling and load across separate runs, so always compare `charon` against `lwIP 2.2.0` within the same benchmark invocation. On embedded Ethernet links (100 Mbps = ~148 kpkt/s max, 1 Gbps = ~1.48 Mpkt/s max), `charon` processes **5.87–10.49 Mpkt/s** on host while preserving strict bounds checking, zero raw struct casts, and zero global mutable state.
 
 ## 3. ARM Cortex-M4F Thumb-2 Static Archive Footprint (`MinSizeRel`, `-Os`)
 
@@ -36,8 +36,8 @@ Measured directly with `arm-none-eabi-size` (`arm-none-eabi-g++ 12.3.1`, `-ffunc
 | `libcharon_netif.a` | 918 | 0 | 0 | 918 | 0 |
 | `libcharon_eth.a` | 1,410 | 0 | 0 | 1,410 | 0 |
 | `libcharon_arp.a` | 3,540 | 0 | 0 | 3,540 | 0 |
-| `libcharon_ipv4.a` | 1,648 | 0 | 0 | 1,648 | 0 |
-| `libcharon_icmp.a` | 1,252 | 0 | 0 | 1,252 | 0 |
+| `libcharon_ipv4.a` | 1,670 | 0 | 0 | 1,670 | 0 |
+| `libcharon_icmp.a` | 1,276 | 0 | 0 | 1,276 | 0 |
 | `libcharon_udp.a` | 1,558 | 0 | 0 | 1,558 | 0 |
 | `libcharon_acd.a` | 1,188 | 0 | 0 | 1,188 | 0 |
 | `libcharon_dhcp.a` | 3,694 | 0 | 0 | 3,694 | 0 |
@@ -48,7 +48,7 @@ Measured directly with `arm-none-eabi-size` (`arm-none-eabi-g++ 12.3.1`, `-ffunc
 | `libcharon_igmp.a` | 1,488 | 0 | 0 | 1,488 | 0 |
 | `libcharon_sntp.a` | 1,612 | 0 | 0 | 1,612 | 0 |
 | `libcharon_http.a` | 2,613 | 0 | 0 | 2,613 | 0 |
-| **Total (16 archives, ARM Cortex-M4F `-Os`)** | **42,112** | **0** | **0** | **42,112** | **0** |
+| **Total (16 archives, ARM Cortex-M4F `-Os`)** | **42,158** | **0** | **0** | **42,158** | **0** |
 
 ## 4. Why Library Static RAM is `0 B` — Caller-Owned Instance RAM (`sizeof`)
 
@@ -58,7 +58,7 @@ Unlike lwIP (which allocates global pools such as `memp_memory[]` and `ram_heap[
 | :--- | ---: | :--- |
 | `core::packet_pool<1600, 16, 64>` | 26,368 | 16 × 1600 B Ethernet frame buffers |
 | `core::timer_scheduler<32>` | 1,296 | 32-slot fixed timer wheel |
-| `netif::network_interface` | 120 | Dual-stack interface state |
+| `netif::network_interface` | 128 | Dual-stack interface state |
 | `eth::ethernet_layer` | 160 | Ethernet II + 802.1Q VLAN |
 | `arp::arp_layer` | 904 | 16-entry ARP cache + pending TX queue |
 | `ipv4::ipv4_layer` | 200 | IPv4 + RFC 815 reassembly slots |
@@ -72,7 +72,7 @@ Unlike lwIP (which allocates global pools such as `memp_memory[]` and `ram_heap[
 | `dns::dns_resolver` | 3,744 | RFC 1035 DNS client |
 | `igmp::igmp_layer` | 272 | RFC 2236 IGMPv2 host |
 | `sntp::sntp_client` | 128 | RFC 4330 SNTPv4 client |
-| **Typical IPv4+UDP+TCP Stack (16-pkt pool)** | **63,704** | **All caller-owned, zero hidden globals** |
+| **Typical IPv4+UDP+TCP Stack (16-pkt pool)** | **63,712** | **All caller-owned, zero hidden globals** |
 
 ## 5. Dynamic Allocation Verification
 - **Authoritative forbidden symbol list:** `tools/check_no_alloc.py` (`FORBIDDEN_SYMBOLS`, covering C heap functions, Itanium C++ ABI LP64 `m` and ILP32 `j` allocating `operator new`/`delete` variants, and exception/RTTI runtime hooks).

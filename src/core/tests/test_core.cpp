@@ -260,6 +260,56 @@ TEST(core_checksum, unaligned_offsets_mod4_lengths_streaming_odd_and_reference_e
     EXPECT_EQ(charon::core::internet_checksum(all_ff), ref_checksum(all_ff));
     EXPECT_EQ(charon::core::internet_checksum(std::span<const uint8_t>(all_ff).first(36U)),
               0x0000U);
+
+    // Streaming with m_odd_pending=true across tail lengths 0..17 (exercises pairs, >=4, >=2, ==1).
+    for (size_t tail = 0U; tail <= 17U; ++tail)
+    {
+        const std::span<const uint8_t> full(buf.data(), 1U + tail);
+        charon::core::checksum_accumulator odd_acc;
+        odd_acc.add_bytes(full.first(1U));
+        odd_acc.add_bytes(full.subspan(1U));
+        EXPECT_EQ(odd_acc.finalize(), ref_checksum(full)) << "tail=" << tail;
+    }
+
+    // Interleave add_u16 / add_u32 with both even and odd-aligned add_bytes streams.
+    {
+        const std::array<uint8_t, 12> expected = {0x12U, 0x34U, 0x56U, 0x78U, 0x9AU, 0xBCU,
+                                                  0xDEU, 0xF0U, 0x11U, 0x22U, 0x33U, 0x44U};
+        charon::core::checksum_accumulator even_acc;
+        even_acc.add_u16(0x1234U);
+        even_acc.add_u32(0x56789ABCU);
+        even_acc.add_bytes(std::span<const uint8_t>(expected).subspan(6U, 2U));
+        even_acc.add_u32(0x11223344U);
+        EXPECT_EQ(even_acc.finalize(), ref_checksum(expected));
+
+        charon::core::checksum_accumulator odd_acc;
+        odd_acc.add_bytes(std::span<const uint8_t>(expected).subspan(0U, 1U)); // odd_pending=true
+        odd_acc.add_u16(0x3456U);
+        odd_acc.add_u32(0x789ABCDEU);
+        odd_acc.add_bytes(std::span<const uint8_t>(expected).subspan(7U, 1U)); // odd_pending=false
+        odd_acc.add_u32(0x11223344U);
+        EXPECT_EQ(odd_acc.finalize(), ref_checksum(expected));
+    }
+}
+
+TEST(core_checksum, rfc1624_checksum_adjust_matches_full_recomputation_and_wraps)
+{
+    std::array<uint8_t, 12> msg = {0x08U, 0x00U, 0x00U, 0x00U, 0x12U, 0x34U,
+                                   0x00U, 0x01U, 0xAAU, 0xBBU, 0xCCU, 0xDDU};
+    const uint16_t orig = charon::core::internet_checksum(msg);
+    const uint16_t updated = charon::core::checksum_adjust(orig, 0x0800U, 0x0000U);
+    msg[0] = 0x00U;
+    EXPECT_EQ(updated, charon::core::internet_checksum(msg));
+
+    // Wrap-around case: choose payload so orig checksum is >= 0xF800 (wrap when adding 0x0800).
+    std::array<uint8_t, 8> wrap_msg = {0x08U, 0x00U, 0x00U, 0x00U, 0x00U, 0x01U, 0x00U, 0x02U};
+    const uint16_t wrap_orig = charon::core::internet_checksum(wrap_msg);
+    ASSERT_GE(wrap_orig, 0xF700U);
+    const uint16_t wrap_upd = charon::core::checksum_adjust(wrap_orig, 0x0800U, 0x0000U);
+    wrap_msg[0] = 0x00U;
+    wrap_msg[2] = static_cast<uint8_t>((wrap_upd >> 8U) & 0xFFU);
+    wrap_msg[3] = static_cast<uint8_t>(wrap_upd & 0xFFU);
+    EXPECT_TRUE(charon::core::verify_checksum(wrap_msg));
 }
 
 // ── ring_buffer ──────────────────────────────────────────────
