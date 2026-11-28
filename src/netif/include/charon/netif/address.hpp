@@ -124,6 +124,15 @@ struct ipv4_address
         return {(value & mask.value) | (~mask.value)};
     }
 
+    /// @brief Return true if this address is the directed subnet broadcast of @p local / @p mask.
+    /// @note Only applies to prefixes <= /30 (RFC 922 / RFC 3021).
+    [[nodiscard]] constexpr bool is_directed_broadcast(const ipv4_address local,
+                                                       const ipv4_address mask) const noexcept
+    {
+        return !local.is_unspecified() && !mask.is_unspecified() && (~mask.value) > 1U &&
+               value == local.subnet_broadcast(mask).value;
+    }
+
     [[nodiscard]] constexpr bool operator==(const ipv4_address& other) const noexcept = default;
 };
 
