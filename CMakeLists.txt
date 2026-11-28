@@ -78,11 +78,19 @@ if(_charon_libs)
         list(APPEND _size_args --arch "${CMAKE_SYSTEM_PROCESSOR}")
     endif()
 
-    add_custom_target(charon_verify_no_alloc
-        COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_no_alloc.py" ${_nm_args} ${_lib_files}
-        DEPENDS ${_charon_libs}
-        COMMENT "Verifying zero dynamic allocation symbols in charon static libraries"
-    )
+    if(CMAKE_CROSSCOMPILING)
+        add_custom_target(charon_verify_no_alloc ALL
+            COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_no_alloc.py" ${_nm_args} ${_lib_files}
+            DEPENDS ${_charon_libs}
+            COMMENT "Verifying zero dynamic allocation symbols in charon static libraries"
+        )
+    else()
+        add_custom_target(charon_verify_no_alloc
+            COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_no_alloc.py" ${_nm_args} ${_lib_files}
+            DEPENDS ${_charon_libs}
+            COMMENT "Verifying zero dynamic allocation symbols in charon static libraries"
+        )
+    endif()
 
     add_custom_target(charon_report_footprint
         COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/report_footprint.py" ${_size_args} ${_lib_files}
@@ -94,6 +102,10 @@ if(_charon_libs)
         add_test(
             NAME charon_no_dynamic_allocation
             COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_no_alloc.py" ${_nm_args} ${_lib_files}
+        )
+        add_test(
+            NAME charon_check_no_alloc_self_test
+            COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_check_no_alloc.py"
         )
     endif()
 endif()

@@ -56,8 +56,9 @@ Measured directly with `arm-none-eabi-size` (`arm-none-eabi-g++ 12.3.1`, `-ffunc
 | **Total (17 archives, unlinked x86_64)** | **78,624** | **480** | **0** | **79,104** | **480** |
 
 ## 4. Dynamic Allocation Verification
+- **Authoritative forbidden symbol list:** `tools/check_no_alloc.py` (`FORBIDDEN_SYMBOLS`, covering C heap functions, Itanium C++ ABI LP64 `m` and ILP32 `j` allocating `operator new`/`delete` variants, and exception/RTTI runtime hooks).
 - **ARM Cortex-M4F (`arm-none-eabi-nm`):** `charon_verify_no_alloc` verified **0 forbidden symbols** across all 16 bare-metal archives.
-- **Host x86_64 (`nm`):** `charon_verify_no_alloc` verified **0 forbidden symbols** (`malloc`, `calloc`, `realloc`, `free`, `operator new`, `operator delete`, `__cxa_throw`, `__cxa_allocate_exception`, `__dynamic_cast`) across all 17 static libraries.
+- **Host x86_64 (`nm`):** `charon_verify_no_alloc` verified **0 forbidden symbols** across all 17 static libraries.
 - All packet pools, reassembly buffers, neighbor caches, TCP PCBs, and timer tables are caller-owned fixed-capacity static storage.
 
 ## 5. Linked Target Benchmarks (Pending `ms-os` Integration)

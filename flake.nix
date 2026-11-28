@@ -14,21 +14,41 @@
         pkgs = import nixpkgs { inherit system; };
       in
       {
-        devShells.default = pkgs.mkShell {
-          name = "charon";
+        devShells = {
+          # Full developer shell (host C++/fuzzing/TAP debugging + ARM Cortex-M4F cross-compile).
+          default = pkgs.mkShell {
+            name = "charon";
 
-          packages = with pkgs; [
-            gcc-arm-embedded
-            cmake
-            ninja
-            clang-tools
-            python3
-            git
-          ];
+            packages = with pkgs; [
+              gcc-arm-embedded
+              cmake
+              ninja
+              clang
+              clang-tools
+              gdb
+              tcpdump
+              iperf3
+              netcat-openbsd
+              python3
+              git
+            ];
 
-          shellHook = ''
-            export PS1="[charon] \w $ "
-          '';
+            shellHook = ''
+              export PS1="[charon] \w $ "
+            '';
+          };
+
+          # Slim shell used by CI for ARM Cortex-M4F cross-compilation and footprint checks.
+          arm = pkgs.mkShell {
+            name = "charon-arm";
+
+            packages = with pkgs; [
+              gcc-arm-embedded
+              cmake
+              ninja
+              python3
+            ];
+          };
         };
       }
     );

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import subprocess
 import sys
@@ -36,45 +37,35 @@ def archive_sizes(path: Path, size_tool: str = "size") -> tuple[int, int, int]:
 
 
 def main(argv: list[str]) -> int:
-    size_tool = "size"
-    arch = ""
-    items: list[str] = []
-    idx = 0
-    while idx < len(argv):
-        if argv[idx] == "--size" and idx + 1 < len(argv):
-            size_tool = argv[idx + 1]
-            idx += 2
-        elif argv[idx] == "--arch" and idx + 1 < len(argv):
-            arch = argv[idx + 1]
-            idx += 2
-        else:
-            items.append(argv[idx])
-            idx += 1
-
-    if not items:
-        print(
-            "Usage: report_footprint.py [--size <size-binary>] [--arch <arch>] <archive> [...]",
-            file=sys.stderr,
-        )
-        return 2
+    parser = argparse.ArgumentParser(
+        description="Report static code and RAM footprint for charon archives."
+    )
+    parser.add_argument("--size", default="size", help="Path or name of size binary (default: size)")
+    parser.add_argument("--arch", default="", help="Optional target architecture label for heading")
+    parser.add_argument("archives", nargs="+", help="Static archive(s) to measure")
+    args = parser.parse_args(argv)
 
     rows: list[tuple[str, int, int, int]] = []
     tot_text = 0
     tot_data = 0
     tot_bss = 0
 
-    for item in items:
+    for item in args.archives:
         path = Path(item)
         if not path.exists():
             print(f"Missing archive: {path}", file=sys.stderr)
             return 2
-        t, d, b = archive_sizes(path, size_tool)
+        t, d, b = archive_sizes(path, args.size)
         rows.append((path.name, t, d, b))
         tot_text += t
         tot_data += d
         tot_bss += b
 
-    heading = f"### Charon Static Footprint ({arch}, `-Os`)" if arch else "### Charon Static Footprint (`-Os`)"
+    heading = (
+        f"### Charon Static Footprint ({args.arch}, `-Os`)"
+        if args.arch
+        else "### Charon Static Footprint (`-Os`)"
+    )
     lines = [
         heading,
         "",
