@@ -10,72 +10,74 @@
 namespace charon::eth
 {
 
+// ── file-local ───────────────────────────────────────────────
+
+namespace
+{
+
+inline constexpr size_t k_mac_len = sizeof(netif::mac_address::octets);
+inline constexpr size_t k_src_mac_offset = k_mac_len;
+inline constexpr size_t k_ethertype_offset = k_mac_len * 2U;
+inline constexpr size_t k_tci_offset = k_ethertype_offset + 2U;
+inline constexpr size_t k_inner_type_offset = k_tci_offset + 2U;
+
+} // namespace
+
 // ── codec ────────────────────────────────────────────────────
 
 core::result<frame_header> parse_header(const std::span<const uint8_t> frame) noexcept
 {
+    if (frame.size() < k_header_size)
+    {
+        return core::error::invalid_length;
+    }
+
     frame_header hdr{};
-    constexpr size_t k_mac_len = hdr.dst.octets.size();
+    const std::span<const uint8_t, k_header_size> base = frame.first<k_header_size>();
+    const uint16_t eth_type = core::load_be16(base.subspan<k_ethertype_offset, 2U>());
 
-    core::byte_reader reader(frame);
-    core::result<std::span<const uint8_t>> dst_bytes = reader.read_bytes(k_mac_len);
-    if (!dst_bytes)
+    if (eth_type == static_cast<uint16_t>(ethertype::vlan))
     {
-        return dst_bytes.err();
-    }
-    core::result<std::span<const uint8_t>> src_bytes = reader.read_bytes(k_mac_len);
-    if (!src_bytes)
-    {
-        return src_bytes.err();
-    }
-    core::result<uint16_t> eth_type = reader.read_be16();
-    if (!eth_type)
-    {
-        return eth_type.err();
-    }
-
-    if (eth_type.value() == static_cast<uint16_t>(ethertype::vlan))
-    {
-        core::result<uint16_t> tci = reader.read_be16();
-        if (!tci)
+        if (frame.size() < k_vlan_header_size)
         {
-            return tci.err();
+            return core::error::invalid_length;
         }
-        core::result<uint16_t> inner_type = reader.read_be16();
-        if (!inner_type)
-        {
-            return inner_type.err();
-        }
-        const uint16_t vid = static_cast<uint16_t>(tci.value() & 0x0FFFU);
+        const std::span<const uint8_t, k_vlan_header_size> vbase =
+            frame.first<k_vlan_header_size>();
+        const uint16_t tci = core::load_be16(vbase.subspan<k_tci_offset, 2U>());
+        const uint16_t inner_type = core::load_be16(vbase.subspan<k_inner_type_offset, 2U>());
+        const uint16_t vid = static_cast<uint16_t>(tci & 0x0FFFU);
         if (vid > k_max_vlan_id)
         {
             return core::error::malformed_packet;
         }
         // Single-tag 802.1Q only: reject 802.3 length fields and nested 0x8100 / 0x88A8 QinQ tags.
-        if (inner_type.value() < k_min_ethertype ||
-            inner_type.value() == static_cast<uint16_t>(ethertype::vlan) ||
-            inner_type.value() == 0x88A8U)
+        if (inner_type < k_min_ethertype || inner_type == static_cast<uint16_t>(ethertype::vlan) ||
+            inner_type == 0x88A8U)
         {
             return core::error::unsupported_protocol;
         }
         hdr.has_vlan = true;
         hdr.vlan.vid = vid;
-        hdr.vlan.pcp = static_cast<uint8_t>((tci.value() >> 13U) & 0x07U);
-        hdr.vlan.dei = ((tci.value() >> 12U) & 0x01U) != 0U;
-        hdr.type = inner_type.value();
+        hdr.vlan.pcp = static_cast<uint8_t>((tci >> 13U) & 0x07U);
+        hdr.vlan.dei = ((tci >> 12U) & 0x01U) != 0U;
+        hdr.type = inner_type;
     }
     else
     {
         // RFC 894 / IEEE 802.3: values below 0x0600 denote 802.3 payload length, not Ethernet II.
-        if (eth_type.value() < k_min_ethertype)
+        if (eth_type < k_min_ethertype)
         {
             return core::error::unsupported_protocol;
         }
-        hdr.type = eth_type.value();
+        hdr.type = eth_type;
     }
 
-    std::copy(dst_bytes.value().begin(), dst_bytes.value().end(), hdr.dst.octets.begin());
-    std::copy(src_bytes.value().begin(), src_bytes.value().end(), hdr.src.octets.begin());
+    const std::span<const uint8_t, k_mac_len> dst_span = base.subspan<0U, k_mac_len>();
+    const std::span<const uint8_t, k_mac_len> src_span =
+        base.subspan<k_src_mac_offset, k_mac_len>();
+    std::copy(dst_span.begin(), dst_span.end(), hdr.dst.octets.begin());
+    std::copy(src_span.begin(), src_span.end(), hdr.src.octets.begin());
     return hdr;
 }
 
@@ -90,34 +92,34 @@ core::error write_header(const frame_header& header, const std::span<uint8_t> ou
         return core::error::invalid_argument;
     }
 
-    core::byte_writer writer(out);
-    core::error err = writer.write_bytes(header.dst.octets);
-    if (err != core::error::ok)
+    const size_t needed = header.has_vlan ? k_vlan_header_size : k_header_size;
+    if (out.size() < needed)
     {
-        return err;
+        return core::error::invalid_length;
     }
-    err = writer.write_bytes(header.src.octets);
-    if (err != core::error::ok)
-    {
-        return err;
-    }
+
+    const std::span<uint8_t, k_header_size> base = out.first<k_header_size>();
+    const std::span<uint8_t, k_mac_len> dst_span = base.subspan<0U, k_mac_len>();
+    const std::span<uint8_t, k_mac_len> src_span = base.subspan<k_src_mac_offset, k_mac_len>();
+    std::copy(header.dst.octets.begin(), header.dst.octets.end(), dst_span.begin());
+    std::copy(header.src.octets.begin(), header.src.octets.end(), src_span.begin());
+
     if (header.has_vlan)
     {
-        err = writer.write_be16(static_cast<uint16_t>(ethertype::vlan));
-        if (err != core::error::ok)
-        {
-            return err;
-        }
+        const std::span<uint8_t, k_vlan_header_size> vout = out.first<k_vlan_header_size>();
+        core::store_be16(vout.subspan<k_ethertype_offset, 2U>(),
+                         static_cast<uint16_t>(ethertype::vlan));
         const uint16_t tci =
             static_cast<uint16_t>((static_cast<uint16_t>(header.vlan.pcp) << 13U) |
                                   (header.vlan.dei ? 0x1000U : 0U) | (header.vlan.vid & 0x0FFFU));
-        err = writer.write_be16(tci);
-        if (err != core::error::ok)
-        {
-            return err;
-        }
+        core::store_be16(vout.subspan<k_tci_offset, 2U>(), tci);
+        core::store_be16(vout.subspan<k_inner_type_offset, 2U>(), header.type);
     }
-    return writer.write_be16(header.type);
+    else
+    {
+        core::store_be16(base.subspan<k_ethertype_offset, 2U>(), header.type);
+    }
+    return core::error::ok;
 }
 
 } // namespace charon::eth

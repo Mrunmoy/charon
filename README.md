@@ -3,7 +3,7 @@
 [![CI](https://github.com/Mrunmoy/charon/actions/workflows/ci.yml/badge.svg)](https://github.com/Mrunmoy/charon/actions/workflows/ci.yml)
 ![C++20](https://img.shields.io/badge/C%2B%2B-20-blue)
 ![Zero Heap Alloc](https://img.shields.io/badge/heap%20alloc-0%20bytes-brightgreen)
-![ARM Cortex-M4F Flash](https://img.shields.io/badge/ARM%20Cortex--M4F%20Flash-41.2%20KiB-informational)
+![ARM Cortex-M4F Flash](https://img.shields.io/badge/ARM%20Cortex--M4F%20Flash-40.8%20KiB-informational)
 ![Sanitizers](https://img.shields.io/badge/sanitizers-ASan%20%2B%20UBSan-brightgreen)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
@@ -20,15 +20,15 @@ Native modern C++20 embedded networking stack designed for bare-metal microcontr
 
 Full measured tables (all 16 ARM Cortex-M4F archives, caller-owned instance `sizeof` RAM budget, and Google Benchmark methodology) live in **[docs/PERFORMANCE_REPORT.md](docs/PERFORMANCE_REPORT.md)** and **[docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md)**. Live footprint tables are also published to GitHub Actions Job Summaries on every CI run.
 
-| Metric | `charon` | `lwIP 2.2.0` (`NO_SYS=1`) | Relative |
+| Metric (5-run median, `-O3`) | `charon` | `lwIP 2.2.0` (`NO_SYS=1`) | Relative |
 | :--- | ---: | ---: | :--- |
-| **ARM Cortex-M4F Flash** (`-Os`, 16 dual-stack libs) | **42,158 B (41.2 KiB)** | — | Measured via `arm-none-eabi-size` |
+| **ARM Cortex-M4F Flash** (`-Os`, 16 dual-stack libs) | **41,730 B (40.8 KiB)** | — | Measured via `arm-none-eabi-size` |
 | **ARM Cortex-M4F Library Static RAM** (`.data + .bss`) | **0 B** *(caller-owned)* | Global pools in `.bss` | Host x86_64 PIE adds 480 B `.data` |
-| **Packet Pool Alloc + Free (`-O3`)** | **4.86 ns (206.0 M/s)** | 9.62 ns (104.0 M/s) | `charon` 1.98× faster |
-| **RFC 1071 Checksum (1460 B, `-O3`)** | 53.1 ns (25.61 GiB/s) | **48.5 ns (28.04 GiB/s)** | Within 9% of lwIP |
-| **UDP TX 1024 B (`-O3`, Eth+IPv4+ARP+UDP)** | 136 ns (7.00 GiB/s) | **115 ns (8.29 GiB/s)** | Within 18% of lwIP |
-| **UDP RX 1024 B (`-O3`, Eth+IPv4+UDP)** | 171 ns (5.57 GiB/s) | **99.8 ns (9.56 GiB/s)** | `lwIP` 1.71× faster |
-| **ICMPv4 Echo 64 B (`-O3`, full stack)** | 170 ns (5.87 M pkt/s) | **87.5 ns (11.42 M pkt/s)** | `lwIP` 1.94× faster |
+| **RFC 1071 Checksum (1460 B)** | **101 ns (13.52 GiB/s)** | 142 ns (9.56 GiB/s) | `charon` 1.41× faster |
+| **Packet Pool Alloc + Free** | **9.05 ns (110.4 M/s)** | 14.1 ns (71.1 M/s) | `charon` 1.56× faster |
+| **UDP TX 1024 B (Eth+IPv4+ARP+UDP)** | 297 ns (3.21 GiB/s) | **216 ns (4.41 GiB/s)** | `lwIP` 1.38× faster |
+| **UDP RX 1024 B (Eth+IPv4+UDP)** | 323 ns (2.95 GiB/s) | **208 ns (4.58 GiB/s)** | `lwIP` 1.55× faster |
+| **ICMPv4 Echo 64 B (full stack)** | 302 ns (3.31 M pkt/s) | **208 ns (4.81 M pkt/s)** | `lwIP` 1.45× faster |
 
 ## Architecture Overview
 

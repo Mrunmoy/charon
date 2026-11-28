@@ -339,10 +339,21 @@ core::error arp_layer::on_eth_payload(netif::network_interface& nif,
 arp_layer::cache_entry* arp_layer::find_entry(const core::interface_id if_id,
                                               const netif::ipv4_address ip) noexcept
 {
-    for (cache_entry& entry : m_entries)
+    cache_entry& cached = m_entries[m_last_hit];
+    if (cached.state != entry_state::empty && cached.if_id == if_id && cached.ip == ip)
     {
+        return &cached;
+    }
+    for (size_t i = 0U; i < m_entries.size(); ++i)
+    {
+        if (i == m_last_hit)
+        {
+            continue;
+        }
+        cache_entry& entry = m_entries[i];
         if (entry.state != entry_state::empty && entry.if_id == if_id && entry.ip == ip)
         {
+            m_last_hit = static_cast<uint8_t>(i);
             return &entry;
         }
     }

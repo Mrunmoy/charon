@@ -9,6 +9,17 @@
 namespace charon::icmp
 {
 
+// ── file-local ───────────────────────────────────────────────
+
+namespace
+{
+
+inline constexpr size_t k_checksum_offset = 2U;
+inline constexpr size_t k_id_offset = 4U;
+inline constexpr size_t k_seq_offset = 6U;
+
+} // namespace
+
 // ── codec ────────────────────────────────────────────────────
 
 core::result<header> parse_header(const std::span<const uint8_t> message) noexcept
@@ -23,39 +34,13 @@ core::result<header> parse_header(const std::span<const uint8_t> message) noexce
         return core::error::bad_checksum;
     }
 
-    core::byte_reader reader(message);
-    const core::result<uint8_t> type = reader.read_u8();
-    if (!type)
-    {
-        return type.err();
-    }
-    const core::result<uint8_t> code = reader.read_u8();
-    if (!code)
-    {
-        return code.err();
-    }
-    const core::result<uint16_t> checksum = reader.read_be16();
-    if (!checksum)
-    {
-        return checksum.err();
-    }
-    const core::result<uint16_t> id = reader.read_be16();
-    if (!id)
-    {
-        return id.err();
-    }
-    const core::result<uint16_t> seq = reader.read_be16();
-    if (!seq)
-    {
-        return seq.err();
-    }
-
+    const std::span<const uint8_t, k_header_size> hdr_bytes = message.first<k_header_size>();
     header hdr{};
-    hdr.type = type.value();
-    hdr.code = code.value();
-    hdr.checksum = checksum.value();
-    hdr.id = id.value();
-    hdr.seq = seq.value();
+    hdr.type = hdr_bytes[0];
+    hdr.code = hdr_bytes[1];
+    hdr.checksum = core::load_be16(hdr_bytes.subspan<k_checksum_offset, 2U>());
+    hdr.id = core::load_be16(hdr_bytes.subspan<k_id_offset, 2U>());
+    hdr.seq = core::load_be16(hdr_bytes.subspan<k_seq_offset, 2U>());
     return hdr;
 }
 
@@ -66,36 +51,15 @@ core::error write_message_header(const header& hdr, const std::span<uint8_t> ful
         return core::error::invalid_length;
     }
 
-    core::byte_writer writer(full_message.first<k_header_size>());
-    core::error err = writer.write_u8(hdr.type);
-    if (err != core::error::ok)
-    {
-        return err;
-    }
-    err = writer.write_u8(hdr.code);
-    if (err != core::error::ok)
-    {
-        return err;
-    }
-    // Checksum placeholder (offset 2..3) zeroed prior to calculation.
-    err = writer.write_be16(0U);
-    if (err != core::error::ok)
-    {
-        return err;
-    }
-    err = writer.write_be16(hdr.id);
-    if (err != core::error::ok)
-    {
-        return err;
-    }
-    err = writer.write_be16(hdr.seq);
-    if (err != core::error::ok)
-    {
-        return err;
-    }
+    const std::span<uint8_t, k_header_size> hdr_bytes = full_message.first<k_header_size>();
+    hdr_bytes[0] = hdr.type;
+    hdr_bytes[1] = hdr.code;
+    core::store_be16(hdr_bytes.subspan<k_checksum_offset, 2U>(), 0U);
+    core::store_be16(hdr_bytes.subspan<k_id_offset, 2U>(), hdr.id);
+    core::store_be16(hdr_bytes.subspan<k_seq_offset, 2U>(), hdr.seq);
 
     const uint16_t cksum = core::internet_checksum(full_message);
-    core::store_be16(full_message.first<k_header_size>().subspan<2U, 2U>(), cksum);
+    core::store_be16(hdr_bytes.subspan<k_checksum_offset, 2U>(), cksum);
     return core::error::ok;
 }
 

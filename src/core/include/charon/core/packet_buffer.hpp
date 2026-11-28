@@ -61,7 +61,13 @@ public:
     /// @brief Bind this metadata object to a static backing byte array.
     /// @param backing Pre-allocated backing storage span.
     /// @param headroom Initial offset of payload start.
-    packet_buffer(std::span<uint8_t> backing, size_t headroom) noexcept;
+    /// @note If @p headroom exceeds `backing.size()`, it is clamped to `backing.size()`.
+    packet_buffer(const std::span<uint8_t> backing, const size_t headroom) noexcept
+        : m_backing(backing)
+        , m_start(headroom <= backing.size() ? headroom : backing.size())
+        , m_end(m_start)
+    {
+    }
 
     packet_buffer(const packet_buffer&) = delete;
     packet_buffer& operator=(const packet_buffer&) = delete;
@@ -71,47 +77,107 @@ public:
     // ── observers ────────────────────────────────────────────
 
     /// @brief Current active payload bytes (mutable).
-    [[nodiscard]] std::span<uint8_t> data() noexcept;
+    [[nodiscard]] std::span<uint8_t> data() noexcept
+    {
+        return m_backing.subspan(m_start, m_end - m_start);
+    }
 
     /// @brief Current active payload bytes (const).
-    [[nodiscard]] std::span<const uint8_t> data() const noexcept;
+    [[nodiscard]] std::span<const uint8_t> data() const noexcept
+    {
+        return m_backing.subspan(m_start, m_end - m_start);
+    }
 
     /// @brief Active payload length in bytes.
-    [[nodiscard]] size_t length() const noexcept;
+    [[nodiscard]] size_t length() const noexcept
+    {
+        return m_end - m_start;
+    }
 
     /// @brief Total backing capacity in bytes.
-    [[nodiscard]] size_t capacity() const noexcept;
+    [[nodiscard]] size_t capacity() const noexcept
+    {
+        return m_backing.size();
+    }
 
     /// @brief Bytes available before the current payload start.
-    [[nodiscard]] size_t headroom() const noexcept;
+    [[nodiscard]] size_t headroom() const noexcept
+    {
+        return m_start;
+    }
 
     /// @brief Bytes available after the current payload end.
-    [[nodiscard]] size_t tailroom() const noexcept;
+    [[nodiscard]] size_t tailroom() const noexcept
+    {
+        return m_backing.size() - m_end;
+    }
 
     // ── modifiers ────────────────────────────────────────────
 
     /// @brief Reset the buffer to zero length at @p headroom offset.
     /// @return @ref error::ok or @ref error::invalid_length if @p headroom exceeds capacity.
-    [[nodiscard]] error reset(size_t headroom = k_default_headroom) noexcept;
+    [[nodiscard]] error reset(const size_t headroom = k_default_headroom) noexcept
+    {
+        if (headroom > m_backing.size())
+        {
+            return error::invalid_length;
+        }
+        m_start = headroom;
+        m_end = headroom;
+        return error::ok;
+    }
 
     /// @brief Reserve @p len bytes in headroom at the front and return a writable span.
     /// @return Writable span for the new header, or @ref error::invalid_length.
-    [[nodiscard]] result<std::span<uint8_t>> prepend(size_t len) noexcept;
+    [[nodiscard]] result<std::span<uint8_t>> prepend(const size_t len) noexcept
+    {
+        if (len > m_start)
+        {
+            return error::invalid_length;
+        }
+        m_start -= len;
+        return m_backing.subspan(m_start, len);
+    }
 
     /// @brief Reserve @p len bytes in tailroom at the end and return a writable span.
     /// @return Writable span for appended bytes, or @ref error::invalid_length.
-    [[nodiscard]] result<std::span<uint8_t>> append(size_t len) noexcept;
+    [[nodiscard]] result<std::span<uint8_t>> append(const size_t len) noexcept
+    {
+        if (len > tailroom())
+        {
+            return error::invalid_length;
+        }
+        const size_t old_end = m_end;
+        m_end += len;
+        return m_backing.subspan(old_end, len);
+    }
 
     /// @brief Copy @p bytes onto the end of the active payload.
     [[nodiscard]] error append_bytes(std::span<const uint8_t> bytes) noexcept;
 
     /// @brief Strip @p len bytes from the front (e.g., removing L2/L3 headers on RX).
     /// @return @ref error::ok or @ref error::invalid_length if @p len > length().
-    [[nodiscard]] error pull(size_t len) noexcept;
+    [[nodiscard]] error pull(const size_t len) noexcept
+    {
+        if (len > length())
+        {
+            return error::invalid_length;
+        }
+        m_start += len;
+        return error::ok;
+    }
 
     /// @brief Truncate the active payload to @p new_len bytes.
     /// @return @ref error::ok or @ref error::invalid_length if @p new_len > length().
-    [[nodiscard]] error trim(size_t new_len) noexcept;
+    [[nodiscard]] error trim(const size_t new_len) noexcept
+    {
+        if (new_len > length())
+        {
+            return error::invalid_length;
+        }
+        m_end = m_start + new_len;
+        return error::ok;
+    }
 
 private:
     std::span<uint8_t> m_backing;
