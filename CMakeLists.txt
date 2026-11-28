@@ -57,30 +57,43 @@ if((_fuzz_tests_on OR (CHARON_ENABLE_LIBFUZZER AND NOT CMAKE_CROSSCOMPILING))
     add_subdirectory(fuzz)
 endif()
 
-# Static allocation verification target for all compiled charon libraries.
+# Static allocation verification and footprint targets for all compiled charon libraries.
 get_property(_charon_libs GLOBAL PROPERTY CHARON_LIBRARY_TARGETS)
-if(_charon_libs AND NOT CMAKE_CROSSCOMPILING)
+if(_charon_libs)
     set(_lib_files "")
     foreach(_lib IN LISTS _charon_libs)
         list(APPEND _lib_files "$<TARGET_FILE:${_lib}>")
     endforeach()
 
+    set(_nm_args "")
+    if(CMAKE_NM)
+        list(APPEND _nm_args --nm "${CMAKE_NM}")
+    endif()
+
+    set(_size_args "")
+    if(CMAKE_SIZE)
+        list(APPEND _size_args --size "${CMAKE_SIZE}")
+    endif()
+    if(CMAKE_SYSTEM_PROCESSOR)
+        list(APPEND _size_args --arch "${CMAKE_SYSTEM_PROCESSOR}")
+    endif()
+
     add_custom_target(charon_verify_no_alloc
-        COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_no_alloc.py" ${_lib_files}
+        COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_no_alloc.py" ${_nm_args} ${_lib_files}
         DEPENDS ${_charon_libs}
         COMMENT "Verifying zero dynamic allocation symbols in charon static libraries"
     )
 
     add_custom_target(charon_report_footprint
-        COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/report_footprint.py" ${_lib_files}
+        COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/report_footprint.py" ${_size_args} ${_lib_files}
         DEPENDS ${_charon_libs}
         COMMENT "Reporting static code and RAM footprint for charon libraries"
     )
 
-    if(CHARON_BUILD_TESTS)
+    if(CHARON_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
         add_test(
             NAME charon_no_dynamic_allocation
-            COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_no_alloc.py" ${_lib_files}
+            COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_no_alloc.py" ${_nm_args} ${_lib_files}
         )
     endif()
 endif()

@@ -11,10 +11,10 @@ import sys
 from pathlib import Path
 
 
-def archive_sizes(path: Path) -> tuple[int, int, int]:
+def archive_sizes(path: Path, size_tool: str = "size") -> tuple[int, int, int]:
     """Return (text, data, bss) totals in bytes across all objects in an archive."""
     proc = subprocess.run(
-        ["size", "--format=berkeley", str(path)],
+        [size_tool, "--format=berkeley", str(path)],
         capture_output=True,
         text=True,
         check=True,
@@ -36,8 +36,26 @@ def archive_sizes(path: Path) -> tuple[int, int, int]:
 
 
 def main(argv: list[str]) -> int:
-    if not argv:
-        print("Usage: report_footprint.py <archive> [...]", file=sys.stderr)
+    size_tool = "size"
+    arch = ""
+    items: list[str] = []
+    idx = 0
+    while idx < len(argv):
+        if argv[idx] == "--size" and idx + 1 < len(argv):
+            size_tool = argv[idx + 1]
+            idx += 2
+        elif argv[idx] == "--arch" and idx + 1 < len(argv):
+            arch = argv[idx + 1]
+            idx += 2
+        else:
+            items.append(argv[idx])
+            idx += 1
+
+    if not items:
+        print(
+            "Usage: report_footprint.py [--size <size-binary>] [--arch <arch>] <archive> [...]",
+            file=sys.stderr,
+        )
         return 2
 
     rows: list[tuple[str, int, int, int]] = []
@@ -45,19 +63,20 @@ def main(argv: list[str]) -> int:
     tot_data = 0
     tot_bss = 0
 
-    for item in argv:
+    for item in items:
         path = Path(item)
         if not path.exists():
             print(f"Missing archive: {path}", file=sys.stderr)
             return 2
-        t, d, b = archive_sizes(path)
+        t, d, b = archive_sizes(path, size_tool)
         rows.append((path.name, t, d, b))
         tot_text += t
         tot_data += d
         tot_bss += b
 
+    heading = f"### Charon Static Footprint ({arch}, `-Os`)" if arch else "### Charon Static Footprint (`-Os`)"
     lines = [
-        "### Charon Static Footprint (`-Os`)",
+        heading,
         "",
         "| Archive | Code (`.text`) | Init Data (`.data`) | Zero RAM (`.bss`) | Flash (`.text+.data`) | Static RAM (`.data+.bss`) |",
         "|---|---:|---:|---:|---:|---:|",

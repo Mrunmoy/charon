@@ -44,9 +44,9 @@ FORBIDDEN_SYMBOLS: frozenset[str] = frozenset(
 )
 
 
-def check_archive(path: Path) -> list[str]:
+def check_archive(path: Path, nm_tool: str = "nm") -> list[str]:
     proc = subprocess.run(
-        ["nm", "-u", "--defined-only=no", str(path)],
+        [nm_tool, "-u", "--defined-only=no", str(path)],
         capture_output=True,
         text=True,
         check=False,
@@ -54,7 +54,7 @@ def check_archive(path: Path) -> list[str]:
     if proc.returncode != 0:
         # Fallback for nm versions without --defined-only=no
         proc = subprocess.run(
-            ["nm", "-u", str(path)],
+            [nm_tool, "-u", str(path)],
             capture_output=True,
             text=True,
             check=True,
@@ -79,17 +79,28 @@ def check_archive(path: Path) -> list[str]:
 
 
 def main(argv: list[str]) -> int:
-    if not argv:
-        print("Usage: check_no_alloc.py <archive-or-object> [...]", file=sys.stderr)
+    nm_tool = "nm"
+    items: list[str] = []
+    idx = 0
+    while idx < len(argv):
+        if argv[idx] == "--nm" and idx + 1 < len(argv):
+            nm_tool = argv[idx + 1]
+            idx += 2
+        else:
+            items.append(argv[idx])
+            idx += 1
+
+    if not items:
+        print("Usage: check_no_alloc.py [--nm <nm-binary>] <archive-or-object> [...]", file=sys.stderr)
         return 2
 
     all_violations: list[str] = []
-    for item in argv:
+    for item in items:
         path = Path(item)
         if not path.exists():
             print(f"Missing target file: {path}", file=sys.stderr)
             return 2
-        all_violations.extend(check_archive(path))
+        all_violations.extend(check_archive(path, nm_tool))
 
     if all_violations:
         print("Dynamic allocation / exception / RTTI verification FAILED:", file=sys.stderr)
@@ -97,7 +108,7 @@ def main(argv: list[str]) -> int:
             print(f"  - {v}", file=sys.stderr)
         return 1
 
-    print(f"Verified zero dynamic allocation / exception / RTTI symbols across {len(argv)} archive(s).")
+    print(f"Verified zero dynamic allocation / exception / RTTI symbols across {len(items)} archive(s).")
     return 0
 
 
