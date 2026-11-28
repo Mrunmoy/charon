@@ -55,11 +55,16 @@ struct connection_handle
         return index != 0xFFFFU;
     }
 
+    /// @brief Compare two connection handles for exact slot and generation equality.
     [[nodiscard]] constexpr bool
     operator==(const connection_handle& other) const noexcept = default;
 };
 
 /// @brief Non-owning observer notified of TCP connection lifecycle and inbound stream data.
+/// @note Callbacks execute synchronously inside @ref tcp_layer::on_ipv4_payload and
+///       @ref tcp_layer::service. Calling @ref tcp_layer::send, @ref tcp_layer::close,
+///       @ref tcp_layer::abort, @ref tcp_layer::connect, or @ref tcp_layer::listen from inside
+///       a callback is safe; the engine validates TCB generation after every callback return.
 class tcp_observer
 {
 public:
@@ -93,8 +98,11 @@ struct tcp_deps
 /// @brief Configurable limits and timer constants for @ref tcp_layer.
 struct tcp_config
 {
-    uint32_t time_wait_ms{60000U}; ///< 2*MSL TIME-WAIT duration in milliseconds.
-    uint8_t max_retransmits{8U};   ///< Max consecutive RTO retransmissions before aborting.
+    uint32_t time_wait_ms{60000U};   ///< 2*MSL TIME-WAIT duration in milliseconds.
+    uint32_t persist_min_ms{1000U};  ///< Initial zero-window persist probe interval in ms.
+    uint32_t persist_max_ms{60000U}; ///< Maximum zero-window persist probe interval in ms.
+    uint8_t max_retransmits{8U};     ///< Max consecutive RTO retransmissions before aborting.
+    uint8_t max_half_open{4U};       ///< Max concurrent SYN-RCVD children per listener port.
 };
 
 /// @brief Parameters for initiating an active TCP connection (@ref tcp_layer::connect).
@@ -120,12 +128,13 @@ struct tcp_stats
     uint32_t rx_malformed{0};      ///< Segments dropped for invalid header/options/length.
     uint32_t rx_bad_checksum{0};   ///< Segments dropped for invalid checksum.
     uint32_t rx_resets{0};         ///< Valid RST segments accepted.
-    uint32_t rx_challenge_acks{0}; ///< RFC 5961 challenge ACKs sent for in-window RST/SYN.
+    uint32_t rx_challenge_acks{0}; ///< RFC 5961 challenge ACKs sent for RST/SYN.
     uint32_t tx_segments{0};       ///< TCP segments transmitted.
     uint32_t tx_retransmits{0};    ///< Retransmitted segments (RTO or Fast Retransmit).
+    uint32_t tx_persist_probes{0}; ///< Zero-window persist probes sent.
     uint32_t tx_resets{0};         ///< Outbound RST segments sent.
     uint32_t tx_errors{0};         ///< Outbound allocation/IPv4 transmission failures.
-    uint32_t entropy_failures{0};  ///< Entropy failures falling back to clock/counter mixing.
+    uint32_t entropy_failures{0};  ///< Entropy failures falling back to 4-tuple hash mixing.
 };
 
 /// @brief Zero-allocation RFC 9293 / RFC 5961 TCP connection engine with fixed-capacity TCB pool.
@@ -145,6 +154,8 @@ public:
     // ── construction ─────────────────────────────────────────
 
     /// @brief Construct a TCP layer with injected IPv4, clock, and optional entropy.
+    /// @param deps Injected IPv4 layer, monotonic clock, and optional entropy source.
+    /// @param cfg Timer and half-open connection limits.
     explicit tcp_layer(tcp_deps deps, tcp_config cfg = {}) noexcept;
 
     tcp_layer(const tcp_layer&) = delete;
@@ -158,6 +169,8 @@ public:
     [[nodiscard]] const tcp_stats& stats() const noexcept;
 
     /// @brief Return the current @ref tcp_state of @p handle, or @ref tcp_state::closed if invalid.
+    /// @param handle Generational handle to inspect.
+    /// @return Active state of the TCB, or @ref tcp_state::closed if stale/closed.
     [[nodiscard]] tcp_state state_of(connection_handle handle) const noexcept;
 
     /// @brief Return the number of non-closed TCB slots (listeners + connections + TIME-WAIT).
@@ -166,36 +179,56 @@ public:
     // ── connection API ───────────────────────────────────────
 
     /// @brief Open a passive TCP listener on @p params.local_port.
-    /// @return Listener handle on success, @ref core::error::already_exists, or
-    ///         @ref core::error::no_socket.
+    /// @param params Local port and observer inherited by accepted connections.
+    /// @return Listener handle on success, @ref core::error::invalid_argument,
+    ///         @ref core::error::already_exists, or @ref core::error::no_socket.
     [[nodiscard]] core::result<connection_handle> listen(const listen_params& params) noexcept;
 
     /// @brief Initiate an active 3-way TCP handshake to @p params.remote_ip:@p params.remote_port.
-    /// @return Connection handle on success, or an error code.
+    /// @param nif Outbound network interface (must have a configured IPv4 address).
+    /// @param params Remote endpoint, optional local port, and observer.
+    /// @return Connection handle on success, @ref core::error::already_exists on port collision,
+    ///         @ref core::error::no_socket, or a transmission error.
     [[nodiscard]] core::result<connection_handle> connect(netif::network_interface& nif,
                                                           const connect_params& params) noexcept;
 
     /// @brief Queue up to @p data.size() bytes into the connection's TX ring and flush segments.
-    /// @return Number of bytes queued (may be partial), @ref core::error::would_block if TX ring
-    ///         is full, @ref core::error::not_found if handle is stale, or
-    ///         @ref core::error::invalid_state.
+    /// @param nif Outbound network interface.
+    /// @param handle Active connection handle.
+    /// @param data Bytes to append to the outbound TCP stream.
+    /// @return Number of bytes queued (may be partial; if flushing fails after queueing, RTO is
+    ///         armed for retry and the queued count is returned to prevent caller duplication),
+    ///         @ref core::error::would_block if TX ring is full, @ref core::error::not_found if
+    ///         handle is stale, or @ref core::error::invalid_state.
     [[nodiscard]] core::result<size_t> send(netif::network_interface& nif, connection_handle handle,
                                             std::span<const uint8_t> data) noexcept;
 
-    /// @brief Initiate a graceful FIN close (or close a listener immediately).
+    /// @brief Initiate a graceful FIN close (or close a listener/SYN-SENT socket immediately).
+    /// @param nif Outbound network interface.
+    /// @param handle Connection or listener handle to close.
+    /// @return @ref core::error::ok, @ref core::error::not_found, or a transmission error.
     [[nodiscard]] core::error close(netif::network_interface& nif,
                                     connection_handle handle) noexcept;
 
     /// @brief Immediately abort a connection by transmitting RST and reclaiming the TCB.
+    /// @param nif Outbound network interface.
+    /// @param handle Connection handle to abort.
+    /// @return @ref core::error::ok, @ref core::error::not_found, or a RST transmission error.
     [[nodiscard]] core::error abort(netif::network_interface& nif,
                                     connection_handle handle) noexcept;
 
     /// @brief Service RTO retransmissions, persist probes, and TIME-WAIT expirations for @p nif.
+    /// @param nif Network interface whose TCB timers are serviced.
+    /// @return @ref core::error::ok or the first transmission error encountered.
     [[nodiscard]] core::error service(netif::network_interface& nif) noexcept;
 
     // ── ipv4::protocol_handler interface ─────────────────────
 
     /// @brief Process an inbound TCP segment delivered by @ref ipv4::ipv4_layer.
+    /// @param nif Receiving network interface.
+    /// @param ip_hdr Decoded IPv4 header.
+    /// @param payload Owned packet buffer positioned at the TCP header.
+    /// @return @ref core::error::ok or a codec/checksum/transmission error.
     [[nodiscard]] core::error on_ipv4_payload(netif::network_interface& nif,
                                               const ipv4::header& ip_hdr,
                                               core::packet_lease payload) noexcept override;
@@ -216,6 +249,8 @@ private:
         uint32_t snd_una{0};
         uint32_t snd_nxt{0};
         uint32_t snd_wnd{0};
+        uint32_t snd_wl1{0};
+        uint32_t snd_wl2{0};
         uint32_t rcv_nxt{0};
         uint16_t peer_mss{k_default_mss};
 
@@ -226,12 +261,15 @@ private:
         bool fin_queued{false}; ///< Application called close(); FIN follows tx_len bytes.
         bool fin_sent{false};   ///< FIN has been transmitted (occupies 1 seq at snd_una + tx_len).
 
-        // RFC 6298 RTT/RTO + Karn's algorithm + RFC 5681/6582 NewReno.
+        // RFC 6298 RTT/RTO + Karn's algorithm + RFC 5681/6582 NewReno + separate persist timer.
         rtt_estimator rtt{};
         newreno_controller cc{};
         bool rto_armed{false};
         core::timestamp_ms rto_deadline_ms{0};
         uint8_t retransmits{0};
+        bool persist_armed{false};
+        core::timestamp_ms persist_deadline_ms{0};
+        uint32_t persist_interval_ms{1000U};
         bool rtt_timing{false};
         uint32_t rtt_seq{0};
         core::timestamp_ms rtt_sent_ms{0};
@@ -246,10 +284,19 @@ private:
     [[nodiscard]] tcb* allocate_tcb(uint16_t& out_index) noexcept;
     [[nodiscard]] tcb* find_matching_tcb(const ipv4::header& ip_hdr,
                                          const header& tcp_hdr) noexcept;
-    [[nodiscard]] uint16_t allocate_ephemeral_port() noexcept;
-    [[nodiscard]] uint32_t generate_isn() noexcept;
+    [[nodiscard]] bool has_port_collision(uint16_t local_port, netif::ipv4_address remote_ip,
+                                          uint16_t remote_port) const noexcept;
+    [[nodiscard]] core::result<uint16_t> allocate_ephemeral_port(netif::ipv4_address remote_ip,
+                                                                 uint16_t remote_port) noexcept;
+    [[nodiscard]] uint32_t generate_isn(netif::ipv4_address local_ip, netif::ipv4_address remote_ip,
+                                        uint16_t local_port, uint16_t remote_port) noexcept;
     [[nodiscard]] uint16_t local_mss_for(const netif::network_interface& nif) const noexcept;
 
+    [[nodiscard]] core::error send_segment_parts(netif::network_interface& nif, const tcb& conn,
+                                                 uint32_t seq, uint32_t ack, uint8_t flags,
+                                                 std::span<const uint8_t> part1,
+                                                 std::span<const uint8_t> part2,
+                                                 const tcp_options& opts) noexcept;
     [[nodiscard]] core::error send_segment(netif::network_interface& nif, const tcb& conn,
                                            uint32_t seq, uint32_t ack, uint8_t flags,
                                            std::span<const uint8_t> payload,
@@ -270,7 +317,7 @@ private:
     tcp_config m_config;
     std::array<tcb, k_max_connections> m_tcbs{};
     uint16_t m_next_ephemeral{49152U};
-    uint32_t m_isn_counter{0x10203040U};
+    uint32_t m_isn_secret{0x6A09E667U};
     tcp_stats m_stats{};
 };
 

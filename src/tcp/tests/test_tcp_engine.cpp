@@ -132,8 +132,14 @@ struct two_peer_fixture
     charon::arp::arp_layer arp_b{{eth_b, bus_b, clk}};
     charon::ipv4::ipv4_layer ipv4_a{{eth_a, arp_a}};
     charon::ipv4::ipv4_layer ipv4_b{{eth_b, arp_b}};
-    charon::tcp::tcp_layer tcp_a{{ipv4_a, clk, &rng_a}};
-    charon::tcp::tcp_layer tcp_b{{ipv4_b, clk, &rng_b}};
+    charon::tcp::tcp_layer tcp_a;
+    charon::tcp::tcp_layer tcp_b;
+
+    explicit two_peer_fixture(const charon::tcp::tcp_config cfg = {}) noexcept
+        : tcp_a({ipv4_a, clk, &rng_a}, cfg)
+        , tcp_b({ipv4_b, clk, &rng_b}, cfg)
+    {
+    }
 
     void wire_up()
     {
@@ -403,4 +409,315 @@ TEST(tcp_engine, closed_port_sends_rst_and_abort_invalidates_handle)
     EXPECT_EQ(f.tcp_b.state_of(srv_obs.last_handle), charon::tcp::tcp_state::closed);
     EXPECT_EQ(f.pool_a.available(), 16U);
     EXPECT_EQ(f.pool_b.available(), 16U);
+}
+
+TEST(tcp_engine, fast_retransmit_on_three_duplicate_acks)
+{
+    two_peer_fixture f;
+    f.wire_up();
+
+    stream_recorder server_obs;
+    ASSERT_TRUE(f.tcp_b.listen({8100U, server_obs}).has_value());
+
+    stream_recorder client_obs;
+    const charon::core::result<charon::tcp::connection_handle> client =
+        f.tcp_a.connect(f.nif_a, {f.ip_b, 8100U, 0U, client_obs});
+    ASSERT_TRUE(client.has_value());
+    f.pump();
+    ASSERT_EQ(f.tcp_a.state_of(client.value()), charon::tcp::tcp_state::established);
+
+    // Send 4 distinct 100-byte segments; drop the 1st so the next 3 trigger 3 duplicate ACKs.
+    std::array<uint8_t, 400> payload{};
+    for (size_t i = 0U; i < payload.size(); ++i)
+    {
+        payload[i] = static_cast<uint8_t>(i & 0xFFU);
+    }
+    const std::span<const uint8_t> all(payload);
+    ASSERT_TRUE(f.tcp_a.send(f.nif_a, client.value(), all.subspan(0U, 100U)).has_value());
+    charon::pal::mock::captured_frame dropped{};
+    ASSERT_TRUE(f.drv_a.pop_tx(dropped)); // Lose segment 1.
+
+    ASSERT_TRUE(f.tcp_a.send(f.nif_a, client.value(), all.subspan(100U, 100U)).has_value());
+    ASSERT_TRUE(f.tcp_a.send(f.nif_a, client.value(), all.subspan(200U, 100U)).has_value());
+    ASSERT_TRUE(f.tcp_a.send(f.nif_a, client.value(), all.subspan(300U, 100U)).has_value());
+
+    // Pump WITHOUT advancing the clock: 3 dup-ACKs must trigger fast retransmit (not RTO).
+    f.pump();
+
+    EXPECT_GE(f.tcp_a.stats().tx_retransmits, 1U);
+    EXPECT_EQ(f.tcp_a.state_of(client.value()), charon::tcp::tcp_state::established);
+    EXPECT_GE(server_obs.rx_len, 100U);
+    EXPECT_TRUE(std::equal(payload.begin(), payload.begin() + 100, server_obs.rx_buf.begin()));
+}
+
+TEST(tcp_engine, zero_window_persist_probes_without_aborting_until_window_reopens)
+{
+    charon::tcp::tcp_config cfg{};
+    cfg.persist_min_ms = 500U;
+    cfg.persist_max_ms = 2000U;
+    two_peer_fixture f(cfg);
+    f.wire_up();
+
+    stream_recorder server_obs;
+    ASSERT_TRUE(f.tcp_b.listen({8200U, server_obs}).has_value());
+
+    stream_recorder client_obs;
+    const charon::core::result<charon::tcp::connection_handle> client =
+        f.tcp_a.connect(f.nif_a, {f.ip_b, 8200U, 51000U, client_obs});
+    ASSERT_TRUE(client.has_value());
+    f.pump();
+    ASSERT_EQ(f.tcp_a.state_of(client.value()), charon::tcp::tcp_state::established);
+
+    // Send 1 byte and inspect the wire to obtain exact peer seq/ack numbers.
+    const std::array<uint8_t, 1> seed = {'A'};
+    ASSERT_TRUE(f.tcp_a.send(f.nif_a, client.value(), seed).has_value());
+    f.pump();
+    ASSERT_EQ(server_obs.rx_len, 1U);
+
+    // Capture a fresh segment from client so we know client's snd_nxt and rcv_nxt.
+    const std::array<uint8_t, 1> seed2 = {'B'};
+    ASSERT_TRUE(f.tcp_a.send(f.nif_a, client.value(), seed2).has_value());
+    charon::pal::mock::captured_frame cap{};
+    ASSERT_TRUE(f.drv_a.pop_tx(cap));
+    const std::span<const uint8_t> tcp_bytes =
+        cap.span().subspan(charon::eth::k_header_size + charon::ipv4::k_min_header_size,
+                           charon::tcp::k_min_header_size + seed2.size());
+    const charon::core::result<charon::tcp::header> cap_hdr =
+        charon::tcp::parse_header({f.ip_a, f.ip_b}, tcp_bytes);
+    ASSERT_TRUE(cap_hdr.has_value());
+    const uint32_t client_snd_nxt = cap_hdr.value().seq_num + 1U;
+    const uint32_t client_rcv_nxt = cap_hdr.value().ack_num;
+
+    // Re-inject seed2 to server and let server ACK it so client has 0 bytes in flight.
+    ASSERT_EQ(f.drv_b.inject_rx(cap.span()), charon::core::error::ok);
+    charon::core::result<charon::core::packet_lease> rx = f.nif_b.poll_rx();
+    ASSERT_TRUE(rx.has_value());
+    ASSERT_EQ(f.eth_b.on_rx(f.nif_b, std::move(rx.value())), charon::core::error::ok);
+    f.pump();
+
+    const auto inject_ack_to_a = [&](const uint16_t window)
+    {
+        charon::core::result<charon::core::packet_lease> lease = f.pool_a.acquire(0U);
+        ASSERT_TRUE(lease.has_value());
+        charon::core::result<std::span<uint8_t>> body =
+            lease.value()->append(charon::tcp::k_min_header_size);
+        ASSERT_TRUE(body.has_value());
+        charon::tcp::header h{};
+        h.src_port = 8200U;
+        h.dst_port = 51000U;
+        h.seq_num = client_rcv_nxt;
+        h.ack_num = client_snd_nxt;
+        h.flags = charon::tcp::k_flag_ack;
+        h.window = window;
+        ASSERT_TRUE(
+            charon::tcp::write_segment_header(h, {f.ip_b, f.ip_a}, body.value()).has_value());
+        charon::ipv4::header iph{};
+        iph.src = f.ip_b;
+        iph.dst = f.ip_a;
+        iph.proto = static_cast<uint8_t>(charon::ipv4::protocol::tcp);
+        EXPECT_EQ(f.tcp_a.on_ipv4_payload(f.nif_a, iph, std::move(lease.value())),
+                  charon::core::error::ok);
+    };
+
+    // Advertise zero window, then queue 16 bytes on client.
+    inject_ack_to_a(0U);
+    const std::array<uint8_t, 16> blocked_msg = {'p', 'e', 'r', 's', 'i', 's', 't', '-',
+                                                 'p', 'r', 'o', 'b', 'e', 's', '!', '!'};
+    const charon::core::result<size_t> queued = f.tcp_a.send(f.nif_a, client.value(), blocked_msg);
+    ASSERT_TRUE(queued.has_value());
+    EXPECT_EQ(queued.value(), blocked_msg.size());
+
+    // Advance past more than max_retransmits persist intervals; connection must NOT abort.
+    for (uint8_t i = 0U; i < 10U; ++i)
+    {
+        f.clk.advance_ms(2000U);
+        ASSERT_EQ(f.tcp_a.service(f.nif_a), charon::core::error::ok);
+        charon::pal::mock::captured_frame probe{};
+        while (f.drv_a.pop_tx(probe))
+        {
+        }
+    }
+    EXPECT_GE(f.tcp_a.stats().tx_persist_probes, 10U);
+    EXPECT_EQ(f.tcp_a.state_of(client.value()), charon::tcp::tcp_state::established);
+    EXPECT_EQ(client_obs.closed_count, 0U);
+
+    // Reopen window -> queued data flows to server immediately.
+    inject_ack_to_a(4096U);
+    f.pump();
+    ASSERT_EQ(server_obs.rx_len, 2U + blocked_msg.size());
+    EXPECT_TRUE(std::equal(blocked_msg.begin(), blocked_msg.end(), server_obs.rx_buf.begin() + 2));
+}
+
+TEST(tcp_engine, retransmit_limit_exceeded_aborts_with_timeout)
+{
+    two_peer_fixture f;
+    f.wire_up();
+
+    stream_recorder server_obs;
+    ASSERT_TRUE(f.tcp_b.listen({8300U, server_obs}).has_value());
+
+    stream_recorder client_obs;
+    const charon::core::result<charon::tcp::connection_handle> client =
+        f.tcp_a.connect(f.nif_a, {f.ip_b, 8300U, 0U, client_obs});
+    ASSERT_TRUE(client.has_value());
+    f.pump();
+    ASSERT_EQ(f.tcp_a.state_of(client.value()), charon::tcp::tcp_state::established);
+
+    const std::array<uint8_t, 8> msg = {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U};
+    ASSERT_TRUE(f.tcp_a.send(f.nif_a, client.value(), msg).has_value());
+    charon::pal::mock::captured_frame dropped{};
+    ASSERT_TRUE(f.drv_a.pop_tx(dropped));
+
+    // Drop every retransmission until max_retransmits is exceeded.
+    for (uint8_t i = 0U; i < 12U; ++i)
+    {
+        f.clk.advance_ms(60000U);
+        ASSERT_EQ(f.tcp_a.service(f.nif_a), charon::core::error::ok);
+        while (f.drv_a.pop_tx(dropped))
+        {
+        }
+    }
+
+    EXPECT_EQ(f.tcp_a.state_of(client.value()), charon::tcp::tcp_state::closed);
+    EXPECT_EQ(client_obs.closed_count, 1U);
+    EXPECT_EQ(client_obs.close_reason, charon::core::error::timeout);
+}
+
+TEST(tcp_engine, retransmit_clamps_to_flight_data_when_unsent_data_queued)
+{
+    two_peer_fixture f;
+    f.wire_up();
+
+    stream_recorder server_obs;
+    ASSERT_TRUE(f.tcp_b.listen({8400U, server_obs}).has_value());
+
+    stream_recorder client_obs;
+    const charon::core::result<charon::tcp::connection_handle> client =
+        f.tcp_a.connect(f.nif_a, {f.ip_b, 8400U, 52000U, client_obs});
+    ASSERT_TRUE(client.has_value());
+    f.pump();
+    ASSERT_EQ(f.tcp_a.state_of(client.value()), charon::tcp::tcp_state::established);
+
+    // Probe seq/ack numbers.
+    const std::array<uint8_t, 1> seed = {'X'};
+    ASSERT_TRUE(f.tcp_a.send(f.nif_a, client.value(), seed).has_value());
+    charon::pal::mock::captured_frame cap{};
+    ASSERT_TRUE(f.drv_a.pop_tx(cap));
+    const std::span<const uint8_t> tcp_bytes =
+        cap.span().subspan(charon::eth::k_header_size + charon::ipv4::k_min_header_size,
+                           charon::tcp::k_min_header_size + seed.size());
+    const charon::core::result<charon::tcp::header> cap_hdr =
+        charon::tcp::parse_header({f.ip_a, f.ip_b}, tcp_bytes);
+    ASSERT_TRUE(cap_hdr.has_value());
+    const uint32_t client_snd_nxt = cap_hdr.value().seq_num + 1U;
+    const uint32_t client_rcv_nxt = cap_hdr.value().ack_num;
+
+    ASSERT_EQ(f.drv_b.inject_rx(cap.span()), charon::core::error::ok);
+    charon::core::result<charon::core::packet_lease> rx = f.nif_b.poll_rx();
+    ASSERT_TRUE(rx.has_value());
+    ASSERT_EQ(f.eth_b.on_rx(f.nif_b, std::move(rx.value())), charon::core::error::ok);
+    f.pump();
+
+    // Shrink peer window to 100 bytes.
+    charon::core::result<charon::core::packet_lease> lease = f.pool_a.acquire(0U);
+    ASSERT_TRUE(lease.has_value());
+    charon::core::result<std::span<uint8_t>> body =
+        lease.value()->append(charon::tcp::k_min_header_size);
+    ASSERT_TRUE(body.has_value());
+    charon::tcp::header h{};
+    h.src_port = 8400U;
+    h.dst_port = 52000U;
+    h.seq_num = client_rcv_nxt;
+    h.ack_num = client_snd_nxt;
+    h.flags = charon::tcp::k_flag_ack;
+    h.window = 100U;
+    ASSERT_TRUE(charon::tcp::write_segment_header(h, {f.ip_b, f.ip_a}, body.value()).has_value());
+    charon::ipv4::header iph{};
+    iph.src = f.ip_b;
+    iph.dst = f.ip_a;
+    iph.proto = static_cast<uint8_t>(charon::ipv4::protocol::tcp);
+    ASSERT_EQ(f.tcp_a.on_ipv4_payload(f.nif_a, iph, std::move(lease.value())),
+              charon::core::error::ok);
+
+    // Queue 300 bytes: only 100 bytes are in flight; 200 bytes stay unsent in tx_ring.
+    std::array<uint8_t, 300> bulk{};
+    bulk.fill(0x5AU);
+    ASSERT_TRUE(f.tcp_a.send(f.nif_a, client.value(), bulk).has_value());
+
+    charon::pal::mock::captured_frame first_tx{};
+    ASSERT_TRUE(f.drv_a.pop_tx(first_tx)); // Drop the 100-byte in-flight segment.
+
+    // RTO fires: retransmit MUST be clamped to the 100 in-flight bytes, never > snd_nxt.
+    f.clk.advance_ms(1000U);
+    ASSERT_EQ(f.tcp_a.service(f.nif_a), charon::core::error::ok);
+    charon::pal::mock::captured_frame retx{};
+    ASSERT_TRUE(f.drv_a.pop_tx(retx));
+    const size_t expected_frame_len = charon::eth::k_header_size + charon::ipv4::k_min_header_size +
+                                      charon::tcp::k_min_header_size + 100U;
+    EXPECT_EQ(retx.length, expected_frame_len);
+}
+
+TEST(tcp_engine, time_wait_retransmitted_fin_re_acks)
+{
+    two_peer_fixture f;
+    f.wire_up();
+
+    tcp_echo_server server(f.tcp_b, f.nif_b);
+    ASSERT_TRUE(f.tcp_b.listen({8500U, server}).has_value());
+
+    stream_recorder client_obs;
+    const charon::core::result<charon::tcp::connection_handle> client =
+        f.tcp_a.connect(f.nif_a, {f.ip_b, 8500U, 53000U, client_obs});
+    ASSERT_TRUE(client.has_value());
+    f.pump();
+    ASSERT_EQ(f.tcp_a.state_of(client.value()), charon::tcp::tcp_state::established);
+
+    // Active close -> capture the server's FIN frame on its way back to client.
+    ASSERT_EQ(f.tcp_a.close(f.nif_a, client.value()), charon::core::error::ok);
+    // Deliver client's FIN to server.
+    ASSERT_GT(charon::pal::mock::mock_frame_driver<32U>::transfer_wire(f.drv_a, f.drv_b), 0U);
+    while (true)
+    {
+        charon::core::result<charon::core::packet_lease> rx = f.nif_b.poll_rx();
+        if (!rx)
+        {
+            break;
+        }
+        ASSERT_EQ(f.eth_b.on_rx(f.nif_b, std::move(rx.value())), charon::core::error::ok);
+    }
+
+    // Server transmitted ACK and FIN (possibly 2 frames); capture and forward them to client.
+    std::array<charon::pal::mock::captured_frame, 4> srv_frames{};
+    size_t srv_count = 0U;
+    while (srv_count < srv_frames.size() && f.drv_b.pop_tx(srv_frames[srv_count]))
+    {
+        ASSERT_EQ(f.drv_a.inject_rx(srv_frames[srv_count].span()), charon::core::error::ok);
+        ++srv_count;
+    }
+    ASSERT_GE(srv_count, 1U);
+    while (true)
+    {
+        charon::core::result<charon::core::packet_lease> rx = f.nif_a.poll_rx();
+        if (!rx)
+        {
+            break;
+        }
+        ASSERT_EQ(f.eth_a.on_rx(f.nif_a, std::move(rx.value())), charon::core::error::ok);
+    }
+    ASSERT_EQ(f.tcp_a.state_of(client.value()), charon::tcp::tcp_state::time_wait);
+
+    // Drain client's initial final ACK.
+    charon::pal::mock::captured_frame ack_frame{};
+    while (f.drv_a.pop_tx(ack_frame))
+    {
+    }
+
+    // Re-inject the server's last frame (the FIN) into client in TIME-WAIT -> must re-ACK!
+    ASSERT_EQ(f.drv_a.inject_rx(srv_frames[srv_count - 1U].span()), charon::core::error::ok);
+    charon::core::result<charon::core::packet_lease> dup_fin = f.nif_a.poll_rx();
+    ASSERT_TRUE(dup_fin.has_value());
+    ASSERT_EQ(f.eth_a.on_rx(f.nif_a, std::move(dup_fin.value())), charon::core::error::ok);
+
+    EXPECT_EQ(f.tcp_a.state_of(client.value()), charon::tcp::tcp_state::time_wait);
+    EXPECT_TRUE(f.drv_a.pop_tx(ack_frame));
 }
