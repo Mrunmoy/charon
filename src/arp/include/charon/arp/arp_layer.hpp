@@ -215,7 +215,9 @@ private:
     std::array<cache_entry, k_max_entries> m_entries{};
     std::array<pending_slot, k_max_pending> m_pending{};
     arp_stats m_stats{};
+    /// @brief Last-hit lookup hint index into @ref m_entries (always re-validated, never trusted).
     uint8_t m_last_hit{0U};
+    static_assert(k_max_entries <= 256U, "m_last_hit requires k_max_entries <= 256");
 };
 
 } // namespace charon::arp

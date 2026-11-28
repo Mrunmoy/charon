@@ -61,6 +61,7 @@ public:
     /// @brief Bind this metadata object to a static backing byte array.
     /// @param backing Pre-allocated backing storage span.
     /// @param headroom Initial offset of payload start.
+    /// @note If @p headroom exceeds `backing.size()`, it is clamped to `backing.size()`.
     packet_buffer(const std::span<uint8_t> backing, const size_t headroom) noexcept
         : m_backing(backing)
         , m_start(headroom <= backing.size() ? headroom : backing.size())

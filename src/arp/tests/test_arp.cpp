@@ -333,17 +333,21 @@ TEST(arp_layer, retries_timeout_expiry_lru_and_malformed_packets)
                   charon::core::error::ok);
     }
     EXPECT_EQ(arp.entry_count(), charon::arp::arp_layer::k_max_entries);
-    // Entry 1 was LRU and evicted; entry 17 is present.
-    EXPECT_EQ(arp.lookup(nif.id(), charon::netif::ipv4_address::from_octets(10U, 0U, 1U, 1U)).err(),
+    // Exercise last-hit cache hint: hit slot, verify different if_id misses, then verify eviction.
+    const charon::netif::ipv4_address first_ip =
+        charon::netif::ipv4_address::from_octets(10U, 0U, 1U, 1U);
+    EXPECT_EQ(arp.lookup(nif.id(), first_ip).err(), charon::core::error::not_found);
+    const charon::netif::ipv4_address newest_ip =
+        charon::netif::ipv4_address::from_octets(10U, 0U, 1U, 17U);
+    ASSERT_TRUE(arp.lookup(nif.id(), newest_ip).has_value());
+    // Second lookup hits m_last_hit directly; same IP on a different interface ID must miss.
+    ASSERT_TRUE(arp.lookup(nif.id(), newest_ip).has_value());
+    EXPECT_EQ(arp.lookup(static_cast<charon::core::interface_id>(nif.id() + 1U), newest_ip).err(),
               charon::core::error::not_found);
-    EXPECT_TRUE(arp.lookup(nif.id(), charon::netif::ipv4_address::from_octets(10U, 0U, 1U, 17U))
-                    .has_value());
 
-    // Advance past entry_ttl_ms (5000ms) -> reachable entries expire.
+    // Advance past entry_ttl_ms (5000ms) -> reachable entries expire (cached slot must not hit).
     clk.advance_ms(5001U);
     EXPECT_EQ(arp.service(nif), charon::core::error::ok);
     EXPECT_EQ(arp.entry_count(), 0U);
-    EXPECT_EQ(
-        arp.lookup(nif.id(), charon::netif::ipv4_address::from_octets(10U, 0U, 1U, 17U)).err(),
-        charon::core::error::not_found);
+    EXPECT_EQ(arp.lookup(nif.id(), newest_ip).err(), charon::core::error::not_found);
 }

@@ -8,6 +8,8 @@
 namespace charon::core
 {
 
+// ── modifiers ────────────────────────────────────────────────
+
 error packet_buffer::append_bytes(const std::span<const uint8_t> bytes) noexcept
 {
     result<std::span<uint8_t>> dst = append(bytes.size());

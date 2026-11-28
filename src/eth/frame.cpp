@@ -5,10 +5,23 @@
 
 #include "charon/core/byte_order.hpp"
 
-#include <cstring>
+#include <algorithm>
 
 namespace charon::eth
 {
+
+// ── file-local ───────────────────────────────────────────────
+
+namespace
+{
+
+inline constexpr size_t k_mac_len = sizeof(netif::mac_address::octets);
+inline constexpr size_t k_src_mac_offset = k_mac_len;
+inline constexpr size_t k_ethertype_offset = k_mac_len * 2U;
+inline constexpr size_t k_tci_offset = k_ethertype_offset + 2U;
+inline constexpr size_t k_inner_type_offset = k_tci_offset + 2U;
+
+} // namespace
 
 // ── codec ────────────────────────────────────────────────────
 
@@ -21,7 +34,7 @@ core::result<frame_header> parse_header(const std::span<const uint8_t> frame) no
 
     frame_header hdr{};
     const std::span<const uint8_t, k_header_size> base = frame.first<k_header_size>();
-    const uint16_t eth_type = core::load_be16(base.subspan<12U, 2U>());
+    const uint16_t eth_type = core::load_be16(base.subspan<k_ethertype_offset, 2U>());
 
     if (eth_type == static_cast<uint16_t>(ethertype::vlan))
     {
@@ -31,8 +44,8 @@ core::result<frame_header> parse_header(const std::span<const uint8_t> frame) no
         }
         const std::span<const uint8_t, k_vlan_header_size> vbase =
             frame.first<k_vlan_header_size>();
-        const uint16_t tci = core::load_be16(vbase.subspan<14U, 2U>());
-        const uint16_t inner_type = core::load_be16(vbase.subspan<16U, 2U>());
+        const uint16_t tci = core::load_be16(vbase.subspan<k_tci_offset, 2U>());
+        const uint16_t inner_type = core::load_be16(vbase.subspan<k_inner_type_offset, 2U>());
         const uint16_t vid = static_cast<uint16_t>(tci & 0x0FFFU);
         if (vid > k_max_vlan_id)
         {
@@ -60,8 +73,11 @@ core::result<frame_header> parse_header(const std::span<const uint8_t> frame) no
         hdr.type = eth_type;
     }
 
-    std::memcpy(hdr.dst.octets.data(), base.data(), 6U);
-    std::memcpy(hdr.src.octets.data(), base.data() + 6U, 6U);
+    const std::span<const uint8_t, k_mac_len> dst_span = base.subspan<0U, k_mac_len>();
+    const std::span<const uint8_t, k_mac_len> src_span =
+        base.subspan<k_src_mac_offset, k_mac_len>();
+    std::copy(dst_span.begin(), dst_span.end(), hdr.dst.octets.begin());
+    std::copy(src_span.begin(), src_span.end(), hdr.src.octets.begin());
     return hdr;
 }
 
@@ -82,21 +98,26 @@ core::error write_header(const frame_header& header, const std::span<uint8_t> ou
         return core::error::invalid_length;
     }
 
-    std::memcpy(out.data(), header.dst.octets.data(), 6U);
-    std::memcpy(out.data() + 6U, header.src.octets.data(), 6U);
+    const std::span<uint8_t, k_header_size> base = out.first<k_header_size>();
+    const std::span<uint8_t, k_mac_len> dst_span = base.subspan<0U, k_mac_len>();
+    const std::span<uint8_t, k_mac_len> src_span = base.subspan<k_src_mac_offset, k_mac_len>();
+    std::copy(header.dst.octets.begin(), header.dst.octets.end(), dst_span.begin());
+    std::copy(header.src.octets.begin(), header.src.octets.end(), src_span.begin());
+
     if (header.has_vlan)
     {
         const std::span<uint8_t, k_vlan_header_size> vout = out.first<k_vlan_header_size>();
-        core::store_be16(vout.subspan<12U, 2U>(), static_cast<uint16_t>(ethertype::vlan));
+        core::store_be16(vout.subspan<k_ethertype_offset, 2U>(),
+                         static_cast<uint16_t>(ethertype::vlan));
         const uint16_t tci =
             static_cast<uint16_t>((static_cast<uint16_t>(header.vlan.pcp) << 13U) |
                                   (header.vlan.dei ? 0x1000U : 0U) | (header.vlan.vid & 0x0FFFU));
-        core::store_be16(vout.subspan<14U, 2U>(), tci);
-        core::store_be16(vout.subspan<16U, 2U>(), header.type);
+        core::store_be16(vout.subspan<k_tci_offset, 2U>(), tci);
+        core::store_be16(vout.subspan<k_inner_type_offset, 2U>(), header.type);
     }
     else
     {
-        core::store_be16(out.first<k_header_size>().subspan<12U, 2U>(), header.type);
+        core::store_be16(base.subspan<k_ethertype_offset, 2U>(), header.type);
     }
     return core::error::ok;
 }

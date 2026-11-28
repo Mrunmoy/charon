@@ -20,15 +20,15 @@ Native modern C++20 embedded networking stack designed for bare-metal microcontr
 
 Full measured tables (all 16 ARM Cortex-M4F archives, caller-owned instance `sizeof` RAM budget, and Google Benchmark methodology) live in **[docs/PERFORMANCE_REPORT.md](docs/PERFORMANCE_REPORT.md)** and **[docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md)**. Live footprint tables are also published to GitHub Actions Job Summaries on every CI run.
 
-| Metric | `charon` | `lwIP 2.2.0` (`NO_SYS=1`) | Relative |
+| Metric (5-run median, `-O3`) | `charon` | `lwIP 2.2.0` (`NO_SYS=1`) | Relative |
 | :--- | ---: | ---: | :--- |
 | **ARM Cortex-M4F Flash** (`-Os`, 16 dual-stack libs) | **41,730 B (40.8 KiB)** | — | Measured via `arm-none-eabi-size` |
 | **ARM Cortex-M4F Library Static RAM** (`.data + .bss`) | **0 B** *(caller-owned)* | Global pools in `.bss` | Host x86_64 PIE adds 480 B `.data` |
-| **RFC 1071 Checksum (1460 B, `-O3`)** | **56.6 ns (24.02 GiB/s)** | 75.7 ns (17.97 GiB/s) | `charon` 1.34× faster |
-| **Packet Pool Alloc + Free (`-O3`)** | **7.71 ns (129.7 M/s)** | 8.68 ns (115.2 M/s) | `charon` 1.13× faster |
-| **UDP TX 1024 B (`-O3`, Eth+IPv4+ARP+UDP)** | **132 ns (7.22 GiB/s)** | 140 ns (6.80 GiB/s) | `charon` 1.06× faster |
-| **UDP RX 1024 B (`-O3`, Eth+IPv4+UDP)** | 134 ns (7.13 GiB/s) | **98.0 ns (9.73 GiB/s)** | `lwIP` 1.37× faster |
-| **ICMPv4 Echo 64 B (`-O3`, full stack)** | 147 ns (6.78 M pkt/s) | **86.9 ns (11.51 M pkt/s)** | `lwIP` 1.69× faster |
+| **RFC 1071 Checksum (1460 B)** | **101 ns (13.52 GiB/s)** | 142 ns (9.56 GiB/s) | `charon` 1.41× faster |
+| **Packet Pool Alloc + Free** | **9.05 ns (110.4 M/s)** | 14.1 ns (71.1 M/s) | `charon` 1.56× faster |
+| **UDP TX 1024 B (Eth+IPv4+ARP+UDP)** | 297 ns (3.21 GiB/s) | **216 ns (4.41 GiB/s)** | `lwIP` 1.38× faster |
+| **UDP RX 1024 B (Eth+IPv4+UDP)** | 323 ns (2.95 GiB/s) | **208 ns (4.58 GiB/s)** | `lwIP` 1.55× faster |
+| **ICMPv4 Echo 64 B (full stack)** | 302 ns (3.31 M pkt/s) | **208 ns (4.81 M pkt/s)** | `lwIP` 1.45× faster |
 
 ## Architecture Overview
 

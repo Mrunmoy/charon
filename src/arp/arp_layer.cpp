@@ -346,6 +346,10 @@ arp_layer::cache_entry* arp_layer::find_entry(const core::interface_id if_id,
     }
     for (size_t i = 0U; i < m_entries.size(); ++i)
     {
+        if (i == m_last_hit)
+        {
+            continue;
+        }
         cache_entry& entry = m_entries[i];
         if (entry.state != entry_state::empty && entry.if_id == if_id && entry.ip == ip)
         {

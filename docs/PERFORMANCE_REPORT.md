@@ -10,21 +10,20 @@ All numbers reported here are measured directly on host or target builds; no syn
 
 ## 2. Host Microbenchmarks: `charon` vs. `lwIP 2.2.0` (`-O3`, Google Benchmark)
 
-Measured on x86_64 Linux (12-core 4.7 GHz host, `--benchmark_min_time=0.25s`):
+Measured on x86_64 Linux (12-core host, `--benchmark_repetitions=5 --benchmark_min_time=0.1s`, **median** CPU time reported):
 
-| Benchmark | `charon` CPU | `charon` Throughput | `lwIP 2.2.0` CPU | `lwIP 2.2.0` Throughput | Notes |
+| Benchmark | `charon` Median | `charon` Throughput | `lwIP 2.2.0` Median | `lwIP 2.2.0` Throughput | Relative |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| RFC 1071 Checksum (64 B) | 9.67 ns | 6.16 GiB/s | **8.95 ns** | **6.66 GiB/s** | Parity |
-| RFC 1071 Checksum (512 B) | **23.4 ns** | **20.37 GiB/s** | 35.0 ns | 13.62 GiB/s | **`charon` 1.50× faster** |
-| RFC 1071 Checksum (1460 B) | **56.6 ns** | **24.02 GiB/s** | 75.7 ns | 17.97 GiB/s | **`charon` 1.34× faster** |
-| Packet Pool Alloc + Free | **7.71 ns** | **129.7 M/s** | 8.68 ns | 115.2 M/s | **`charon` 1.13× faster** (O(1) static free-list vs `pbuf_pool`) |
-| Full-Stack ICMPv4 Echo (64 B) | 147 ns | 6.78 M pkt/s | **86.9 ns** | **11.51 M pkt/s** | In-place zero-copy Echo Reply + O(1) RFC 1624 checksum |
-| Full-Stack UDP RX (64 B) | 98.2 ns | 10.18 M pkt/s | **61.4 ns** | **16.29 M pkt/s** | Eth → IPv4 → UDP → callback |
-| Full-Stack UDP RX (1024 B) | 134 ns | 7.13 GiB/s | **98.0 ns** | **9.73 GiB/s** | `7.47 M pkt/s` (`charon`) |
-| Full-Stack UDP TX (64 B) | 94.2 ns | 10.61 M pkt/s | **65.4 ns** | **15.29 M pkt/s** | UDP → IPv4 → ARP → Eth (O(1) ARP last-hit cache) |
-| Full-Stack UDP TX (1024 B) | **132 ns** | **7.22 GiB/s** | 140 ns | 6.80 GiB/s | **`charon` 1.06× faster** (`7.57 M pkt/s`) |
+| RFC 1071 Checksum (512 B) | **46.5 ns** | **10.26 GiB/s** | 62.8 ns | 7.59 GiB/s | `charon` 1.35× faster |
+| RFC 1071 Checksum (1460 B) | **101 ns** | **13.52 GiB/s** | 142 ns | 9.56 GiB/s | `charon` 1.41× faster |
+| Packet Pool Alloc + Free | **9.05 ns** | **110.4 M/s** | 14.1 ns | 71.1 M/s | `charon` 1.56× faster |
+| Full-Stack ICMPv4 Echo (64 B) | 302 ns | 3.31 M pkt/s | **208 ns** | **4.81 M pkt/s** | `lwIP` 1.45× faster |
+| Full-Stack UDP RX (64 B) | 194 ns | 5.15 M pkt/s | **135 ns** | **7.43 M pkt/s** | `lwIP` 1.44× faster |
+| Full-Stack UDP RX (1024 B) | 323 ns | 2.95 GiB/s | **208 ns** | **4.58 GiB/s** | `lwIP` 1.55× faster |
+| Full-Stack UDP TX (64 B) | 231 ns | 4.32 M pkt/s | **138 ns** | **7.25 M pkt/s** | `lwIP` 1.67× faster |
+| Full-Stack UDP TX (1024 B) | 297 ns | 3.21 GiB/s | **216 ns** | **4.41 GiB/s** | `lwIP` 1.38× faster |
 
-> **Notes on full-stack numbers:** Absolute nanoseconds vary with host CPU frequency scaling and load across separate runs, so always compare `charon` against `lwIP 2.2.0` within the same benchmark invocation. On embedded Ethernet links (100 Mbps = ~148 kpkt/s max, 1 Gbps = ~1.48 Mpkt/s max), `charon` processes **6.78–10.61 Mpkt/s** on host while preserving strict bounds checking, zero raw struct casts, and zero global mutable state.
+> **Notes on full-stack numbers:** Absolute nanoseconds vary with host CPU frequency scaling and load across separate runs, so always compare `charon` against `lwIP 2.2.0` within the same `--benchmark_repetitions=5` invocation. On embedded Ethernet links (100 Mbps = ~148 kpkt/s max, 1 Gbps = ~1.48 Mpkt/s max), `charon` processes **3.31–5.15 Mpkt/s** on host while preserving strict bounds checking, zero raw struct casts, and zero global mutable state.
 
 ## 3. ARM Cortex-M4F Thumb-2 Static Archive Footprint (`MinSizeRel`, `-Os`)
 
