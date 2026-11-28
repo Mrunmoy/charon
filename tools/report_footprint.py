@@ -5,16 +5,17 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import subprocess
 import sys
 from pathlib import Path
 
 
-def archive_sizes(path: Path) -> tuple[int, int, int]:
+def archive_sizes(path: Path, size_tool: str = "size") -> tuple[int, int, int]:
     """Return (text, data, bss) totals in bytes across all objects in an archive."""
     proc = subprocess.run(
-        ["size", "--format=berkeley", str(path)],
+        [size_tool, "--format=berkeley", str(path)],
         capture_output=True,
         text=True,
         check=True,
@@ -36,28 +37,37 @@ def archive_sizes(path: Path) -> tuple[int, int, int]:
 
 
 def main(argv: list[str]) -> int:
-    if not argv:
-        print("Usage: report_footprint.py <archive> [...]", file=sys.stderr)
-        return 2
+    parser = argparse.ArgumentParser(
+        description="Report static code and RAM footprint for charon archives."
+    )
+    parser.add_argument("--size", default="size", help="Path or name of size binary (default: size)")
+    parser.add_argument("--arch", default="", help="Optional target architecture label for heading")
+    parser.add_argument("archives", nargs="+", help="Static archive(s) to measure")
+    args = parser.parse_args(argv)
 
     rows: list[tuple[str, int, int, int]] = []
     tot_text = 0
     tot_data = 0
     tot_bss = 0
 
-    for item in argv:
+    for item in args.archives:
         path = Path(item)
         if not path.exists():
             print(f"Missing archive: {path}", file=sys.stderr)
             return 2
-        t, d, b = archive_sizes(path)
+        t, d, b = archive_sizes(path, args.size)
         rows.append((path.name, t, d, b))
         tot_text += t
         tot_data += d
         tot_bss += b
 
+    heading = (
+        f"### Charon Static Footprint ({args.arch}, `-Os`)"
+        if args.arch
+        else "### Charon Static Footprint (`-Os`)"
+    )
     lines = [
-        "### Charon Static Footprint (`-Os`)",
+        heading,
         "",
         "| Archive | Code (`.text`) | Init Data (`.data`) | Zero RAM (`.bss`) | Flash (`.text+.data`) | Static RAM (`.data+.bss`) |",
         "|---|---:|---:|---:|---:|---:|",

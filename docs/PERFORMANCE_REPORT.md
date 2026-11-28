@@ -4,13 +4,35 @@ All numbers reported here are measured directly on host or target builds; no syn
 
 ## 1. Measurement Methodology
 - Host microbenchmarks (throughput, per-packet latency, checksum speed, pool lease/release cost) run with `host-release` (`-O3`).
-- Host static archive footprint measured via `tools/report_footprint.py` (`size`) on `MinSizeRel` (`-Os`, `-fno-exceptions -fno-rtti`, `-DCHARON_BUILD_TESTS=OFF`) static libraries (`x86_64` ELF objects).
-- Embedded flash/RAM footprint will be measured from `arm-none-eabi-size` and linker `.map` files once built with `cmake/toolchains/arm-cortex-m4.cmake` (`arm-none-eabi-g++` is not installed on the current host runner).
+- Embedded ARM Cortex-M4F Thumb-2 archive footprint measured via `tools/report_footprint.py --size arm-none-eabi-size` on `MinSizeRel` (`-Os`, `-mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard -fno-exceptions -fno-rtti`) using `arm-none-eabi-g++ 12.3.1` (`nix develop`, `nixos-24.05`) and `cmake/toolchains/arm-cortex-m4.cmake`.
+- Host x86_64 static archive footprint measured via `tools/report_footprint.py` (`size`) on `MinSizeRel` (`-Os`, `-fno-exceptions -fno-rtti`, `-DCHARON_BUILD_TESTS=OFF`).
 - Comparison baseline: `ms-os` lwIP 2.2.0 (`NO_SYS=1`).
 
-## 2. Host x86_64 Static Archive Footprint (`MinSizeRel`, `-Os`)
+## 2. ARM Cortex-M4F Thumb-2 Static Archive Footprint (`MinSizeRel`, `-Os`)
 
-> **Note:** The figures below are measured on **x86_64** static archives (`libcharon_*.a`). x86_64 code density differs significantly from ARM Thumb-2, and dead-code elimination (`--gc-sections`) only applies at final link time. Linked Cortex-M4F flash budgets will be added here once measured directly with `arm-none-eabi-size`.
+Measured directly with `arm-none-eabi-size` (`arm-none-eabi-g++ 12.3.1`, `-ffunction-sections -fdata-sections`). Note that `libcharon_pal_linux.a` is excluded on bare-metal ARM builds; final linked firmware images apply `--gc-sections` dead-code elimination.
+
+| Library Archive | `.text` (B) | `.data` (B) | `.bss` (B) | Flash (`.text+.data`) | Static RAM (`.data+.bss`) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `libcharon_core.a` | 578 | 0 | 0 | 578 | 0 |
+| `libcharon_netif.a` | 896 | 0 | 0 | 896 | 0 |
+| `libcharon_eth.a` | 1,410 | 0 | 0 | 1,410 | 0 |
+| `libcharon_arp.a` | 3,540 | 0 | 0 | 3,540 | 0 |
+| `libcharon_ipv4.a` | 2,096 | 0 | 0 | 2,096 | 0 |
+| `libcharon_icmp.a` | 1,140 | 0 | 0 | 1,140 | 0 |
+| `libcharon_udp.a` | 1,558 | 0 | 0 | 1,558 | 0 |
+| `libcharon_acd.a` | 1,188 | 0 | 0 | 1,188 | 0 |
+| `libcharon_dhcp.a` | 3,694 | 0 | 0 | 3,694 | 0 |
+| `libcharon_dns.a` | 3,846 | 0 | 0 | 3,846 | 0 |
+| `libcharon_tcp.a` | 8,227 | 0 | 0 | 8,227 | 0 |
+| `libcharon_ipv6.a` | 2,412 | 0 | 0 | 2,412 | 0 |
+| `libcharon_icmpv6.a` | 5,992 | 0 | 0 | 5,992 | 0 |
+| `libcharon_igmp.a` | 1,488 | 0 | 0 | 1,488 | 0 |
+| `libcharon_sntp.a` | 1,612 | 0 | 0 | 1,612 | 0 |
+| `libcharon_http.a` | 2,613 | 0 | 0 | 2,613 | 0 |
+| **Total (16 archives, ARM Cortex-M4F `-Os`)** | **42,290** | **0** | **0** | **42,290** | **0** |
+
+## 3. Host x86_64 Static Archive Footprint (`MinSizeRel`, `-Os`)
 
 | Library Archive | `.text` (B) | `.data` (B) | `.bss` (B) | `.text+.data` (B) | Static RAM (B) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
@@ -33,13 +55,15 @@ All numbers reported here are measured directly on host or target builds; no syn
 | `libcharon_http.a` | 4,495 | 0 | 0 | 4,495 | 0 |
 | **Total (17 archives, unlinked x86_64)** | **78,624** | **480** | **0** | **79,104** | **480** |
 
-## 3. Dynamic Allocation Verification
-- `charon_verify_no_alloc` (`tools/check_no_alloc.py`): **0 forbidden symbols** (`malloc`, `calloc`, `realloc`, `free`, `operator new`, `operator delete`, `__cxa_throw`, `__cxa_allocate_exception`) across all 17 static libraries.
+## 4. Dynamic Allocation Verification
+- **Authoritative forbidden symbol list:** `tools/check_no_alloc.py` (`FORBIDDEN_SYMBOLS`, covering C heap functions, Itanium C++ ABI LP64 `m` and ILP32 `j` allocating `operator new`/`delete` variants, and exception/RTTI runtime hooks).
+- **ARM Cortex-M4F (`arm-none-eabi-nm`):** `charon_verify_no_alloc` verified **0 forbidden symbols** across all 16 bare-metal archives.
+- **Host x86_64 (`nm`):** `charon_verify_no_alloc` verified **0 forbidden symbols** across all 17 static libraries.
 - All packet pools, reassembly buffers, neighbor caches, TCP PCBs, and timer tables are caller-owned fixed-capacity static storage.
 
-## 4. Target Benchmarks (Pending Hardware / ARM Toolchain)
+## 5. Linked Target Benchmarks (Pending `ms-os` Integration)
 
 | Benchmark | Profile | Result | Notes |
 | :--- | :--- | :--- | :--- |
-| ARM Cortex-M4F linked image size | `arm-cortex-m4.cmake` (`-Os`, `--gc-sections`) | *Pending `arm-none-eabi-g++` host install* | Toolchain file ready at `cmake/toolchains/arm-cortex-m4.cmake` |
+| ARM Cortex-M4F linked image size (`--gc-sections`) | `ms-os` target build | *Pending `ms-os` integration* | Unlinked archive total measured at 42,290 B above |
 | lwIP 2.2.0 (`NO_SYS=1`) comparison | `ms-os` target build | *Pending `ms-os` integration* | PAL adapter ready at `charon/pal/msos_adapter.hpp` |

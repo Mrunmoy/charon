@@ -52,17 +52,15 @@ jobs:
           cmake --build build/no-tests --target charon_verify_no_alloc
           cmake --build build/no-tests --target charon_report_footprint
 
-      - name: Verify cross-compile configure (and ARM build when arm-none-eabi-g++ is available)
+      - name: Cross-compile ARM Cortex-M4F, verify no-alloc and report Thumb-2 footprint
         run: |
+          export PATH="$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$PATH"
           if command -v arm-none-eabi-g++ >/dev/null 2>&1; then
-            cmake -S . -B build/arm-m4 -G Ninja \
-              -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/arm-cortex-m4.cmake \
-              -DCMAKE_BUILD_TYPE=MinSizeRel \
-              -DCHARON_BUILD_EXAMPLES=OFF
-            cmake --build build/arm-m4
-            arm-none-eabi-size --totals build/arm-m4/src/*/libcharon_*.a
+            bash tools/ci/arm_build.sh build/arm-m4
+          elif command -v nix >/dev/null 2>&1; then
+            nix develop .#arm --command bash tools/ci/arm_build.sh build/arm-m4
           else
-            # Verify CMAKE_CROSSCOMPILING=ON with default CHARON_BUILD_TESTS=ON skips GTest & fuzz/.
+            echo "::warning::Neither arm-none-eabi-g++ nor nix is available; running configure-only cross check."
             cmake -S . -B build/cross-check -G Ninja \
               -DCMAKE_SYSTEM_NAME=Generic \
               -DCMAKE_CROSSCOMPILING=ON \
