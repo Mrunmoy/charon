@@ -343,3 +343,112 @@ TEST(icmp_layer, ignores_source_quench_and_broadcast_echo_requests)
     EXPECT_EQ(icmp.send_echo_request(nif, {peer_ip, 1U, 1U}, {}), charon::core::error::no_buffer);
     EXPECT_EQ(icmp.stats().tx_errors, 1U);
 }
+
+TEST(icmp_layer, in_place_echo_reply_fallback_and_no_double_tx_error_counting)
+{
+    const std::array<uint8_t, 6> mac_a = {0x02U, 0x00U, 0x00U, 0x00U, 0x00U, 0x11U};
+    const charon::netif::ipv4_address ip_a =
+        charon::netif::ipv4_address::from_octets(10U, 0U, 0U, 1U);
+    const charon::netif::ipv4_address peer_ip =
+        charon::netif::ipv4_address::from_octets(10U, 0U, 0U, 2U);
+    const charon::netif::ipv4_address mask =
+        charon::netif::ipv4_address::from_octets(255U, 255U, 255U, 0U);
+
+    charon::pal::mock::mock_clock clk(0U);
+    charon::pal::mock::mock_frame_driver<8U> drv(mac_a);
+    charon::core::packet_pool<1600U, 4U, 64U> pool;
+    charon::core::event_bus<4U, 8U> bus;
+    charon::netif::network_interface nif(0U, {drv, pool, bus});
+    ASSERT_EQ(nif.set_ipv4_config({ip_a, mask, charon::netif::ipv4_address::any()}),
+              charon::core::error::ok);
+
+    charon::eth::ethernet_layer eth;
+    charon::arp::arp_layer arp({eth, bus, clk});
+    charon::ipv4::ipv4_layer ipv4({eth, arp});
+    charon::icmp::icmp_layer icmp(ipv4);
+
+    charon::ipv4::header ip_hdr{};
+    ip_hdr.ihl_bytes = 20U;
+    ip_hdr.total_length = 28U;
+    ip_hdr.ttl = 64U;
+    ip_hdr.proto = static_cast<uint8_t>(charon::ipv4::protocol::icmp);
+    ip_hdr.src = peer_ip;
+    ip_hdr.dst = ip_a;
+
+    // 1. Fast path (headroom >= 34 B) with wrap-around checksum (id=1, seq=2 -> orig >= 0xF700).
+    {
+        charon::core::result<charon::core::packet_lease> req = pool.acquire(64U);
+        ASSERT_TRUE(req.has_value());
+        charon::core::result<std::span<uint8_t>> span = req.value()->append(8U);
+        ASSERT_TRUE(span.has_value());
+        const charon::icmp::header req_hdr{
+            static_cast<uint8_t>(charon::icmp::message_type::echo_request), 0U, 0U, 1U, 2U};
+        ASSERT_EQ(charon::icmp::write_message_header(req_hdr, span.value()),
+                  charon::core::error::ok);
+        EXPECT_EQ(icmp.on_ipv4_payload(nif, ip_hdr, std::move(req.value())),
+                  charon::core::error::ok);
+        EXPECT_EQ(icmp.stats().tx_echo_replies, 1U);
+        EXPECT_EQ(icmp.stats().tx_errors, 0U);
+    }
+
+    // 2. Slow-path fallback (headroom == 0 < 34 B) succeeds cleanly.
+    {
+        charon::core::result<charon::core::packet_lease> req = pool.acquire(0U);
+        ASSERT_TRUE(req.has_value());
+        charon::core::result<std::span<uint8_t>> span = req.value()->append(8U);
+        ASSERT_TRUE(span.has_value());
+        const charon::icmp::header req_hdr{
+            static_cast<uint8_t>(charon::icmp::message_type::echo_request), 0U, 0U, 3U, 4U};
+        ASSERT_EQ(charon::icmp::write_message_header(req_hdr, span.value()),
+                  charon::core::error::ok);
+        EXPECT_EQ(icmp.on_ipv4_payload(nif, ip_hdr, std::move(req.value())),
+                  charon::core::error::ok);
+        EXPECT_EQ(icmp.stats().tx_echo_replies, 2U);
+        EXPECT_EQ(icmp.stats().tx_errors, 0U);
+    }
+
+    // 3. Slow-path failure (pool exhausted) must increment tx_errors exactly ONCE (no double
+    // count).
+    {
+        charon::core::result<charon::core::packet_lease> req = pool.acquire(0U);
+        ASSERT_TRUE(req.has_value());
+        charon::core::result<std::span<uint8_t>> span = req.value()->append(8U);
+        ASSERT_TRUE(span.has_value());
+        const charon::icmp::header req_hdr{
+            static_cast<uint8_t>(charon::icmp::message_type::echo_request), 0U, 0U, 5U, 6U};
+        ASSERT_EQ(charon::icmp::write_message_header(req_hdr, span.value()),
+                  charon::core::error::ok);
+
+        // Drain all remaining pool slots so transmit_echo() fails with no_buffer.
+        std::array<charon::core::packet_lease, 4> held{};
+        for (charon::core::packet_lease& h : held)
+        {
+            charon::core::result<charon::core::packet_lease> got = pool.acquire(0U);
+            if (!got.has_value())
+            {
+                break;
+            }
+            h = std::move(got.value());
+        }
+        EXPECT_EQ(icmp.on_ipv4_payload(nif, ip_hdr, std::move(req.value())),
+                  charon::core::error::no_buffer);
+        EXPECT_EQ(icmp.stats().tx_errors, 1U);
+    }
+
+    // 4. Fast-path failure (unreachable off-subnet with no gateway) increments tx_errors ONCE.
+    {
+        charon::ipv4::header off_subnet = ip_hdr;
+        off_subnet.src = charon::netif::ipv4_address::from_octets(192U, 168U, 1U, 5U);
+        charon::core::result<charon::core::packet_lease> req = pool.acquire(64U);
+        ASSERT_TRUE(req.has_value());
+        charon::core::result<std::span<uint8_t>> span = req.value()->append(8U);
+        ASSERT_TRUE(span.has_value());
+        const charon::icmp::header req_hdr{
+            static_cast<uint8_t>(charon::icmp::message_type::echo_request), 0U, 0U, 7U, 8U};
+        ASSERT_EQ(charon::icmp::write_message_header(req_hdr, span.value()),
+                  charon::core::error::ok);
+        EXPECT_EQ(icmp.on_ipv4_payload(nif, off_subnet, std::move(req.value())),
+                  charon::core::error::unreachable);
+        EXPECT_EQ(icmp.stats().tx_errors, 2U);
+    }
+}

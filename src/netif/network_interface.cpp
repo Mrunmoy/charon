@@ -15,6 +15,8 @@ network_interface::network_interface(const core::interface_id id, const interfac
     , m_driver(deps.driver)
     , m_pool(deps.pool)
     , m_events(deps.events)
+    , m_mac(deps.driver.mac_address())
+    , m_mtu(deps.driver.mtu())
     , m_link_up(deps.driver.link_up())
 {
 }
@@ -33,12 +35,12 @@ interface_kind network_interface::kind() const noexcept
 
 mac_address network_interface::mac() const noexcept
 {
-    return {m_driver.mac_address()};
+    return m_mac;
 }
 
 uint16_t network_interface::mtu() const noexcept
 {
-    return m_driver.mtu();
+    return m_mtu;
 }
 
 bool network_interface::link_up() const noexcept

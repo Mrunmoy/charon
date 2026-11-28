@@ -115,6 +115,21 @@ TEST(ipv4_header, round_trip_checksum_and_validation)
     charon::core::store_be16(std::span<uint8_t, 2>(big_tot.data() + 10U, 2U), c2);
     EXPECT_EQ(charon::ipv4::parse_header(big_tot).err(), charon::core::error::invalid_length);
 
+    // All-0xFF header fields exercise double carry folding in write_header checksum.
+    charon::ipv4::header max_hdr{};
+    max_hdr.ihl_bytes = charon::ipv4::k_min_header_size;
+    max_hdr.dscp_ecn = 0xFFU;
+    max_hdr.total_length = 0xFFFFU;
+    max_hdr.identification = 0xFFFFU;
+    max_hdr.flags_fragment = 0xFFFFU;
+    max_hdr.ttl = 0xFFU;
+    max_hdr.proto = 0xFFU;
+    max_hdr.src = charon::netif::ipv4_address{0xFFFFFFFFU};
+    max_hdr.dst = charon::netif::ipv4_address{0xFFFFFFFFU};
+    std::array<uint8_t, 20> max_raw{};
+    ASSERT_EQ(charon::ipv4::write_header(max_hdr, max_raw), charon::core::error::ok);
+    EXPECT_TRUE(charon::core::verify_checksum(max_raw));
+
     // Multicast MAC mapping per RFC 1112: 224.128.1.2 -> 01:00:5E:00:01:02.
     const charon::netif::mac_address mcast_mac = charon::ipv4::multicast_mac_for(
         charon::netif::ipv4_address::from_octets(224U, 128U, 1U, 2U));

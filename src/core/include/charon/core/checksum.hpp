@@ -57,4 +57,20 @@ private:
 /// @return True if the checksum is valid.
 [[nodiscard]] bool verify_checksum(std::span<const uint8_t> data) noexcept;
 
+/// @brief Incrementally update an RFC 1071 checksum when one 16-bit word changes (RFC 1624 Eq. 3).
+/// @param old_csum Existing 16-bit checksum in host byte order.
+/// @param old_word Previous 16-bit data word in host byte order.
+/// @param new_word Replacement 16-bit data word in host byte order.
+/// @return Updated 16-bit checksum in host byte order.
+[[nodiscard]] constexpr uint16_t checksum_adjust(const uint16_t old_csum, const uint16_t old_word,
+                                                 const uint16_t new_word) noexcept
+{
+    uint32_t sum = static_cast<uint32_t>(static_cast<uint16_t>(~old_csum)) +
+                   static_cast<uint32_t>(static_cast<uint16_t>(~old_word)) +
+                   static_cast<uint32_t>(new_word);
+    sum = (sum & 0xFFFFU) + (sum >> 16U);
+    sum = (sum & 0xFFFFU) + (sum >> 16U);
+    return static_cast<uint16_t>(~sum);
+}
+
 } // namespace charon::core

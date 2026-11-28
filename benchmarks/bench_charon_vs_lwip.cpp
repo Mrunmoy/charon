@@ -69,13 +69,13 @@ public:
     [[nodiscard]] charon::core::result<size_t>
     recv_frame(const std::span<uint8_t> dst) noexcept override
     {
-        if (m_rx_len == 0U)
+        if (m_rx_view.empty())
         {
             return charon::core::error::would_block;
         }
-        const size_t n = std::min(m_rx_len, dst.size());
-        std::memcpy(dst.data(), m_rx_buf.data(), n);
-        m_rx_len = 0U;
+        const size_t n = std::min(m_rx_view.size(), dst.size());
+        std::memcpy(dst.data(), m_rx_view.data(), n);
+        m_rx_view = {};
         return n;
     }
 
@@ -94,10 +94,12 @@ public:
         return 1500U;
     }
 
+    /// @warning Stores a non-owning view of @p frame; the caller's buffer must outlive the next
+    ///          @ref recv_frame() call. Both charon (`recv_frame`) and lwIP (`memcpy` into `pbuf`)
+    ///          perform exactly one copy of the RX frame per iteration.
     void stage_rx(const std::span<const uint8_t> frame) noexcept
     {
-        m_rx_len = std::min(frame.size(), m_rx_buf.size());
-        std::memcpy(m_rx_buf.data(), frame.data(), m_rx_len);
+        m_rx_view = frame;
     }
 
     [[nodiscard]] size_t tx_frames() const noexcept
@@ -106,8 +108,7 @@ public:
     }
 
 private:
-    std::array<uint8_t, 1600> m_rx_buf{};
-    size_t m_rx_len{0};
+    std::span<const uint8_t> m_rx_view{};
     size_t m_tx_frames{0};
     size_t m_tx_bytes{0};
 };

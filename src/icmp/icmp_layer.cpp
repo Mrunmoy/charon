@@ -122,11 +122,34 @@ core::error icmp_layer::on_ipv4_payload(netif::network_interface& nif, const ipv
             return core::error::ok;
         }
 
-        const header reply{
-            static_cast<uint8_t>(message_type::echo_reply), 0U, 0U, hdr.id, hdr.seq,
-        };
-        const std::span<const uint8_t> echo_data = payload->data().subspan(k_header_size);
-        const core::error tx_err = transmit_echo(nif, ip_hdr.src, reply, echo_data);
+        // Fast path: reuse inbound packet buffer in-place with O(1) RFC 1624 incremental update.
+        core::error tx_err = core::error::ok;
+        if (payload->headroom() >= k_tx_headroom)
+        {
+            const std::span<uint8_t> icmp_buf = payload->data();
+            icmp_buf[0] = static_cast<uint8_t>(message_type::echo_reply);
+            constexpr uint16_t k_old_word =
+                static_cast<uint16_t>(static_cast<uint16_t>(message_type::echo_request) << 8U);
+            constexpr uint16_t k_new_word =
+                static_cast<uint16_t>(static_cast<uint16_t>(message_type::echo_reply) << 8U);
+            const uint16_t csum = core::checksum_adjust(hdr.checksum, k_old_word, k_new_word);
+            icmp_buf[2] = static_cast<uint8_t>((csum >> 8U) & 0xFFU);
+            icmp_buf[3] = static_cast<uint8_t>(csum & 0xFFU);
+            const ipv4::tx_params ip_tx{ip_hdr.src, ipv4::protocol::icmp};
+            tx_err = m_ipv4.transmit(nif, ip_tx, std::move(payload));
+            if (tx_err != core::error::ok)
+            {
+                ++m_stats.tx_errors;
+            }
+        }
+        else
+        {
+            const header reply{
+                static_cast<uint8_t>(message_type::echo_reply), 0U, 0U, hdr.id, hdr.seq,
+            };
+            const std::span<const uint8_t> echo_data = payload->data().subspan(k_header_size);
+            tx_err = transmit_echo(nif, ip_hdr.src, reply, echo_data);
+        }
         if (tx_err == core::error::ok)
         {
             ++m_stats.tx_echo_replies;

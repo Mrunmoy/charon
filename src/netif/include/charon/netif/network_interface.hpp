@@ -89,10 +89,12 @@ public:
     /// @brief Return the interface layer classification.
     [[nodiscard]] interface_kind kind() const noexcept;
 
-    /// @brief Return the hardware MAC address reported by the driver.
+    /// @brief Return the hardware MAC address cached from the driver at construction.
+    /// @note The driver's MAC address must be stable prior to constructing @ref network_interface.
     [[nodiscard]] mac_address mac() const noexcept;
 
-    /// @brief Return the interface MTU in payload bytes.
+    /// @brief Return the interface MTU in payload bytes cached from the driver at construction.
+    /// @note The driver's MTU must be stable prior to constructing @ref network_interface.
     [[nodiscard]] uint16_t mtu() const noexcept;
 
     /// @brief Return the last observed link state.
@@ -152,6 +154,8 @@ private:
     ipv4_config m_ipv4{};
     ipv6_config m_ipv6{};
     interface_stats m_stats{};
+    mac_address m_mac{};
+    uint16_t m_mtu{};
     bool m_link_up{false};
 };
 
