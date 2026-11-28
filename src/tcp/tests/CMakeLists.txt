@@ -7,3 +7,13 @@ charon_add_test_executable(test_tcp_codec
     DEPS
         charon::tcp
 )
+
+charon_add_test_executable(test_tcp_engine
+    SOURCES
+        test_tcp_engine.cpp
+    DEPS
+        charon::arp
+        charon::eth
+        charon::ipv4
+        charon::tcp
+)
