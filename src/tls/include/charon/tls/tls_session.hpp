@@ -68,10 +68,22 @@ protected:
     ~ciphertext_transport() noexcept = default;
 };
 
+/// @brief Injected transport and observer dependencies bound to a @ref tls_session.
+struct tls_session_deps
+{
+    ciphertext_transport& transport; ///< Underlying stream transport for encrypted records.
+    tls_observer& observer;          ///< Application observer for decrypted plaintext & lifecycle.
+};
+
 /// @brief Pluggable, allocation-free TLS session engine boundary (mbedTLS / wolfSSL / BearSSL).
 class tls_session
 {
 public:
+    /// @brief Bind the ciphertext transport sink and plaintext observer before handshaking.
+    /// @param deps Non-owning references to transport and observer (must outlive session).
+    /// @return @ref core::error::ok or @ref core::error::invalid_state if already active.
+    [[nodiscard]] virtual core::error bind(const tls_session_deps& deps) noexcept = 0;
+
     /// @brief Return the current TLS session state.
     [[nodiscard]] virtual tls_state state() const noexcept = 0;
 

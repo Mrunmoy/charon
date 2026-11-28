@@ -14,21 +14,31 @@ namespace charon::sntp
 
 core::result<uint64_t> ntp_timestamp::to_unix_ms() const noexcept
 {
-    if (static_cast<uint64_t>(seconds) < k_ntp_unix_epoch_delta)
+    if (seconds == 0U && fraction == 0U)
     {
         return core::error::invalid_argument;
     }
-    const uint64_t unix_sec = static_cast<uint64_t>(seconds) - k_ntp_unix_epoch_delta;
+
+    // RFC 4330 Section 3: MSB == 1 denotes Era 0 (1968..2036); MSB == 0 denotes Era 1 (2036..2104).
+    const uint64_t ntp_sec = ((seconds & 0x80000000U) == 0U)
+                                 ? (static_cast<uint64_t>(seconds) + (1ULL << 32U))
+                                 : static_cast<uint64_t>(seconds);
+    if (ntp_sec < k_ntp_unix_epoch_delta)
+    {
+        return core::error::invalid_argument;
+    }
+
+    const uint64_t unix_sec = ntp_sec - k_ntp_unix_epoch_delta;
     const uint64_t ms_frac = (static_cast<uint64_t>(fraction) * 1000ULL) >> 32U;
     return (unix_sec * 1000ULL) + ms_frac;
 }
 
 ntp_timestamp ntp_timestamp::from_unix_ms(const uint64_t unix_ms) noexcept
 {
-    const uint64_t sec = (unix_ms / 1000ULL) + k_ntp_unix_epoch_delta;
+    const uint64_t ntp_sec = (unix_ms / 1000ULL) + k_ntp_unix_epoch_delta;
     const uint64_t rem_ms = unix_ms % 1000ULL;
     const uint32_t frac = static_cast<uint32_t>((rem_ms << 32U) / 1000ULL);
-    return {static_cast<uint32_t>(sec), frac};
+    return {static_cast<uint32_t>(ntp_sec & 0xFFFFFFFFULL), frac};
 }
 
 // ── codec ────────────────────────────────────────────────────
@@ -98,6 +108,14 @@ sntp_client::sntp_client(const sntp_deps deps, const sntp_config config) noexcep
 {
 }
 
+sntp_client::~sntp_client() noexcept
+{
+    if (m_busy && finish_request() != core::error::ok)
+    {
+        ++m_stats.unbind_errors;
+    }
+}
+
 // ── observers ────────────────────────────────────────────────
 
 bool sntp_client::busy() const noexcept
@@ -141,8 +159,11 @@ core::error sntp_client::start_sync(netif::network_interface& nif,
     const core::error tx_err = send_request(nif);
     if (tx_err != core::error::ok)
     {
-        const core::error unbind_err = finish_request();
-        return (tx_err != core::error::ok) ? tx_err : unbind_err;
+        if (finish_request() != core::error::ok)
+        {
+            ++m_stats.unbind_errors;
+        }
+        return tx_err;
     }
     return core::error::ok;
 }
@@ -153,7 +174,12 @@ core::error sntp_client::cancel() noexcept
     {
         return core::error::ok;
     }
-    return finish_request();
+    const core::error err = finish_request();
+    if (err != core::error::ok)
+    {
+        ++m_stats.unbind_errors;
+    }
+    return err;
 }
 
 core::error sntp_client::service(netif::network_interface& nif) noexcept
@@ -173,6 +199,10 @@ core::error sntp_client::service(netif::network_interface& nif) noexcept
     {
         ++m_stats.timeouts;
         const core::error fin_err = finish_request();
+        if (fin_err != core::error::ok)
+        {
+            ++m_stats.unbind_errors;
+        }
         if (m_observer != nullptr)
         {
             m_observer->on_sntp_error(core::error::timeout);
@@ -219,11 +249,13 @@ void sntp_client::on_udp_datagram(const udp::datagram_info& info,
     if (pkt.stratum == 0U)
     {
         ++m_stats.rx_kod;
-        const core::error fin_err = finish_request();
+        if (finish_request() != core::error::ok)
+        {
+            ++m_stats.unbind_errors;
+        }
         if (m_observer != nullptr)
         {
-            m_observer->on_sntp_error((fin_err != core::error::ok) ? fin_err
-                                                                   : core::error::invalid_state);
+            m_observer->on_sntp_error(core::error::invalid_state);
         }
         return;
     }
@@ -234,21 +266,31 @@ void sntp_client::on_udp_datagram(const udp::datagram_info& info,
         return;
     }
 
-    const core::result<uint64_t> unix_ms = pkt.tx_ts.to_unix_ms();
-    if (!unix_ms)
+    const core::result<uint64_t> t3_ms = pkt.tx_ts.to_unix_ms();
+    if (!t3_ms)
     {
         ++m_stats.rx_rejected;
         return;
     }
 
     const core::timestamp_ms now_ms = m_clock.now_ms();
-    const uint32_t rtt_ms = static_cast<uint32_t>(now_ms - m_sent_ms);
+    const uint64_t raw_rtt = static_cast<uint64_t>(now_ms - m_sent_ms);
+    uint64_t server_proc_ms = 0ULL;
+    const core::result<uint64_t> t2_ms = pkt.rx_ts.to_unix_ms();
+    if (t2_ms && t3_ms.value() >= t2_ms.value())
+    {
+        server_proc_ms = t3_ms.value() - t2_ms.value();
+    }
+    // RFC 4330 Section 5: d = (T4 - T1) - (T3 - T2), clamped at 0.
+    const uint32_t rtt_ms =
+        (raw_rtt > server_proc_ms) ? static_cast<uint32_t>(raw_rtt - server_proc_ms) : 0U;
+
     ++m_stats.rx_synced;
 
-    const sync_result res{unix_ms.value(), rtt_ms, pkt.stratum, pkt.leap_indicator};
+    const sync_result res{t3_ms.value(), rtt_ms, pkt.stratum, pkt.leap_indicator};
     if (finish_request() != core::error::ok)
     {
-        ++m_stats.rx_rejected;
+        ++m_stats.unbind_errors;
     }
     if (m_observer != nullptr)
     {
@@ -263,6 +305,8 @@ core::error sntp_client::send_request(netif::network_interface& nif) noexcept
     const core::timestamp_ms now_ms = m_clock.now_ms();
     uint32_t sec_nonce = static_cast<uint32_t>(now_ms) ^ (m_nonce_counter * 0x9E3779B9U);
     uint32_t frac_nonce = m_nonce_counter++;
+
+    bool got_entropy = false;
     if (m_entropy != nullptr)
     {
         uint32_t r1 = 0U;
@@ -272,8 +316,14 @@ core::error sntp_client::send_request(netif::network_interface& nif) noexcept
         {
             sec_nonce = r1;
             frac_nonce = r2;
+            got_entropy = true;
         }
     }
+    if (!got_entropy)
+    {
+        ++m_stats.entropy_failures;
+    }
+
     m_orig_nonce = {sec_nonce, frac_nonce};
 
     packet req{};

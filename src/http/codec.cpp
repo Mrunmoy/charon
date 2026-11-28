@@ -18,12 +18,57 @@ namespace
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
 }
 
-[[nodiscard]] bool has_ctl_or_crlf(const std::string_view sv) noexcept
+/// @brief RFC 9110 Section 5.6.2 `tchar` check for HTTP header field-name tokens.
+[[nodiscard]] constexpr bool is_tchar(const char c) noexcept
+{
+    if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+    {
+        return true;
+    }
+    switch (c)
+    {
+        case '!':
+        case '#':
+        case '$':
+        case '%':
+        case '&':
+        case '\'':
+        case '*':
+        case '+':
+        case '-':
+        case '.':
+        case '^':
+        case '_':
+        case '`':
+        case '|':
+        case '~': return true;
+        default: return false;
+    }
+}
+
+[[nodiscard]] bool is_valid_token(const std::string_view sv) noexcept
+{
+    if (sv.empty())
+    {
+        return false;
+    }
+    for (const char c : sv)
+    {
+        if (!is_tchar(c))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// @brief RFC 9110 Section 5.5: Reject CR, LF, NUL, DEL, and control bytes other than HTAB.
+[[nodiscard]] bool has_invalid_field_chars(const std::string_view sv) noexcept
 {
     for (const char c : sv)
     {
         const unsigned char u = static_cast<unsigned char>(c);
-        if (u == '\r' || u == '\n' || u == 0U)
+        if ((u < 0x20U && u != '\t') || u == 0x7FU)
         {
             return true;
         }
@@ -42,6 +87,16 @@ namespace
         sv.remove_suffix(1U);
     }
     return sv;
+}
+
+[[nodiscard]] std::string_view last_comma_token(const std::string_view sv) noexcept
+{
+    const size_t comma = sv.rfind(',');
+    if (comma == std::string_view::npos)
+    {
+        return trim_ows(sv);
+    }
+    return trim_ows(sv.substr(comma + 1U));
 }
 
 [[nodiscard]] std::string_view method_string(const method m) noexcept
@@ -161,8 +216,9 @@ response_view::find_header(const std::string_view name) const noexcept
 core::result<size_t> write_request(const request& req, const std::span<uint8_t> out) noexcept
 {
     const std::string_view meth_sv = method_string(req.meth);
-    if (meth_sv.empty() || req.target.empty() || req.host.empty() || has_ctl_or_crlf(req.target) ||
-        has_ctl_or_crlf(req.host))
+    if (meth_sv.empty() || req.target.empty() || req.host.empty() ||
+        has_invalid_field_chars(req.target) || has_invalid_field_chars(req.host) ||
+        req.target.find(' ') != std::string_view::npos)
     {
         return core::error::invalid_argument;
     }
@@ -199,16 +255,14 @@ core::result<size_t> write_request(const request& req, const std::span<uint8_t> 
         return err;
     }
 
-    bool caller_set_cl = false;
     for (const header_view& h : req.headers)
     {
-        if (h.name.empty() || has_ctl_or_crlf(h.name) || has_ctl_or_crlf(h.value))
+        // RFC 9110 §5.6.2 & §5.5: Validate token name and value; serializer owns framing headers.
+        if (!is_valid_token(h.name) || has_invalid_field_chars(h.value) ||
+            iequals_ascii(h.name, "Host") || iequals_ascii(h.name, "Content-Length") ||
+            iequals_ascii(h.name, "Transfer-Encoding"))
         {
             return core::error::invalid_argument;
-        }
-        if (iequals_ascii(h.name, "Content-Length"))
-        {
-            caller_set_cl = true;
         }
         err = append_str(out, pos, h.name);
         if (err != core::error::ok)
@@ -232,7 +286,7 @@ core::result<size_t> write_request(const request& req, const std::span<uint8_t> 
         }
     }
 
-    if (!req.body.empty() && !caller_set_cl)
+    if (!req.body.empty())
     {
         err = append_str(out, pos, "Content-Length: ");
         if (err != core::error::ok)
@@ -305,12 +359,17 @@ core::result<response_view> parse_response(const std::span<const uint8_t> data) 
     if (status_line.size() > 13U && status_line[12] == ' ')
     {
         out.reason = status_line.substr(13U);
+        if (has_invalid_field_chars(out.reason))
+        {
+            return core::error::malformed_packet;
+        }
     }
     else if (status_line.size() != 12U && status_line[12] != ' ')
     {
         return core::error::malformed_packet;
     }
 
+    bool has_transfer_encoding = false;
     size_t pos = first_crlf + 2U;
     while (pos < header_end)
     {
@@ -327,12 +386,17 @@ core::result<response_view> parse_response(const std::span<const uint8_t> data) 
         }
 
         const std::string_view name = line.substr(0U, colon);
-        // RFC 9112 Section 5.1: No whitespace allowed between field name and colon.
-        if (name.back() == ' ' || name.back() == '\t')
+        // RFC 9110 §5.6.2 & RFC 9112 §5.1-5.2: Reject obs-fold, whitespace, and non-tchar names.
+        if (!is_valid_token(name))
         {
             return core::error::malformed_packet;
         }
+
         const std::string_view value = trim_ows(line.substr(colon + 1U));
+        if (has_invalid_field_chars(value))
+        {
+            return core::error::malformed_packet;
+        }
 
         if (out.header_count >= k_max_headers)
         {
@@ -357,18 +421,16 @@ core::result<response_view> parse_response(const std::span<const uint8_t> data) 
         }
         else if (iequals_ascii(name, "Transfer-Encoding"))
         {
-            if (iequals_ascii(value, "chunked"))
-            {
-                out.chunked = true;
-            }
+            has_transfer_encoding = true;
+            // RFC 9112 Section 6.3: chunked is active when it is the final transfer coding.
+            out.chunked = iequals_ascii(last_comma_token(value), "chunked");
         }
 
         pos = line_end + 2U;
     }
 
-    // RFC 9112 Section 6.3: Reject simultaneous Transfer-Encoding + Content-Length
-    // (request/response smuggling defense).
-    if (out.chunked && out.has_content_length)
+    // RFC 9112 Section 6.3: Reject any Transfer-Encoding combined with Content-Length.
+    if (has_transfer_encoding && out.has_content_length)
     {
         return core::error::malformed_packet;
     }

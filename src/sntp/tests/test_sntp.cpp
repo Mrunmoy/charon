@@ -173,24 +173,36 @@ struct two_peer_sntp
 
 } // namespace
 
-TEST(sntp_codec, timestamp_conversion_and_packet_round_trip)
+TEST(sntp_codec, timestamp_conversion_era0_era1_and_packet_round_trip)
 {
-    constexpr uint64_t k_unix_ms = 1795890000500ULL;
-    const charon::sntp::ntp_timestamp ts = charon::sntp::ntp_timestamp::from_unix_ms(k_unix_ms);
-    const charon::core::result<uint64_t> round = ts.to_unix_ms();
-    ASSERT_TRUE(round.has_value());
-    EXPECT_EQ(round.value(), k_unix_ms);
+    // Era 0 timestamp (year 2026).
+    constexpr uint64_t k_unix_ms_2026 = 1795890000500ULL;
+    const charon::sntp::ntp_timestamp ts0 =
+        charon::sntp::ntp_timestamp::from_unix_ms(k_unix_ms_2026);
+    ASSERT_TRUE((ts0.seconds & 0x80000000U) != 0U);
+    const charon::core::result<uint64_t> round0 = ts0.to_unix_ms();
+    ASSERT_TRUE(round0.has_value());
+    EXPECT_EQ(round0.value(), k_unix_ms_2026);
 
-    // Pre-1970 timestamp rejected.
-    const charon::sntp::ntp_timestamp pre1970{100U, 0U};
-    EXPECT_EQ(pre1970.to_unix_ms().err(), charon::core::error::invalid_argument);
+    // Era 1 timestamp (year 2040, after 2036-02-07 NTP 32-bit rollover).
+    constexpr uint64_t k_unix_ms_2040 = 2208988800500ULL;
+    const charon::sntp::ntp_timestamp ts1 =
+        charon::sntp::ntp_timestamp::from_unix_ms(k_unix_ms_2040);
+    ASSERT_EQ(ts1.seconds & 0x80000000U, 0U);
+    const charon::core::result<uint64_t> round1 = ts1.to_unix_ms();
+    ASSERT_TRUE(round1.has_value());
+    EXPECT_EQ(round1.value(), k_unix_ms_2040);
+
+    // Unset timestamp (0, 0) rejected.
+    const charon::sntp::ntp_timestamp unset{0U, 0U};
+    EXPECT_EQ(unset.to_unix_ms().err(), charon::core::error::invalid_argument);
 
     charon::sntp::packet pkt{};
     pkt.leap_indicator = 1U;
     pkt.version = 4U;
     pkt.mode = 4U;
     pkt.stratum = 2U;
-    pkt.tx_ts = ts;
+    pkt.tx_ts = ts0;
 
     std::array<uint8_t, charon::sntp::k_packet_size> wire{};
     ASSERT_EQ(charon::sntp::write_packet(pkt, wire), charon::core::error::ok);
@@ -229,17 +241,31 @@ TEST(sntp_client, end_to_end_sync_anti_spoofing_kod_and_timeout)
     EXPECT_EQ(obs.last_res.round_trip_ms, 40U);
     EXPECT_EQ(obs.last_res.stratum, 2U);
 
-    // 2. Spoofed originate nonce is rejected; client remains busy until timeout.
+    // 2. Spoofed originate nonce, LI == 3, and stratum > 15 are rejected.
     server.spoof_nonce = true;
     ASSERT_EQ(client.start_sync(f.nif_a, f.ip_b), charon::core::error::ok);
     f.pump();
     EXPECT_TRUE(client.busy());
     EXPECT_EQ(client.stats().rx_rejected, 1U);
     ASSERT_EQ(client.cancel(), charon::core::error::ok);
-    EXPECT_FALSE(client.busy());
+
+    server.spoof_nonce = false;
+    server.reply_li = 3U;
+    ASSERT_EQ(client.start_sync(f.nif_a, f.ip_b), charon::core::error::ok);
+    f.pump();
+    EXPECT_TRUE(client.busy());
+    EXPECT_EQ(client.stats().rx_rejected, 2U);
+    ASSERT_EQ(client.cancel(), charon::core::error::ok);
+
+    server.reply_li = 0U;
+    server.reply_stratum = 16U;
+    ASSERT_EQ(client.start_sync(f.nif_a, f.ip_b), charon::core::error::ok);
+    f.pump();
+    EXPECT_TRUE(client.busy());
+    EXPECT_EQ(client.stats().rx_rejected, 3U);
+    ASSERT_EQ(client.cancel(), charon::core::error::ok);
 
     // 3. Kiss-o'-Death (stratum == 0) notifies error::invalid_state and stops cleanly.
-    server.spoof_nonce = false;
     server.reply_stratum = 0U;
     ASSERT_EQ(client.start_sync(f.nif_a, f.ip_b), charon::core::error::ok);
     f.pump();
@@ -248,8 +274,9 @@ TEST(sntp_client, end_to_end_sync_anti_spoofing_kod_and_timeout)
     EXPECT_EQ(obs.error_count, 1U);
     EXPECT_EQ(obs.last_err, charon::core::error::invalid_state);
 
-    // 4. Unreachable server retries max_retries times then times out cleanly.
+    // 4. Unreachable server retries max_retries (3) times (4 total TX) then times out cleanly.
     ASSERT_EQ(f.udp_b.unbind(charon::sntp::k_server_port), charon::core::error::ok);
+    const uint32_t tx_before = client.stats().tx_requests;
     ASSERT_EQ(client.start_sync(f.nif_a, f.ip_b), charon::core::error::ok);
     for (int i = 0; i < 4; ++i)
     {
@@ -257,9 +284,18 @@ TEST(sntp_client, end_to_end_sync_anti_spoofing_kod_and_timeout)
         ASSERT_EQ(client.service(f.nif_a), charon::core::error::ok);
     }
     EXPECT_FALSE(client.busy());
+    EXPECT_EQ(client.stats().tx_requests - tx_before, 4U);
     EXPECT_EQ(client.stats().timeouts, 1U);
     EXPECT_EQ(obs.error_count, 2U);
     EXPECT_EQ(obs.last_err, charon::core::error::timeout);
+
+    // 5. Fallback nonce (no entropy source) records entropy_failures and destructor unbinds port.
+    {
+        charon::sntp::sntp_client no_rng_client({f.udp_a, f.clk, nullptr, &obs});
+        ASSERT_EQ(no_rng_client.start_sync(f.nif_a, f.ip_b), charon::core::error::ok);
+        EXPECT_EQ(no_rng_client.stats().entropy_failures, 1U);
+        // Destroyed while busy -> destructor unbinds UDP port cleanly.
+    }
     EXPECT_EQ(f.pool_a.available(), 8U);
     EXPECT_EQ(f.pool_b.available(), 8U);
 }

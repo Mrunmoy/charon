@@ -11,3 +11,5 @@ target_link_libraries(charon_tls
     INTERFACE
         charon::core
 )
+
+charon_add_tests(tls)

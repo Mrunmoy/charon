@@ -7,5 +7,4 @@ charon_add_test_executable(test_http
     DEPS
         charon::core
         charon::http
-        charon::tls
 )

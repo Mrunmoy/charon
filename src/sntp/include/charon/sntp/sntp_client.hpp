@@ -34,16 +34,18 @@ inline constexpr uint64_t k_ntp_unix_epoch_delta = 2208988800ULL;
 /// @brief NTP 64-bit fixed-point timestamp (32-bit seconds + 32-bit fractional seconds).
 struct ntp_timestamp
 {
-    uint32_t seconds{0};  ///< Seconds since 1900-01-01 00:00:00 UTC.
+    uint32_t seconds{
+        0}; ///< Seconds since NTP epoch (Era 0: MSB=1 -> 1968..2036, Era 1: MSB=0 -> 2036..2104).
     uint32_t fraction{0}; ///< Fractional second in units of 2^-32 seconds.
 
-    /// @brief Convert a post-1970 NTP timestamp to Unix epoch milliseconds.
-    /// @return Unix milliseconds or @ref core::error::invalid_argument if before 1970-01-01.
+    /// @brief Convert an NTP timestamp (Era 0 or Era 1, RFC 4330 §3) to Unix epoch milliseconds.
+    /// @return Unix milliseconds or @ref core::error::invalid_argument if unset (`seconds == 0`) or
+    ///         prior to 1970-01-01.
     [[nodiscard]] core::result<uint64_t> to_unix_ms() const noexcept;
 
-    /// @brief Construct an NTP timestamp from Unix epoch milliseconds.
+    /// @brief Construct an NTP timestamp (Era 0 or Era 1) from Unix epoch milliseconds.
     /// @param unix_ms Milliseconds since 1970-01-01 00:00:00 UTC.
-    /// @return Corresponding @ref ntp_timestamp (Era 0).
+    /// @return Corresponding @ref ntp_timestamp.
     [[nodiscard]] static ntp_timestamp from_unix_ms(uint64_t unix_ms) noexcept;
 
     /// @brief Memberwise equality comparison.
@@ -85,8 +87,8 @@ struct packet
 /// @brief Result delivered upon successful SNTPv4 synchronization.
 struct sync_result
 {
-    uint64_t unix_time_ms{0};  ///< Server transmit time converted to Unix epoch milliseconds.
-    uint32_t round_trip_ms{0}; ///< Measured client-to-server round-trip time in milliseconds.
+    uint64_t unix_time_ms{0};  ///< Server transmit timestamp (T3) in Unix epoch milliseconds.
+    uint32_t round_trip_ms{0}; ///< RFC 4330 §5 round-trip delay `(T4 - T1) - (T3 - T2)` (ms).
     uint8_t stratum{0};        ///< Server stratum (1..15).
     uint8_t leap_indicator{0}; ///< Server leap indicator (0..2).
 };
@@ -126,11 +128,13 @@ struct sntp_config
 /// @brief Cumulative SNTP client statistics.
 struct sntp_stats
 {
-    uint32_t tx_requests{0}; ///< SNTPv4 requests transmitted.
-    uint32_t rx_synced{0};   ///< Valid SNTPv4 responses accepted.
-    uint32_t rx_kod{0};      ///< Kiss-o'-Death (stratum 0) packets received.
-    uint32_t rx_rejected{0}; ///< Spoofed, unsynchronized, or malformed replies rejected.
-    uint32_t timeouts{0};    ///< Requests abandoned after retry exhaustion.
+    uint32_t tx_requests{0};      ///< SNTPv4 requests transmitted.
+    uint32_t rx_synced{0};        ///< Valid SNTPv4 responses accepted.
+    uint32_t rx_kod{0};           ///< Kiss-o'-Death (stratum 0) packets received.
+    uint32_t rx_rejected{0};      ///< Spoofed, unsynchronized, or malformed replies rejected.
+    uint32_t timeouts{0};         ///< Requests abandoned after retry exhaustion.
+    uint32_t entropy_failures{0}; ///< Entropy errors or missing entropy source on nonce creation.
+    uint32_t unbind_errors{0};    ///< UDP unbind errors encountered while finishing a request.
 };
 
 /// @brief Zero-allocation RFC 4330 SNTPv4 client over @ref udp::udp_layer.
@@ -143,6 +147,9 @@ public:
     /// @param deps Injected UDP, clock, optional entropy, and observer dependencies.
     /// @param config Timeout and retry configuration.
     explicit sntp_client(sntp_deps deps, sntp_config config = {}) noexcept;
+
+    /// @brief Unbind any active UDP port on destruction to prevent dangling observer pointers.
+    ~sntp_client() noexcept;
 
     sntp_client(const sntp_client&) = delete;
     sntp_client& operator=(const sntp_client&) = delete;
