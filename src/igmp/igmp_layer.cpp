@@ -16,7 +16,8 @@ namespace charon::igmp
 namespace
 {
 
-inline constexpr size_t k_tx_headroom = eth::k_header_size + ipv4::k_min_header_size;
+inline constexpr size_t k_tx_headroom = eth::k_vlan_header_size + ipv4::k_max_header_size;
+inline constexpr uint32_t k_tx_retry_backoff_ms = 100U;
 
 } // namespace
 
@@ -176,16 +177,23 @@ core::error igmp_layer::service(netif::network_interface& nif) noexcept
             continue;
         }
 
-        entry.timer_armed = false;
         const core::error tx_err =
             send_igmp(nif, message_type::v2_membership_report, entry.group, entry.group);
         if (tx_err == core::error::ok)
         {
+            entry.timer_armed = false;
             entry.last_reporter = true;
         }
-        else if (first_err == core::error::ok)
+        else
         {
-            first_err = tx_err;
+            // Keep timer armed with short backoff so transient pool exhaustion does not drop
+            // group membership on the router.
+            entry.report_deadline_ms =
+                now_ms + static_cast<core::timestamp_ms>(k_tx_retry_backoff_ms);
+            if (first_err == core::error::ok)
+            {
+                first_err = tx_err;
+            }
         }
     }
 
@@ -194,7 +202,7 @@ core::error igmp_layer::service(netif::network_interface& nif) noexcept
 
 // ── ipv4::protocol_handler interface ─────────────────────────
 
-core::error igmp_layer::on_ipv4_payload(netif::network_interface& nif, const ipv4::header& /*hdr*/,
+core::error igmp_layer::on_ipv4_payload(netif::network_interface& nif, const ipv4::header& hdr,
                                         core::packet_lease payload) noexcept
 {
     if (!payload)
@@ -222,9 +230,18 @@ core::error igmp_layer::on_ipv4_payload(netif::network_interface& nif, const ipv
 
     if (msg.type == static_cast<uint8_t>(message_type::membership_query))
     {
-        // General Query has group == 0.0.0.0; Group-Specific Query has multicast group.
+        // RFC 2236 Sections 2 & 9: General Query targets 224.0.0.1 with group 0.0.0.0;
+        // Group-Specific Query targets the queried multicast group.
         const bool is_general = msg.group.is_unspecified();
-        if (!is_general && !msg.group.is_multicast())
+        if (is_general)
+        {
+            if (hdr.dst != k_all_systems_group)
+            {
+                ++m_stats.rx_malformed;
+                return core::error::malformed_packet;
+            }
+        }
+        else if (!msg.group.is_multicast() || hdr.dst != msg.group)
         {
             ++m_stats.rx_malformed;
             return core::error::malformed_packet;
@@ -249,7 +266,8 @@ core::error igmp_layer::on_ipv4_payload(netif::network_interface& nif, const ipv
     if (msg.type == static_cast<uint8_t>(message_type::v2_membership_report) ||
         msg.type == static_cast<uint8_t>(message_type::v1_membership_report))
     {
-        if (!msg.group.is_multicast())
+        // RFC 2236 Section 3: Membership Report IP destination MUST equal the reported group.
+        if (!msg.group.is_multicast() || hdr.dst != msg.group)
         {
             ++m_stats.rx_malformed;
             return core::error::malformed_packet;

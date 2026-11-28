@@ -74,14 +74,6 @@ core::error ethernet_layer::on_rx(netif::network_interface& nif, core::packet_le
         return core::error::invalid_argument;
     }
 
-    // RFC 894 caps Ethernet II payload at 1500 octets regardless of driver MTU (+4B for 802.1Q).
-    const size_t max_payload = std::min<size_t>(nif.mtu(), k_max_payload_size);
-    if (frame->length() > k_vlan_header_size + max_payload)
-    {
-        ++m_stats.rx_malformed;
-        return core::error::invalid_length;
-    }
-
     core::result<frame_header> hdr = parse_header(frame->data());
     if (!hdr)
     {
@@ -89,6 +81,8 @@ core::error ethernet_layer::on_rx(netif::network_interface& nif, core::packet_le
         return hdr.err();
     }
 
+    // RFC 894 caps Ethernet II payload at 1500 octets regardless of driver MTU (+4B for 802.1Q).
+    const size_t max_payload = std::min<size_t>(nif.mtu(), k_max_payload_size);
     const size_t hdr_len = hdr.value().has_vlan ? k_vlan_header_size : k_header_size;
     if (frame->length() > hdr_len + max_payload)
     {

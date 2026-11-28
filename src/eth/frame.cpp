@@ -51,7 +51,10 @@ core::result<frame_header> parse_header(const std::span<const uint8_t> frame) no
         {
             return core::error::malformed_packet;
         }
-        if (inner_type.value() < k_min_ethertype)
+        // Single-tag 802.1Q only: reject 802.3 length fields and nested 0x8100 / 0x88A8 QinQ tags.
+        if (inner_type.value() < k_min_ethertype ||
+            inner_type.value() == static_cast<uint16_t>(ethertype::vlan) ||
+            inner_type.value() == 0x88A8U)
         {
             return core::error::unsupported_protocol;
         }

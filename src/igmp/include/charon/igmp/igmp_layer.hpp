@@ -95,7 +95,7 @@ struct igmp_stats
 };
 
 /// @brief RFC 2236 IGMPv2 host group membership engine with fixed static group table.
-class igmp_layer final : public ipv4::protocol_handler
+class igmp_layer final : public ipv4::protocol_handler, public ipv4::multicast_filter
 {
 public:
     /// @brief Maximum simultaneously joined multicast groups.
@@ -123,7 +123,7 @@ public:
     /// @param group Multicast group IPv4 address.
     /// @return True if currently a member.
     [[nodiscard]] bool is_member(core::interface_id if_id,
-                                 netif::ipv4_address group) const noexcept;
+                                 netif::ipv4_address group) const noexcept override;
 
     // ── membership management ────────────────────────────────
 

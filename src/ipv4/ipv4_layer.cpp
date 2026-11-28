@@ -70,6 +70,11 @@ core::error ipv4_layer::unregister_handler(const protocol proto) noexcept
     return core::error::not_found;
 }
 
+void ipv4_layer::set_multicast_filter(const multicast_filter* const filter) noexcept
+{
+    m_multicast_filter = filter;
+}
+
 // ── data path ────────────────────────────────────────────────
 
 core::error ipv4_layer::transmit(netif::network_interface& nif, const tx_params& params,
@@ -279,6 +284,11 @@ bool ipv4_layer::accept_destination(const netif::network_interface& nif,
                                     const netif::ipv4_address dst) const noexcept
 {
     if (dst.is_limited_broadcast() || dst == k_all_hosts_mcast)
+    {
+        return true;
+    }
+    if (dst.is_multicast() && m_multicast_filter != nullptr &&
+        m_multicast_filter->is_member(nif.id(), dst))
     {
         return true;
     }

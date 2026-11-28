@@ -7,10 +7,11 @@ charon_add_module(charon_igmp
         igmp_layer.cpp
     PUBLIC_DEPS
         charon::core
-        charon::eth
         charon::ipv4
         charon::netif
         charon::pal
+    PRIVATE_DEPS
+        charon::eth
 )
 
 charon_add_tests(igmp)
