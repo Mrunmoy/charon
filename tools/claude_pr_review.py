@@ -174,7 +174,7 @@ def main() -> int:
     coding_standard = std_path.read_text(encoding="utf-8") if std_path.exists() else ""
 
     prompt = build_prompt(coding_standard, annotated_diff)
-    claude_raw = run_cmd(["claude", "-p", prompt, "--output-format", "text"])
+    claude_raw = run_cmd(["claude", "-p", "--output-format", "text"], stdin_text=prompt)
     review = extract_json_object(claude_raw)
 
     summary = str(review.get("summary", "Automated review complete.")).strip()
