@@ -23,11 +23,15 @@ jobs:
         run: |
           DIRS="src"
           if [ -d examples ]; then DIRS="$DIRS examples"; fi
+          if [ -d fuzz ]; then DIRS="$DIRS fuzz"; fi
           find $DIRS -type f \( -name "*.hpp" -o -name "*.cpp" \) -exec clang-format --dry-run --Werror {} +
 
       - name: Check no relative includes
         run: |
-          ! grep -rn '#include.*\.\.' src/
+          DIRS="src/"
+          if [ -d examples ]; then DIRS="$DIRS examples/"; fi
+          if [ -d fuzz ]; then DIRS="$DIRS fuzz/"; fi
+          ! grep -rn '#include.*\.\.' $DIRS
 
       - name: Configure and test (host-debug)
         run: |
@@ -47,3 +51,21 @@ jobs:
           cmake --build build/no-tests
           cmake --build build/no-tests --target charon_verify_no_alloc
           cmake --build build/no-tests --target charon_report_footprint
+
+      - name: Verify cross-compile configure (and ARM build when arm-none-eabi-g++ is available)
+        run: |
+          if command -v arm-none-eabi-g++ >/dev/null 2>&1; then
+            cmake -S . -B build/arm-m4 -G Ninja \
+              -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/arm-cortex-m4.cmake \
+              -DCMAKE_BUILD_TYPE=MinSizeRel \
+              -DCHARON_BUILD_EXAMPLES=OFF
+            cmake --build build/arm-m4
+            arm-none-eabi-size --totals build/arm-m4/src/*/libcharon_*.a
+          else
+            # Verify CMAKE_CROSSCOMPILING=ON with default CHARON_BUILD_TESTS=ON skips GTest & fuzz/.
+            cmake -S . -B build/cross-check -G Ninja \
+              -DCMAKE_SYSTEM_NAME=Generic \
+              -DCMAKE_CROSSCOMPILING=ON \
+              -DCMAKE_BUILD_TYPE=MinSizeRel \
+              -DCHARON_BUILD_EXAMPLES=OFF
+          fi

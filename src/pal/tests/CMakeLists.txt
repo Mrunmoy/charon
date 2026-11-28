@@ -12,3 +12,11 @@ charon_add_test_executable(test_pal
     DEPS
         ${_pal_test_deps}
 )
+
+charon_add_test_executable(test_msos_adapter
+    SOURCES
+        test_msos_adapter.cpp
+    DEPS
+        charon::core
+        charon::pal
+)
