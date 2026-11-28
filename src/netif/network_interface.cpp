@@ -51,6 +51,11 @@ const ipv4_config& network_interface::ipv4() const noexcept
     return m_ipv4;
 }
 
+const ipv6_config& network_interface::ipv6() const noexcept
+{
+    return m_ipv6;
+}
+
 const interface_stats& network_interface::stats() const noexcept
 {
     return m_stats;
@@ -68,6 +73,12 @@ core::error network_interface::set_ipv4_config(const ipv4_config& cfg) noexcept
     m_ipv4 = cfg;
     return m_events.publish(
         core::ipv4_address_event{m_id, m_ipv4.address.value, m_ipv4.netmask.value});
+}
+
+core::error network_interface::set_ipv6_config(const ipv6_config& cfg) noexcept
+{
+    m_ipv6 = cfg;
+    return core::error::ok;
 }
 
 // ── polling & transmission ───────────────────────────────────

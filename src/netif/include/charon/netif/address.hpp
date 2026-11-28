@@ -136,4 +136,150 @@ struct ipv4_address
     [[nodiscard]] constexpr bool operator==(const ipv4_address& other) const noexcept = default;
 };
 
+/// @brief 128-bit IPv6 address stored in network byte order (RFC 4291).
+struct ipv6_address
+{
+    std::array<uint8_t, 16> octets{}; ///< Sixteen address octets in transmission order.
+
+    /// @brief Unspecified address (::).
+    [[nodiscard]] static constexpr ipv6_address unspecified() noexcept
+    {
+        return {};
+    }
+
+    /// @brief Loopback address (::1).
+    [[nodiscard]] static constexpr ipv6_address loopback() noexcept
+    {
+        ipv6_address addr{};
+        addr.octets[15] = 1U;
+        return addr;
+    }
+
+    /// @brief All-nodes link-local multicast address (ff02::1, RFC 4291 Section 2.7.1).
+    [[nodiscard]] static constexpr ipv6_address all_nodes_link_local() noexcept
+    {
+        ipv6_address addr{};
+        addr.octets[0] = 0xFFU;
+        addr.octets[1] = 0x02U;
+        addr.octets[15] = 0x01U;
+        return addr;
+    }
+
+    /// @brief All-routers link-local multicast address (ff02::2, RFC 4291 Section 2.7.1).
+    [[nodiscard]] static constexpr ipv6_address all_routers_link_local() noexcept
+    {
+        ipv6_address addr{};
+        addr.octets[0] = 0xFFU;
+        addr.octets[1] = 0x02U;
+        addr.octets[15] = 0x02U;
+        return addr;
+    }
+
+    /// @brief Derive a link-local IPv6 address from a 48-bit MAC via Modified EUI-64 (RFC 4291
+    /// Appendix A).
+    /// @param mac 48-bit IEEE 802 MAC address.
+    /// @return Link-local address fe80::XXXX:XXff:feXX:XXXX with U/L bit inverted.
+    [[nodiscard]] static constexpr ipv6_address
+    from_eui64_link_local(const mac_address mac) noexcept
+    {
+        ipv6_address addr{};
+        addr.octets[0] = 0xFEU;
+        addr.octets[1] = 0x80U;
+        addr.octets[8] = static_cast<uint8_t>(mac.octets[0] ^ 0x02U);
+        addr.octets[9] = mac.octets[1];
+        addr.octets[10] = mac.octets[2];
+        addr.octets[11] = 0xFFU;
+        addr.octets[12] = 0xFEU;
+        addr.octets[13] = mac.octets[3];
+        addr.octets[14] = mac.octets[4];
+        addr.octets[15] = mac.octets[5];
+        return addr;
+    }
+
+    /// @brief Compute the solicited-node multicast address ff02::1:ffXX:XXXX (RFC 4291
+    /// Section 2.7.1).
+    [[nodiscard]] constexpr ipv6_address solicited_node_multicast() const noexcept
+    {
+        ipv6_address addr{};
+        addr.octets[0] = 0xFFU;
+        addr.octets[1] = 0x02U;
+        addr.octets[11] = 0x01U;
+        addr.octets[12] = 0xFFU;
+        addr.octets[13] = octets[13];
+        addr.octets[14] = octets[14];
+        addr.octets[15] = octets[15];
+        return addr;
+    }
+
+    /// @brief Map an IPv6 multicast address to its Ethernet multicast MAC 33:33:XX:XX:XX:XX
+    /// (RFC 2464 Section 7).
+    [[nodiscard]] constexpr mac_address multicast_mac() const noexcept
+    {
+        return {{0x33U, 0x33U, octets[12], octets[13], octets[14], octets[15]}};
+    }
+
+    /// @brief Return true if this address is :: (all zeros).
+    [[nodiscard]] constexpr bool is_unspecified() const noexcept
+    {
+        return *this == unspecified();
+    }
+
+    /// @brief Return true if this address is ::1.
+    [[nodiscard]] constexpr bool is_loopback() const noexcept
+    {
+        return *this == loopback();
+    }
+
+    /// @brief Return true if this address is in ff00::/8 (RFC 4291 Section 2.7).
+    [[nodiscard]] constexpr bool is_multicast() const noexcept
+    {
+        return octets[0] == 0xFFU;
+    }
+
+    /// @brief Return true if this address is in fe80::/10 (RFC 4291 Section 2.5.6).
+    [[nodiscard]] constexpr bool is_link_local() const noexcept
+    {
+        return octets[0] == 0xFEU && (octets[1] & 0xC0U) == 0x80U;
+    }
+
+    /// @brief Return true if this address is in ff02::1:ff00:0/104.
+    [[nodiscard]] constexpr bool is_solicited_node_multicast() const noexcept
+    {
+        return octets[0] == 0xFFU && octets[1] == 0x02U && octets[2] == 0U && octets[3] == 0U &&
+               octets[4] == 0U && octets[5] == 0U && octets[6] == 0U && octets[7] == 0U &&
+               octets[8] == 0U && octets[9] == 0U && octets[10] == 0U && octets[11] == 0x01U &&
+               octets[12] == 0xFFU;
+    }
+
+    /// @brief Return true if @p other matches this address in the leading @p prefix_len bits.
+    /// @param other Address to compare against.
+    /// @param prefix_len Prefix length in bits (0..128; values > 128 are clamped to 128).
+    [[nodiscard]] constexpr bool same_prefix(const ipv6_address& other,
+                                             const uint8_t prefix_len) const noexcept
+    {
+        const uint8_t bits = (prefix_len > 128U) ? 128U : prefix_len;
+        const size_t full_bytes = static_cast<size_t>(bits / 8U);
+        for (size_t i = 0U; i < full_bytes; ++i)
+        {
+            if (octets[i] != other.octets[i])
+            {
+                return false;
+            }
+        }
+        const uint8_t rem = static_cast<uint8_t>(bits % 8U);
+        if (rem > 0U)
+        {
+            const uint8_t mask = static_cast<uint8_t>(0xFFU << (8U - rem));
+            if ((octets[full_bytes] & mask) != (other.octets[full_bytes] & mask))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// @brief Memberwise equality comparison.
+    [[nodiscard]] constexpr bool operator==(const ipv6_address& other) const noexcept = default;
+};
+
 } // namespace charon::netif
