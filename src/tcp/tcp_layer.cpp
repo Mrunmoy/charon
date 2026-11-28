@@ -1,0 +1,1122 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Mrunmoy <mrunmoy@gmail.com>
+
+#include "charon/tcp/tcp_layer.hpp"
+
+#include "charon/eth/frame.hpp"
+#include "charon/tcp/seq.hpp"
+
+#include <algorithm>
+#include <utility>
+
+namespace charon::tcp
+{
+
+// ── file-local ───────────────────────────────────────────────
+
+namespace
+{
+
+inline constexpr uint16_t k_ephemeral_min = 49152U;
+inline constexpr uint16_t k_ephemeral_max = 65535U;
+inline constexpr uint32_t k_ephemeral_span =
+    static_cast<uint32_t>(k_ephemeral_max - k_ephemeral_min) + 1U;
+inline constexpr size_t k_base_headroom = eth::k_header_size + ipv4::k_min_header_size;
+
+[[nodiscard]] constexpr bool is_valid_unicast(const netif::ipv4_address addr) noexcept
+{
+    return !addr.is_unspecified() && !addr.is_limited_broadcast() && !addr.is_multicast();
+}
+
+} // namespace
+
+// ── construction ─────────────────────────────────────────────
+
+tcp_layer::tcp_layer(const tcp_deps deps, const tcp_config cfg) noexcept
+    : m_ipv4(deps.ipv4)
+    , m_clock(deps.clock)
+    , m_entropy(deps.entropy)
+    , m_config(cfg)
+{
+}
+
+// ── observers ────────────────────────────────────────────────
+
+const tcp_stats& tcp_layer::stats() const noexcept
+{
+    return m_stats;
+}
+
+tcp_state tcp_layer::state_of(const connection_handle handle) const noexcept
+{
+    const tcb* conn = lookup(handle);
+    return (conn != nullptr) ? conn->state : tcp_state::closed;
+}
+
+size_t tcp_layer::active_count() const noexcept
+{
+    size_t count = 0U;
+    for (const tcb& conn : m_tcbs)
+    {
+        if (conn.state != tcp_state::closed)
+        {
+            ++count;
+        }
+    }
+    return count;
+}
+
+// ── connection API ───────────────────────────────────────────
+
+core::result<connection_handle> tcp_layer::listen(const listen_params& params) noexcept
+{
+    if (params.local_port == 0U)
+    {
+        return core::error::invalid_argument;
+    }
+    for (const tcb& existing : m_tcbs)
+    {
+        if (existing.state == tcp_state::listen && existing.local_port == params.local_port)
+        {
+            return core::error::already_exists;
+        }
+    }
+
+    uint16_t idx = 0U;
+    tcb* conn = allocate_tcb(idx);
+    if (conn == nullptr)
+    {
+        return core::error::no_socket;
+    }
+
+    conn->state = tcp_state::listen;
+    conn->local_port = params.local_port;
+    conn->observer = &params.observer;
+    return connection_handle{idx, conn->generation};
+}
+
+core::result<connection_handle> tcp_layer::connect(netif::network_interface& nif,
+                                                   const connect_params& params) noexcept
+{
+    if (!is_valid_unicast(params.remote_ip) || params.remote_port == 0U ||
+        nif.ipv4().address.is_unspecified())
+    {
+        return core::error::invalid_argument;
+    }
+
+    uint16_t idx = 0U;
+    tcb* conn = allocate_tcb(idx);
+    if (conn == nullptr)
+    {
+        return core::error::no_socket;
+    }
+
+    const uint16_t lport =
+        (params.local_port != 0U) ? params.local_port : allocate_ephemeral_port();
+    const uint32_t iss = generate_isn();
+    const core::timestamp_ms now_ms = m_clock.now_ms();
+
+    conn->state = tcp_state::syn_sent;
+    conn->if_id = nif.id();
+    conn->local_ip = nif.ipv4().address;
+    conn->remote_ip = params.remote_ip;
+    conn->local_port = lport;
+    conn->remote_port = params.remote_port;
+    conn->observer = &params.observer;
+    conn->snd_una = iss;
+    conn->snd_nxt = iss + 1U;
+    conn->peer_mss = k_default_mss;
+    conn->rtt.reset();
+    conn->cc.reset(k_default_mss, iss);
+
+    tcp_options syn_opts{};
+    syn_opts.has_mss = true;
+    syn_opts.mss = local_mss_for(nif);
+
+    const core::error tx_err = send_segment(nif, *conn, iss, 0U, k_flag_syn, {}, syn_opts);
+    if (tx_err != core::error::ok)
+    {
+        reset_tcb(*conn);
+        return tx_err;
+    }
+
+    conn->rto_armed = true;
+    conn->rto_deadline_ms = now_ms + static_cast<core::timestamp_ms>(conn->rtt.rto_ms());
+    conn->rtt_timing = true;
+    conn->rtt_seq = iss + 1U;
+    conn->rtt_sent_ms = now_ms;
+    conn->seg_retransmitted = false;
+
+    return connection_handle{idx, conn->generation};
+}
+
+core::result<size_t> tcp_layer::send(netif::network_interface& nif, const connection_handle handle,
+                                     const std::span<const uint8_t> data) noexcept
+{
+    tcb* conn = lookup(handle);
+    if (conn == nullptr)
+    {
+        return core::error::not_found;
+    }
+    if (conn->state != tcp_state::established && conn->state != tcp_state::close_wait)
+    {
+        return core::error::invalid_state;
+    }
+    if (conn->fin_queued)
+    {
+        return core::error::invalid_state;
+    }
+    if (data.empty())
+    {
+        return size_t{0U};
+    }
+
+    const size_t free_space = k_tx_buffer_size - conn->tx_len;
+    if (free_space == 0U)
+    {
+        return core::error::would_block;
+    }
+
+    const size_t to_copy = std::min(data.size(), free_space);
+    for (size_t i = 0U; i < to_copy; ++i)
+    {
+        const size_t pos = (conn->tx_head + conn->tx_len + i) % k_tx_buffer_size;
+        conn->tx_buf[pos] = data[i];
+    }
+    conn->tx_len += to_copy;
+
+    const core::error flush_err = flush_tx(nif, *conn, m_clock.now_ms());
+    if (flush_err != core::error::ok)
+    {
+        return flush_err;
+    }
+    return to_copy;
+}
+
+core::error tcp_layer::close(netif::network_interface& nif, const connection_handle handle) noexcept
+{
+    tcb* conn = lookup(handle);
+    if (conn == nullptr)
+    {
+        return core::error::not_found;
+    }
+
+    if (conn->state == tcp_state::listen || conn->state == tcp_state::syn_sent)
+    {
+        reset_tcb(*conn);
+        return core::error::ok;
+    }
+
+    if (conn->state == tcp_state::established || conn->state == tcp_state::syn_received)
+    {
+        conn->fin_queued = true;
+        conn->state = tcp_state::fin_wait_1;
+        return flush_tx(nif, *conn, m_clock.now_ms());
+    }
+
+    if (conn->state == tcp_state::close_wait)
+    {
+        conn->fin_queued = true;
+        conn->state = tcp_state::last_ack;
+        return flush_tx(nif, *conn, m_clock.now_ms());
+    }
+
+    return core::error::ok;
+}
+
+core::error tcp_layer::abort(netif::network_interface& nif, const connection_handle handle) noexcept
+{
+    tcb* conn = lookup(handle);
+    if (conn == nullptr)
+    {
+        return core::error::not_found;
+    }
+
+    core::error tx_err = core::error::ok;
+    if (conn->state != tcp_state::listen && conn->state != tcp_state::closed)
+    {
+        tx_err = send_rst(nif, conn->remote_ip, conn->local_port, conn->remote_port, conn->snd_nxt,
+                          conn->rcv_nxt, true);
+    }
+    reset_tcb(*conn);
+    return tx_err;
+}
+
+core::error tcp_layer::service(netif::network_interface& nif) noexcept
+{
+    const core::timestamp_ms now_ms = m_clock.now_ms();
+    core::error first_err = core::error::ok;
+
+    for (uint16_t i = 0U; i < static_cast<uint16_t>(m_tcbs.size()); ++i)
+    {
+        tcb& conn = m_tcbs[i];
+        if (conn.state == tcp_state::closed || conn.state == tcp_state::listen ||
+            conn.if_id != nif.id())
+        {
+            continue;
+        }
+
+        if (conn.state == tcp_state::time_wait)
+        {
+            if (core::time_reached(now_ms, conn.time_wait_deadline_ms))
+            {
+                reset_tcb(conn);
+            }
+            continue;
+        }
+
+        if (!conn.rto_armed || !core::time_reached(now_ms, conn.rto_deadline_ms))
+        {
+            continue;
+        }
+
+        if (conn.retransmits >= m_config.max_retransmits)
+        {
+            const connection_handle handle{i, conn.generation};
+            tcp_observer* const obs = conn.observer;
+            reset_tcb(conn);
+            if (obs != nullptr)
+            {
+                obs->on_tcp_closed(handle, core::error::timeout);
+            }
+            continue;
+        }
+
+        const uint32_t flight = static_cast<uint32_t>(conn.snd_nxt - conn.snd_una);
+        conn.cc.on_timeout(flight, conn.snd_nxt);
+        conn.rtt.backoff();
+        conn.seg_retransmitted = true;
+        conn.rtt_timing = false;
+        ++conn.retransmits;
+
+        const core::error tx_err = retransmit_oldest(nif, conn, now_ms);
+        if (tx_err != core::error::ok && first_err == core::error::ok)
+        {
+            first_err = tx_err;
+        }
+    }
+
+    return first_err;
+}
+
+// ── ipv4::protocol_handler interface ─────────────────────────
+
+core::error tcp_layer::on_ipv4_payload(netif::network_interface& nif, const ipv4::header& ip_hdr,
+                                       core::packet_lease payload) noexcept
+{
+    if (!payload)
+    {
+        ++m_stats.rx_malformed;
+        return core::error::invalid_argument;
+    }
+
+    const ipv4_endpoints ep{ip_hdr.src, ip_hdr.dst};
+    const core::result<header> parsed = parse_header(ep, payload->data());
+    if (!parsed)
+    {
+        if (parsed.err() == core::error::bad_checksum)
+        {
+            ++m_stats.rx_bad_checksum;
+        }
+        else
+        {
+            ++m_stats.rx_malformed;
+        }
+        return parsed.err();
+    }
+
+    const header& hdr = parsed.value();
+    if (hdr.src_port == 0U || hdr.dst_port == 0U)
+    {
+        ++m_stats.rx_malformed;
+        return core::error::malformed_packet;
+    }
+
+    const core::error pull_err = payload->pull(hdr.header_bytes);
+    if (pull_err != core::error::ok)
+    {
+        ++m_stats.rx_malformed;
+        return pull_err;
+    }
+
+    ++m_stats.rx_segments;
+    const std::span<const uint8_t> seg_data = payload->data();
+    const bool has_syn = (hdr.flags & k_flag_syn) != 0U;
+    const bool has_ack = (hdr.flags & k_flag_ack) != 0U;
+    const bool has_fin = (hdr.flags & k_flag_fin) != 0U;
+    const bool has_rst = (hdr.flags & k_flag_rst) != 0U;
+    const uint32_t seg_len =
+        static_cast<uint32_t>(seg_data.size()) + (has_syn ? 1U : 0U) + (has_fin ? 1U : 0U);
+
+    tcb* conn = find_matching_tcb(ip_hdr, hdr);
+    if (conn == nullptr)
+    {
+        // RFC 9293 Section 3.5.2: Send RST for unsolicited non-RST segments to closed ports.
+        if (has_rst)
+        {
+            return core::error::ok;
+        }
+        if (has_ack)
+        {
+            return send_rst(nif, ip_hdr.src, hdr.dst_port, hdr.src_port, hdr.ack_num, 0U, false);
+        }
+        return send_rst(nif, ip_hdr.src, hdr.dst_port, hdr.src_port, 0U, hdr.seq_num + seg_len,
+                        true);
+    }
+
+    const uint16_t slot_idx = static_cast<uint16_t>(conn - m_tcbs.data());
+    const connection_handle handle{slot_idx, conn->generation};
+    const core::timestamp_ms now_ms = m_clock.now_ms();
+
+    // ── LISTEN state ─────────────────────────────────────────
+    if (conn->state == tcp_state::listen)
+    {
+        if (has_rst)
+        {
+            return core::error::ok;
+        }
+        if (has_ack)
+        {
+            return send_rst(nif, ip_hdr.src, hdr.dst_port, hdr.src_port, hdr.ack_num, 0U, false);
+        }
+        if (!has_syn)
+        {
+            return core::error::ok;
+        }
+
+        uint16_t child_idx = 0U;
+        tcb* child = allocate_tcb(child_idx);
+        if (child == nullptr)
+        {
+            return core::error::no_socket;
+        }
+
+        const uint32_t iss = generate_isn();
+        const uint16_t mss = (hdr.options.has_mss && hdr.options.mss > 0U)
+                                 ? std::min(hdr.options.mss, local_mss_for(nif))
+                                 : k_default_mss;
+
+        child->state = tcp_state::syn_received;
+        child->if_id = nif.id();
+        child->local_ip = ip_hdr.dst;
+        child->remote_ip = ip_hdr.src;
+        child->local_port = hdr.dst_port;
+        child->remote_port = hdr.src_port;
+        child->observer = conn->observer;
+        child->snd_una = iss;
+        child->snd_nxt = iss + 1U;
+        child->snd_wnd = hdr.window;
+        child->rcv_nxt = hdr.seq_num + 1U;
+        child->peer_mss = mss;
+        child->rtt.reset();
+        child->cc.reset(mss, iss);
+
+        tcp_options syn_opts{};
+        syn_opts.has_mss = true;
+        syn_opts.mss = local_mss_for(nif);
+
+        const core::error tx_err =
+            send_segment(nif, *child, iss, child->rcv_nxt,
+                         static_cast<uint8_t>(k_flag_syn | k_flag_ack), {}, syn_opts);
+        if (tx_err != core::error::ok)
+        {
+            reset_tcb(*child);
+            return tx_err;
+        }
+        child->rto_armed = true;
+        child->rto_deadline_ms = now_ms + static_cast<core::timestamp_ms>(child->rtt.rto_ms());
+        child->rtt_timing = true;
+        child->rtt_seq = iss + 1U;
+        child->rtt_sent_ms = now_ms;
+        return core::error::ok;
+    }
+
+    // ── SYN-SENT state ───────────────────────────────────────
+    if (conn->state == tcp_state::syn_sent)
+    {
+        if (has_ack && (seq_le(hdr.ack_num, conn->snd_una) || seq_gt(hdr.ack_num, conn->snd_nxt)))
+        {
+            if (has_rst)
+            {
+                return core::error::ok;
+            }
+            return send_rst(nif, ip_hdr.src, hdr.dst_port, hdr.src_port, hdr.ack_num, 0U, false);
+        }
+
+        if (has_rst)
+        {
+            if (has_ack)
+            {
+                ++m_stats.rx_resets;
+                tcp_observer* const obs = conn->observer;
+                reset_tcb(*conn);
+                if (obs != nullptr)
+                {
+                    obs->on_tcp_closed(handle, core::error::not_connected);
+                }
+            }
+            return core::error::ok;
+        }
+
+        if (has_syn && has_ack)
+        {
+            if (conn->rtt_timing && !conn->seg_retransmitted && seq_ge(hdr.ack_num, conn->rtt_seq))
+            {
+                conn->rtt.update(static_cast<uint32_t>(now_ms - conn->rtt_sent_ms));
+                conn->rtt_timing = false;
+            }
+            const uint16_t mss = (hdr.options.has_mss && hdr.options.mss > 0U)
+                                     ? std::min(hdr.options.mss, local_mss_for(nif))
+                                     : k_default_mss;
+            conn->peer_mss = mss;
+            conn->cc.reset(mss, conn->snd_una);
+            conn->snd_una = hdr.ack_num;
+            conn->snd_wnd = hdr.window;
+            conn->rcv_nxt = hdr.seq_num + 1U;
+            conn->rto_armed = false;
+            conn->retransmits = 0U;
+            conn->state = tcp_state::established;
+
+            const core::error ack_err =
+                send_segment(nif, *conn, conn->snd_nxt, conn->rcv_nxt, k_flag_ack, {}, {});
+            if (ack_err != core::error::ok)
+            {
+                return ack_err;
+            }
+            if (conn->observer != nullptr)
+            {
+                conn->observer->on_tcp_connected(handle);
+            }
+        }
+        return core::error::ok;
+    }
+
+    // ── TIME-WAIT state ──────────────────────────────────────
+    if (conn->state == tcp_state::time_wait)
+    {
+        if (has_fin)
+        {
+            conn->time_wait_deadline_ms =
+                now_ms + static_cast<core::timestamp_ms>(m_config.time_wait_ms);
+            return send_segment(nif, *conn, conn->snd_nxt, conn->rcv_nxt, k_flag_ack, {}, {});
+        }
+        return core::error::ok;
+    }
+
+    // ── Synchronized states (SYN-RCVD, ESTAB, FIN-WAIT-1/2, CLOSE-WAIT, CLOSING, LAST-ACK) ──
+    const bool in_window =
+        seq_in_half_open(hdr.seq_num, conn->rcv_nxt, conn->rcv_nxt + k_rx_window_size);
+
+    // RFC 5961 Section 3.2: Blind RST mitigation.
+    if (has_rst)
+    {
+        if (hdr.seq_num == conn->rcv_nxt)
+        {
+            ++m_stats.rx_resets;
+            tcp_observer* const obs = conn->observer;
+            reset_tcb(*conn);
+            if (obs != nullptr)
+            {
+                obs->on_tcp_closed(handle, core::error::not_connected);
+            }
+            return core::error::ok;
+        }
+        if (in_window)
+        {
+            ++m_stats.rx_challenge_acks;
+            return send_segment(nif, *conn, conn->snd_nxt, conn->rcv_nxt, k_flag_ack, {}, {});
+        }
+        return core::error::ok;
+    }
+
+    // RFC 5961 Section 4.2: Blind SYN mitigation in synchronized states.
+    if (has_syn)
+    {
+        if (in_window || hdr.seq_num == conn->rcv_nxt)
+        {
+            ++m_stats.rx_challenge_acks;
+            return send_segment(nif, *conn, conn->snd_nxt, conn->rcv_nxt, k_flag_ack, {}, {});
+        }
+        return core::error::ok;
+    }
+
+    if (!has_ack)
+    {
+        return core::error::ok;
+    }
+
+    // Process ACK.
+    bool notify_connected = false;
+    if (conn->state == tcp_state::syn_received)
+    {
+        if (seq_in_closed(hdr.ack_num, conn->snd_una + 1U, conn->snd_nxt))
+        {
+            if (conn->rtt_timing && !conn->seg_retransmitted && seq_ge(hdr.ack_num, conn->rtt_seq))
+            {
+                conn->rtt.update(static_cast<uint32_t>(now_ms - conn->rtt_sent_ms));
+                conn->rtt_timing = false;
+            }
+            conn->snd_una = hdr.ack_num;
+            conn->snd_wnd = hdr.window;
+            conn->rto_armed = false;
+            conn->retransmits = 0U;
+            conn->state = tcp_state::established;
+            notify_connected = true;
+        }
+        else
+        {
+            return send_rst(nif, ip_hdr.src, hdr.dst_port, hdr.src_port, hdr.ack_num, 0U, false);
+        }
+    }
+    else
+    {
+        if (seq_gt(hdr.ack_num, conn->snd_nxt))
+        {
+            // ACK for unsent data: reply with current ACK.
+            return send_segment(nif, *conn, conn->snd_nxt, conn->rcv_nxt, k_flag_ack, {}, {});
+        }
+
+        if (seq_gt(hdr.ack_num, conn->snd_una))
+        {
+            const uint32_t newly_acked = static_cast<uint32_t>(hdr.ack_num - conn->snd_una);
+
+            // Karn's algorithm (RFC 6298 §3): update RTT only for non-retransmitted segments.
+            if (conn->rtt_timing && !conn->seg_retransmitted && seq_ge(hdr.ack_num, conn->rtt_seq))
+            {
+                conn->rtt.update(static_cast<uint32_t>(now_ms - conn->rtt_sent_ms));
+                conn->rtt_timing = false;
+            }
+
+            const size_t data_acked = std::min<size_t>(newly_acked, conn->tx_len);
+            const bool fin_acked = conn->fin_sent && (newly_acked > conn->tx_len);
+
+            advance_tx_ring(*conn, data_acked);
+            conn->snd_una = hdr.ack_num;
+            conn->snd_wnd = hdr.window;
+            conn->retransmits = 0U;
+            conn->seg_retransmitted = false;
+
+            const cc_action act = conn->cc.on_new_ack(hdr.ack_num, newly_acked);
+
+            if (conn->snd_una == conn->snd_nxt)
+            {
+                conn->rto_armed = false;
+            }
+            else
+            {
+                conn->rto_armed = true;
+                conn->rto_deadline_ms =
+                    now_ms + static_cast<core::timestamp_ms>(conn->rtt.rto_ms());
+            }
+
+            if (fin_acked)
+            {
+                if (conn->state == tcp_state::fin_wait_1)
+                {
+                    conn->state = tcp_state::fin_wait_2;
+                }
+                else if (conn->state == tcp_state::closing)
+                {
+                    conn->state = tcp_state::time_wait;
+                    conn->time_wait_deadline_ms =
+                        now_ms + static_cast<core::timestamp_ms>(m_config.time_wait_ms);
+                }
+                else if (conn->state == tcp_state::last_ack)
+                {
+                    reset_tcb(*conn);
+                    return core::error::ok;
+                }
+            }
+
+            if (act == cc_action::fast_retransmit)
+            {
+                const core::error retx_err = retransmit_oldest(nif, *conn, now_ms);
+                if (retx_err != core::error::ok)
+                {
+                    return retx_err;
+                }
+            }
+        }
+        else if (hdr.ack_num == conn->snd_una && seg_data.empty() && !has_fin &&
+                 hdr.window == conn->snd_wnd && seq_gt(conn->snd_nxt, conn->snd_una))
+        {
+            // Duplicate ACK (RFC 5681 Section 3.2 / RFC 6582 Section 3.2).
+            const uint32_t flight = static_cast<uint32_t>(conn->snd_nxt - conn->snd_una);
+            const cc_action act = conn->cc.on_dup_ack({hdr.ack_num, flight, conn->snd_nxt});
+            if (act == cc_action::fast_retransmit)
+            {
+                conn->seg_retransmitted = true;
+                conn->rtt_timing = false;
+                const core::error retx_err = retransmit_oldest(nif, *conn, now_ms);
+                if (retx_err != core::error::ok)
+                {
+                    return retx_err;
+                }
+            }
+        }
+        else
+        {
+            conn->snd_wnd = hdr.window;
+        }
+    }
+
+    if (notify_connected && conn->observer != nullptr)
+    {
+        conn->observer->on_tcp_connected(handle);
+        // Re-check if observer aborted/closed connection inside callback.
+        if (conn->state == tcp_state::closed)
+        {
+            return core::error::ok;
+        }
+    }
+
+    // Process in-order payload and FIN.
+    bool send_ack = false;
+    bool notify_fin = false;
+    if (!seg_data.empty())
+    {
+        if (hdr.seq_num == conn->rcv_nxt)
+        {
+            conn->rcv_nxt += static_cast<uint32_t>(seg_data.size());
+            send_ack = true;
+            if (conn->observer != nullptr)
+            {
+                conn->observer->on_tcp_data(handle, seg_data);
+                if (conn->state == tcp_state::closed)
+                {
+                    return core::error::ok;
+                }
+            }
+        }
+        else
+        {
+            // Out-of-order or duplicate segment: send immediate duplicate ACK for rcv_nxt.
+            send_ack = true;
+        }
+    }
+
+    if (has_fin && (hdr.seq_num + static_cast<uint32_t>(seg_data.size())) == conn->rcv_nxt)
+    {
+        ++conn->rcv_nxt;
+        send_ack = true;
+        if (conn->state == tcp_state::established)
+        {
+            conn->state = tcp_state::close_wait;
+            notify_fin = true;
+        }
+        else if (conn->state == tcp_state::fin_wait_1)
+        {
+            conn->state = tcp_state::closing;
+            notify_fin = true;
+        }
+        else if (conn->state == tcp_state::fin_wait_2)
+        {
+            conn->state = tcp_state::time_wait;
+            conn->time_wait_deadline_ms =
+                now_ms + static_cast<core::timestamp_ms>(m_config.time_wait_ms);
+            notify_fin = true;
+        }
+    }
+
+    if (send_ack)
+    {
+        const core::error ack_err =
+            send_segment(nif, *conn, conn->snd_nxt, conn->rcv_nxt, k_flag_ack, {}, {});
+        if (ack_err != core::error::ok)
+        {
+            return ack_err;
+        }
+    }
+
+    // Flush any remaining queued TX bytes / FIN now that window or cwnd may have opened.
+    const core::error flush_err = flush_tx(nif, *conn, now_ms);
+    if (flush_err != core::error::ok)
+    {
+        return flush_err;
+    }
+
+    if (notify_fin && conn->observer != nullptr)
+    {
+        conn->observer->on_tcp_closed(handle, core::error::ok);
+    }
+
+    return core::error::ok;
+}
+
+// ── helpers ──────────────────────────────────────────────────
+
+tcp_layer::tcb* tcp_layer::lookup(const connection_handle handle) noexcept
+{
+    if (!handle.valid() || handle.index >= m_tcbs.size())
+    {
+        return nullptr;
+    }
+    tcb& conn = m_tcbs[handle.index];
+    if (conn.state == tcp_state::closed || conn.generation != handle.generation)
+    {
+        return nullptr;
+    }
+    return &conn;
+}
+
+const tcp_layer::tcb* tcp_layer::lookup(const connection_handle handle) const noexcept
+{
+    if (!handle.valid() || handle.index >= m_tcbs.size())
+    {
+        return nullptr;
+    }
+    const tcb& conn = m_tcbs[handle.index];
+    if (conn.state == tcp_state::closed || conn.generation != handle.generation)
+    {
+        return nullptr;
+    }
+    return &conn;
+}
+
+tcp_layer::tcb* tcp_layer::allocate_tcb(uint16_t& out_index) noexcept
+{
+    for (uint16_t i = 0U; i < static_cast<uint16_t>(m_tcbs.size()); ++i)
+    {
+        if (m_tcbs[i].state == tcp_state::closed)
+        {
+            out_index = i;
+            return &m_tcbs[i];
+        }
+    }
+    return nullptr;
+}
+
+tcp_layer::tcb* tcp_layer::find_matching_tcb(const ipv4::header& ip_hdr,
+                                             const header& tcp_hdr) noexcept
+{
+    tcb* listener = nullptr;
+    for (tcb& conn : m_tcbs)
+    {
+        if (conn.state == tcp_state::closed)
+        {
+            continue;
+        }
+        if (conn.state == tcp_state::listen)
+        {
+            if (conn.local_port == tcp_hdr.dst_port)
+            {
+                listener = &conn;
+            }
+            continue;
+        }
+        if (conn.local_port == tcp_hdr.dst_port && conn.remote_port == tcp_hdr.src_port &&
+            conn.remote_ip == ip_hdr.src)
+        {
+            return &conn;
+        }
+    }
+    return listener;
+}
+
+uint16_t tcp_layer::allocate_ephemeral_port() noexcept
+{
+    uint16_t candidate = m_next_ephemeral;
+    if (m_entropy != nullptr)
+    {
+        uint32_t rnd = 0U;
+        if (m_entropy->next_u32(rnd) == core::error::ok)
+        {
+            candidate = static_cast<uint16_t>(k_ephemeral_min + (rnd % k_ephemeral_span));
+        }
+        else
+        {
+            ++m_stats.entropy_failures;
+        }
+    }
+    m_next_ephemeral =
+        (candidate == k_ephemeral_max) ? k_ephemeral_min : static_cast<uint16_t>(candidate + 1U);
+    return candidate;
+}
+
+uint32_t tcp_layer::generate_isn() noexcept
+{
+    if (m_entropy != nullptr)
+    {
+        uint32_t rnd = 0U;
+        if (m_entropy->next_u32(rnd) == core::error::ok)
+        {
+            return rnd;
+        }
+        ++m_stats.entropy_failures;
+    }
+    m_isn_counter += 64000U + static_cast<uint32_t>(m_clock.now_ms() & 0xFFFFU);
+    return m_isn_counter;
+}
+
+uint16_t tcp_layer::local_mss_for(const netif::network_interface& nif) const noexcept
+{
+    const size_t mtu = std::min<size_t>(nif.mtu(), eth::k_max_payload_size);
+    const size_t overhead = ipv4::k_min_header_size + k_min_header_size;
+    if (mtu <= overhead)
+    {
+        return k_default_mss;
+    }
+    return static_cast<uint16_t>(mtu - overhead);
+}
+
+core::error tcp_layer::send_segment(netif::network_interface& nif, const tcb& conn,
+                                    const uint32_t seq, const uint32_t ack, const uint8_t flags,
+                                    const std::span<const uint8_t> payload,
+                                    const tcp_options& opts) noexcept
+{
+    const size_t tcp_hdr_len = k_min_header_size + encoded_options_size(opts);
+    core::result<core::packet_lease> lease =
+        core::acquire_packet(nif.allocator(), k_base_headroom + tcp_hdr_len);
+    if (!lease)
+    {
+        ++m_stats.tx_errors;
+        return lease.err();
+    }
+
+    if (!payload.empty())
+    {
+        core::result<std::span<uint8_t>> dst = lease.value()->append(payload.size());
+        if (!dst)
+        {
+            ++m_stats.tx_errors;
+            return dst.err();
+        }
+        std::copy(payload.begin(), payload.end(), dst.value().begin());
+    }
+
+    const core::result<std::span<uint8_t>> hdr_span = lease.value()->prepend(tcp_hdr_len);
+    if (!hdr_span)
+    {
+        ++m_stats.tx_errors;
+        return hdr_span.err();
+    }
+
+    header hdr{};
+    hdr.src_port = conn.local_port;
+    hdr.dst_port = conn.remote_port;
+    hdr.seq_num = seq;
+    hdr.ack_num = ack;
+    hdr.flags = flags;
+    hdr.window = k_rx_window_size;
+    hdr.options = opts;
+
+    const ipv4_endpoints ep{nif.ipv4().address, conn.remote_ip};
+    const core::result<size_t> wrote = write_segment_header(hdr, ep, lease.value()->data());
+    if (!wrote)
+    {
+        ++m_stats.tx_errors;
+        return wrote.err();
+    }
+
+    const ipv4::tx_params ip_tx{conn.remote_ip, ipv4::protocol::tcp};
+    const core::error tx_err = m_ipv4.transmit(nif, ip_tx, std::move(lease.value()));
+    if (tx_err != core::error::ok)
+    {
+        ++m_stats.tx_errors;
+        return tx_err;
+    }
+
+    ++m_stats.tx_segments;
+    return core::error::ok;
+}
+
+core::error tcp_layer::send_rst(netif::network_interface& nif, const netif::ipv4_address remote_ip,
+                                const uint16_t local_port, const uint16_t remote_port,
+                                const uint32_t seq, const uint32_t ack, const bool has_ack) noexcept
+{
+    tcb dummy{};
+    dummy.local_port = local_port;
+    dummy.remote_port = remote_port;
+    dummy.remote_ip = remote_ip;
+    const uint8_t flags = has_ack ? static_cast<uint8_t>(k_flag_rst | k_flag_ack) : k_flag_rst;
+    const core::error err = send_segment(nif, dummy, seq, ack, flags, {}, {});
+    if (err == core::error::ok)
+    {
+        ++m_stats.tx_resets;
+    }
+    return err;
+}
+
+core::error tcp_layer::flush_tx(netif::network_interface& nif, tcb& conn,
+                                const core::timestamp_ms now_ms) noexcept
+{
+    if (conn.state != tcp_state::established && conn.state != tcp_state::close_wait &&
+        conn.state != tcp_state::fin_wait_1 && conn.state != tcp_state::last_ack)
+    {
+        return core::error::ok;
+    }
+
+    while (true)
+    {
+        const uint32_t flight = static_cast<uint32_t>(conn.snd_nxt - conn.snd_una);
+        const uint32_t eff_wnd = std::min(conn.cc.cwnd(), conn.snd_wnd);
+        const size_t unsent_data = (conn.tx_len > flight) ? (conn.tx_len - flight) : 0U;
+
+        if (unsent_data > 0U && flight < eff_wnd)
+        {
+            const size_t avail_wnd = static_cast<size_t>(eff_wnd - flight);
+            const size_t seg_bytes =
+                std::min({unsent_data, avail_wnd, static_cast<size_t>(conn.peer_mss)});
+
+            std::array<uint8_t, eth::k_max_payload_size> chunk{};
+            for (size_t i = 0U; i < seg_bytes; ++i)
+            {
+                chunk[i] = conn.tx_buf[(conn.tx_head + flight + i) % k_tx_buffer_size];
+            }
+
+            const bool attach_fin = conn.fin_queued && !conn.fin_sent && (seg_bytes == unsent_data);
+            const uint8_t flags = attach_fin
+                                      ? static_cast<uint8_t>(k_flag_ack | k_flag_psh | k_flag_fin)
+                                      : static_cast<uint8_t>(k_flag_ack | k_flag_psh);
+
+            const uint32_t seq = conn.snd_nxt;
+            const core::error tx_err =
+                send_segment(nif, conn, seq, conn.rcv_nxt, flags,
+                             std::span<const uint8_t>(chunk).first(seg_bytes), {});
+            if (tx_err != core::error::ok)
+            {
+                return tx_err;
+            }
+
+            conn.snd_nxt += static_cast<uint32_t>(seg_bytes) + (attach_fin ? 1U : 0U);
+            if (attach_fin)
+            {
+                conn.fin_sent = true;
+            }
+            if (!conn.rto_armed)
+            {
+                conn.rto_armed = true;
+                conn.rto_deadline_ms = now_ms + static_cast<core::timestamp_ms>(conn.rtt.rto_ms());
+            }
+            if (!conn.rtt_timing)
+            {
+                conn.rtt_timing = true;
+                conn.rtt_seq = conn.snd_nxt;
+                conn.rtt_sent_ms = now_ms;
+                conn.seg_retransmitted = false;
+            }
+            continue;
+        }
+
+        // Send standalone FIN when all buffered data has been transmitted.
+        if (unsent_data == 0U && conn.fin_queued && !conn.fin_sent)
+        {
+            const uint32_t seq = conn.snd_nxt;
+            const core::error tx_err =
+                send_segment(nif, conn, seq, conn.rcv_nxt,
+                             static_cast<uint8_t>(k_flag_fin | k_flag_ack), {}, {});
+            if (tx_err != core::error::ok)
+            {
+                return tx_err;
+            }
+            ++conn.snd_nxt;
+            conn.fin_sent = true;
+            if (!conn.rto_armed)
+            {
+                conn.rto_armed = true;
+                conn.rto_deadline_ms = now_ms + static_cast<core::timestamp_ms>(conn.rtt.rto_ms());
+            }
+        }
+
+        // Zero-window persist timer: arm RTO so service() probes if peer window stays 0.
+        if (unsent_data > 0U && conn.snd_wnd == 0U && !conn.rto_armed)
+        {
+            conn.rto_armed = true;
+            conn.rto_deadline_ms = now_ms + static_cast<core::timestamp_ms>(conn.rtt.rto_ms());
+        }
+        break;
+    }
+
+    return core::error::ok;
+}
+
+core::error tcp_layer::retransmit_oldest(netif::network_interface& nif, tcb& conn,
+                                         const core::timestamp_ms now_ms) noexcept
+{
+    conn.rto_armed = true;
+    conn.rto_deadline_ms = now_ms + static_cast<core::timestamp_ms>(conn.rtt.rto_ms());
+
+    if (conn.state == tcp_state::syn_sent)
+    {
+        tcp_options opts{};
+        opts.has_mss = true;
+        opts.mss = local_mss_for(nif);
+        const core::error err = send_segment(nif, conn, conn.snd_una, 0U, k_flag_syn, {}, opts);
+        if (err == core::error::ok)
+        {
+            ++m_stats.tx_retransmits;
+        }
+        return err;
+    }
+
+    if (conn.state == tcp_state::syn_received)
+    {
+        tcp_options opts{};
+        opts.has_mss = true;
+        opts.mss = local_mss_for(nif);
+        const core::error err =
+            send_segment(nif, conn, conn.snd_una, conn.rcv_nxt,
+                         static_cast<uint8_t>(k_flag_syn | k_flag_ack), {}, opts);
+        if (err == core::error::ok)
+        {
+            ++m_stats.tx_retransmits;
+        }
+        return err;
+    }
+
+    if (conn.tx_len > 0U)
+    {
+        const uint32_t flight = static_cast<uint32_t>(conn.snd_nxt - conn.snd_una);
+        // Zero-window persist probe sends 1 byte when flight == 0 and snd_wnd == 0.
+        const size_t seg_bytes = (flight == 0U && conn.snd_wnd == 0U)
+                                     ? 1U
+                                     : std::min({conn.tx_len, static_cast<size_t>(conn.peer_mss)});
+
+        std::array<uint8_t, eth::k_max_payload_size> chunk{};
+        for (size_t i = 0U; i < seg_bytes; ++i)
+        {
+            chunk[i] = conn.tx_buf[(conn.tx_head + i) % k_tx_buffer_size];
+        }
+
+        const core::error err = send_segment(nif, conn, conn.snd_una, conn.rcv_nxt,
+                                             static_cast<uint8_t>(k_flag_ack | k_flag_psh),
+                                             std::span<const uint8_t>(chunk).first(seg_bytes), {});
+        if (err == core::error::ok)
+        {
+            if (flight == 0U)
+            {
+                conn.snd_nxt += static_cast<uint32_t>(seg_bytes);
+            }
+            ++m_stats.tx_retransmits;
+        }
+        return err;
+    }
+
+    if (conn.fin_sent)
+    {
+        const core::error err = send_segment(nif, conn, conn.snd_una, conn.rcv_nxt,
+                                             static_cast<uint8_t>(k_flag_fin | k_flag_ack), {}, {});
+        if (err == core::error::ok)
+        {
+            ++m_stats.tx_retransmits;
+        }
+        return err;
+    }
+
+    return core::error::ok;
+}
+
+void tcp_layer::advance_tx_ring(tcb& conn, const size_t acked_data) noexcept
+{
+    conn.tx_head = (conn.tx_head + acked_data) % k_tx_buffer_size;
+    conn.tx_len -= acked_data;
+}
+
+void tcp_layer::reset_tcb(tcb& conn) noexcept
+{
+    const uint16_t next_gen = static_cast<uint16_t>(conn.generation + 1U);
+    conn = tcb{};
+    conn.generation = (next_gen == 0U) ? 1U : next_gen;
+}
+
+} // namespace charon::tcp
