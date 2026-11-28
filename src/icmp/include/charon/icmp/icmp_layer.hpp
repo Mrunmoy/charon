@@ -55,6 +55,7 @@ struct icmp_stats
     uint32_t rx_echo_replies{0};       ///< Valid Echo Replies received.
     uint32_t rx_errors{0};             ///< ICMP error messages received (unreachable/time/param).
     uint32_t rx_deprecated_ignored{0}; ///< Deprecated types silently ignored (RFC 6633 / 6918).
+    uint32_t rx_unknown_ignored{0};    ///< Unknown/unhandled types silently discarded (RFC 1122).
     uint32_t rx_bad_checksum{0};       ///< Messages dropped for invalid checksum.
     uint32_t rx_malformed{0};          ///< Messages dropped for invalid length or code.
     uint32_t tx_echo_requests{0};      ///< Echo Requests transmitted.
@@ -106,8 +107,8 @@ public:
     /// @param ip_hdr Decoded IPv4 header.
     /// @param payload Owned packet buffer positioned at the ICMPv4 message.
     /// @return @ref core::error::ok on handled/ignored messages, or a validation/TX error.
-    /// @note Silently ignores broadcast/multicast Echo Requests (RFC 1122 Section 3.2.2.6) and
-    ///       deprecated ICMPv4 types such as Source Quench (RFC 6633, RFC 6918).
+    /// @note Silently ignores broadcast/multicast Echo Requests (RFC 1122 Section 3.2.2.6),
+    ///       deprecated types (RFC 6633 / RFC 6918), and unknown types (RFC 1122 Section 3.2.2).
     [[nodiscard]] core::error on_ipv4_payload(netif::network_interface& nif,
                                               const ipv4::header& ip_hdr,
                                               core::packet_lease payload) noexcept override;
@@ -115,9 +116,11 @@ public:
 private:
     // ── helpers ──────────────────────────────────────────────
 
-    [[nodiscard]] core::error send_echo_reply(netif::network_interface& nif,
-                                              netif::ipv4_address dst, const header& req_hdr,
-                                              std::span<const uint8_t> echo_data) noexcept;
+    /// @brief Lease a TX buffer, copy @p echo_data before the caller's lease is released, write
+    ///        @p msg_hdr with checksum, and hand off to @ref ipv4::ipv4_layer.
+    [[nodiscard]] core::error transmit_echo(netif::network_interface& nif, netif::ipv4_address dst,
+                                            const header& msg_hdr,
+                                            std::span<const uint8_t> echo_data) noexcept;
 
     ipv4::ipv4_layer& m_ipv4;
     echo_reply_observer* m_reply_observer{nullptr};

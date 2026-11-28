@@ -22,13 +22,17 @@ inline constexpr size_t k_header_size = 8U;
 /// @brief Standard ICMPv4 message types (RFC 792, RFC 6633, RFC 6918).
 enum class message_type : uint8_t
 {
-    echo_reply = 0U,         ///< Echo Reply (RFC 792).
-    dest_unreachable = 3U,   ///< Destination Unreachable (RFC 792).
-    source_quench = 4U,      ///< Source Quench — deprecated, MUST ignore (RFC 6633).
-    redirect = 5U,           ///< Redirect (RFC 792).
-    echo_request = 8U,       ///< Echo Request (RFC 792).
-    time_exceeded = 11U,     ///< Time Exceeded (RFC 792).
-    parameter_problem = 12U, ///< Parameter Problem (RFC 792).
+    echo_reply = 0U,            ///< Echo Reply (RFC 792).
+    dest_unreachable = 3U,      ///< Destination Unreachable (RFC 792).
+    source_quench = 4U,         ///< Source Quench — deprecated, MUST ignore (RFC 6633).
+    redirect = 5U,              ///< Redirect (RFC 792).
+    echo_request = 8U,          ///< Echo Request (RFC 792).
+    time_exceeded = 11U,        ///< Time Exceeded (RFC 792).
+    parameter_problem = 12U,    ///< Parameter Problem (RFC 792).
+    info_request = 15U,         ///< Information Request — deprecated (RFC 6918).
+    info_reply = 16U,           ///< Information Reply — deprecated (RFC 6918).
+    address_mask_request = 17U, ///< Address Mask Request — deprecated (RFC 6918).
+    address_mask_reply = 18U,   ///< Address Mask Reply — deprecated (RFC 6918).
 };
 
 /// @brief Decoded 8-byte ICMPv4 header.

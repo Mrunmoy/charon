@@ -20,24 +20,18 @@ inline constexpr size_t k_tx_headroom = eth::k_header_size + ipv4::k_min_header_
 
 [[nodiscard]] constexpr bool is_deprecated_type(const uint8_t type) noexcept
 {
-    // RFC 6633 (Source Quench = 4) and RFC 6918 (Info Req/Rep = 15/16, Addr Mask = 17/18).
-    return type == static_cast<uint8_t>(message_type::source_quench) || type == 15U ||
-           type == 16U || type == 17U || type == 18U;
+    return type == static_cast<uint8_t>(message_type::source_quench) ||
+           type == static_cast<uint8_t>(message_type::info_request) ||
+           type == static_cast<uint8_t>(message_type::info_reply) ||
+           type == static_cast<uint8_t>(message_type::address_mask_request) ||
+           type == static_cast<uint8_t>(message_type::address_mask_reply);
 }
 
 [[nodiscard]] constexpr bool is_broadcast_or_multicast(const netif::ipv4_address dst,
                                                        const netif::ipv4_config& cfg) noexcept
 {
-    if (dst.is_limited_broadcast() || dst.is_multicast())
-    {
-        return true;
-    }
-    if (!cfg.address.is_unspecified() && !cfg.netmask.is_unspecified() &&
-        (~cfg.netmask.value) > 1U && dst == cfg.address.subnet_broadcast(cfg.netmask))
-    {
-        return true;
-    }
-    return false;
+    return dst.is_limited_broadcast() || dst.is_multicast() ||
+           dst.is_directed_broadcast(cfg.address, cfg.netmask);
 }
 
 } // namespace
@@ -69,47 +63,15 @@ core::error icmp_layer::send_echo_request(netif::network_interface& nif,
                                           const echo_request_params& params,
                                           const std::span<const uint8_t> payload) noexcept
 {
-    core::result<core::packet_lease> lease = core::acquire_packet(nif.allocator(), k_tx_headroom);
-    if (!lease)
-    {
-        ++m_stats.tx_errors;
-        return lease.err();
-    }
-
-    core::result<std::span<uint8_t>> hdr_space = lease.value()->append(k_header_size);
-    if (!hdr_space)
-    {
-        ++m_stats.tx_errors;
-        return hdr_space.err();
-    }
-
-    const core::error body_err = lease.value()->append_bytes(payload);
-    if (body_err != core::error::ok)
-    {
-        ++m_stats.tx_errors;
-        return body_err;
-    }
-
     const header req{
         static_cast<uint8_t>(message_type::echo_request), 0U, 0U, params.id, params.seq,
     };
-    const core::error write_err = write_message_header(req, lease.value()->data());
-    if (write_err != core::error::ok)
+    const core::error err = transmit_echo(nif, params.dst, req, payload);
+    if (err == core::error::ok)
     {
-        ++m_stats.tx_errors;
-        return write_err;
+        ++m_stats.tx_echo_requests;
     }
-
-    const ipv4::tx_params ip_tx{params.dst, ipv4::protocol::icmp};
-    const core::error tx_err = m_ipv4.transmit(nif, ip_tx, std::move(lease.value()));
-    if (tx_err != core::error::ok)
-    {
-        ++m_stats.tx_errors;
-        return tx_err;
-    }
-
-    ++m_stats.tx_echo_requests;
-    return core::error::ok;
+    return err;
 }
 
 // ── protocol_handler interface ───────────────────────────────
@@ -160,8 +122,16 @@ core::error icmp_layer::on_ipv4_payload(netif::network_interface& nif, const ipv
             return core::error::ok;
         }
 
+        const header reply{
+            static_cast<uint8_t>(message_type::echo_reply), 0U, 0U, hdr.id, hdr.seq,
+        };
         const std::span<const uint8_t> echo_data = payload->data().subspan(k_header_size);
-        return send_echo_reply(nif, ip_hdr.src, hdr, echo_data);
+        const core::error tx_err = transmit_echo(nif, ip_hdr.src, reply, echo_data);
+        if (tx_err == core::error::ok)
+        {
+            ++m_stats.tx_echo_replies;
+        }
+        return tx_err;
     }
 
     if (hdr.type == static_cast<uint8_t>(message_type::echo_reply))
@@ -189,14 +159,16 @@ core::error icmp_layer::on_ipv4_payload(netif::network_interface& nif, const ipv
         return core::error::ok;
     }
 
-    return core::error::unsupported_protocol;
+    // RFC 1122 Section 3.2.2: unknown ICMP message types MUST be silently discarded.
+    ++m_stats.rx_unknown_ignored;
+    return core::error::ok;
 }
 
 // ── helpers ──────────────────────────────────────────────────
 
-core::error icmp_layer::send_echo_reply(netif::network_interface& nif,
-                                        const netif::ipv4_address dst, const header& req_hdr,
-                                        const std::span<const uint8_t> echo_data) noexcept
+core::error icmp_layer::transmit_echo(netif::network_interface& nif, const netif::ipv4_address dst,
+                                      const header& msg_hdr,
+                                      const std::span<const uint8_t> echo_data) noexcept
 {
     core::result<core::packet_lease> lease = core::acquire_packet(nif.allocator(), k_tx_headroom);
     if (!lease)
@@ -219,10 +191,7 @@ core::error icmp_layer::send_echo_reply(netif::network_interface& nif,
         return body_err;
     }
 
-    const header reply{
-        static_cast<uint8_t>(message_type::echo_reply), 0U, 0U, req_hdr.id, req_hdr.seq,
-    };
-    const core::error write_err = write_message_header(reply, lease.value()->data());
+    const core::error write_err = write_message_header(msg_hdr, lease.value()->data());
     if (write_err != core::error::ok)
     {
         ++m_stats.tx_errors;
@@ -237,7 +206,6 @@ core::error icmp_layer::send_echo_reply(netif::network_interface& nif,
         return tx_err;
     }
 
-    ++m_stats.tx_echo_replies;
     return core::error::ok;
 }
 

@@ -42,6 +42,8 @@ int main(const int argc, char* const* const argv)
     const charon::core::error cfg_err = nif.set_ipv4_config(cfg);
     if (cfg_err != charon::core::error::ok)
     {
+        std::fprintf(stderr, "Failed to configure IPv4: %s\n",
+                     charon::core::to_string(cfg_err).data());
         return 1;
     }
 
@@ -50,10 +52,13 @@ int main(const int argc, char* const* const argv)
     charon::ipv4::ipv4_layer ipv4({eth, arp});
     charon::icmp::icmp_layer icmp(ipv4);
 
-    if (eth.register_handler(charon::eth::ethertype::arp, arp) != charon::core::error::ok ||
-        eth.register_handler(charon::eth::ethertype::ipv4, ipv4) != charon::core::error::ok ||
-        ipv4.register_handler(charon::ipv4::protocol::icmp, icmp) != charon::core::error::ok)
+    const charon::core::error reg_arp = eth.register_handler(charon::eth::ethertype::arp, arp);
+    const charon::core::error reg_ip = eth.register_handler(charon::eth::ethertype::ipv4, ipv4);
+    const charon::core::error reg_icmp = ipv4.register_handler(charon::ipv4::protocol::icmp, icmp);
+    if (reg_arp != charon::core::error::ok || reg_ip != charon::core::error::ok ||
+        reg_icmp != charon::core::error::ok)
     {
+        std::fprintf(stderr, "Failed to register protocol handlers\n");
         return 1;
     }
 
@@ -82,6 +87,15 @@ int main(const int argc, char* const* const argv)
             if (bus.dispatch() == 0U)
             {
                 ::usleep(1000U);
+            }
+        }
+        else
+        {
+            std::fprintf(stderr, "poll_rx error: %s\n", charon::core::to_string(rx.err()).data());
+            if (rx.err() == charon::core::error::io_error ||
+                rx.err() == charon::core::error::link_down)
+            {
+                return 1;
             }
         }
     }

@@ -9,6 +9,6 @@
 - **Last Updated:** 2026-11-29
 
 ## Exact Next Actions
-1. Merge PR #5 (`feat/m2-icmp`) after CI + on-demand Claude review pass.
+1. Merge PR #5 (`feat/m2-icmp`) after CI and review pass.
 2. Start **Milestone 3 — UDP** (`feat/m3-udp`): RFC 768 header codec, IPv4 pseudo-header checksum, static endpoint table, async observer API, virtual-wire UDP echo integration tests.
 3. Proceed to **Milestone 4** (`feat/m4-acd`, `feat/m4-dhcp`, `feat/m4-dns`) and **Milestone 5** (`feat/m5-tcp`).

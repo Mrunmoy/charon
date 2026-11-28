@@ -244,4 +244,102 @@ TEST(icmp_layer, ignores_source_quench_and_broadcast_echo_requests)
     EXPECT_EQ(icmp.on_ipv4_payload(nif, ip_hdr, std::move(bad_code.value())),
               charon::core::error::malformed_packet);
     EXPECT_EQ(icmp.stats().rx_malformed, 1U);
+
+    // Subnet-directed broadcast, multicast dst, and 0.0.0.0 src Echo Requests receive no reply.
+    const std::array<std::pair<charon::netif::ipv4_address, charon::netif::ipv4_address>, 3>
+        suppressed_pairs = {{
+            {peer_ip, charon::netif::ipv4_address::from_octets(10U, 0U, 0U, 255U)},
+            {peer_ip, charon::netif::ipv4_address::from_octets(224U, 0U, 0U, 1U)},
+            {charon::netif::ipv4_address::any(), ip_a},
+        }};
+    for (const std::pair<charon::netif::ipv4_address, charon::netif::ipv4_address>& pair :
+         suppressed_pairs)
+    {
+        charon::ipv4::header hdr = ip_hdr;
+        hdr.src = pair.first;
+        hdr.dst = pair.second;
+        charon::core::result<charon::core::packet_lease> pkt = pool.acquire(0U);
+        ASSERT_TRUE(pkt.has_value());
+        charon::core::result<std::span<uint8_t>> span = pkt.value()->append(8U);
+        ASSERT_TRUE(span.has_value());
+        ASSERT_EQ(charon::icmp::write_message_header(eq_hdr, span.value()),
+                  charon::core::error::ok);
+        EXPECT_EQ(icmp.on_ipv4_payload(nif, hdr, std::move(pkt.value())), charon::core::error::ok);
+    }
+    EXPECT_EQ(icmp.stats().rx_echo_requests, 4U);
+    EXPECT_EQ(icmp.stats().tx_echo_replies, 0U);
+    EXPECT_EQ(drv.tx_pending(), 0U);
+
+    // Non-zero code on Echo Reply is rejected as malformed_packet.
+    charon::core::result<charon::core::packet_lease> bad_rep = pool.acquire(0U);
+    ASSERT_TRUE(bad_rep.has_value());
+    charon::core::result<std::span<uint8_t>> br_span = bad_rep.value()->append(8U);
+    ASSERT_TRUE(br_span.has_value());
+    const charon::icmp::header br_hdr{static_cast<uint8_t>(charon::icmp::message_type::echo_reply),
+                                      2U, 0U, 1U, 1U};
+    ASSERT_EQ(charon::icmp::write_message_header(br_hdr, br_span.value()), charon::core::error::ok);
+    EXPECT_EQ(icmp.on_ipv4_payload(nif, ip_hdr, std::move(bad_rep.value())),
+              charon::core::error::malformed_packet);
+    EXPECT_EQ(icmp.stats().rx_malformed, 2U);
+
+    // Error messages (dest_unreachable, time_exceeded, parameter_problem) increment rx_errors.
+    const std::array<charon::icmp::message_type, 3> err_types = {
+        charon::icmp::message_type::dest_unreachable,
+        charon::icmp::message_type::time_exceeded,
+        charon::icmp::message_type::parameter_problem,
+    };
+    for (const charon::icmp::message_type type : err_types)
+    {
+        charon::core::result<charon::core::packet_lease> pkt = pool.acquire(0U);
+        ASSERT_TRUE(pkt.has_value());
+        charon::core::result<std::span<uint8_t>> span = pkt.value()->append(8U);
+        ASSERT_TRUE(span.has_value());
+        const charon::icmp::header hdr{static_cast<uint8_t>(type), 0U, 0U, 0U, 0U};
+        ASSERT_EQ(charon::icmp::write_message_header(hdr, span.value()), charon::core::error::ok);
+        EXPECT_EQ(icmp.on_ipv4_payload(nif, ip_hdr, std::move(pkt.value())),
+                  charon::core::error::ok);
+    }
+    EXPECT_EQ(icmp.stats().rx_errors, 3U);
+
+    // RFC 6918 deprecated query/reply types (15..18) are silently ignored.
+    const std::array<charon::icmp::message_type, 4> deprecated_types = {
+        charon::icmp::message_type::info_request,
+        charon::icmp::message_type::info_reply,
+        charon::icmp::message_type::address_mask_request,
+        charon::icmp::message_type::address_mask_reply,
+    };
+    for (const charon::icmp::message_type type : deprecated_types)
+    {
+        charon::core::result<charon::core::packet_lease> pkt = pool.acquire(0U);
+        ASSERT_TRUE(pkt.has_value());
+        charon::core::result<std::span<uint8_t>> span = pkt.value()->append(8U);
+        ASSERT_TRUE(span.has_value());
+        const charon::icmp::header hdr{static_cast<uint8_t>(type), 0U, 0U, 0U, 0U};
+        ASSERT_EQ(charon::icmp::write_message_header(hdr, span.value()), charon::core::error::ok);
+        EXPECT_EQ(icmp.on_ipv4_payload(nif, ip_hdr, std::move(pkt.value())),
+                  charon::core::error::ok);
+    }
+    EXPECT_EQ(icmp.stats().rx_deprecated_ignored, 5U);
+
+    // RFC 1122 Section 3.2.2: Unknown ICMP types are silently ignored with error::ok.
+    charon::core::result<charon::core::packet_lease> unk = pool.acquire(0U);
+    ASSERT_TRUE(unk.has_value());
+    charon::core::result<std::span<uint8_t>> unk_span = unk.value()->append(8U);
+    ASSERT_TRUE(unk_span.has_value());
+    const charon::icmp::header unk_hdr{200U, 0U, 0U, 0U, 0U};
+    ASSERT_EQ(charon::icmp::write_message_header(unk_hdr, unk_span.value()),
+              charon::core::error::ok);
+    EXPECT_EQ(icmp.on_ipv4_payload(nif, ip_hdr, std::move(unk.value())), charon::core::error::ok);
+    EXPECT_EQ(icmp.stats().rx_unknown_ignored, 1U);
+
+    // TX pool exhaustion increments tx_errors and propagates error::no_buffer.
+    std::array<charon::core::packet_lease, 4> held{};
+    for (charon::core::packet_lease& lease : held)
+    {
+        charon::core::result<charon::core::packet_lease> got = pool.acquire(0U);
+        ASSERT_TRUE(got.has_value());
+        lease = std::move(got.value());
+    }
+    EXPECT_EQ(icmp.send_echo_request(nif, {peer_ip, 1U, 1U}, {}), charon::core::error::no_buffer);
+    EXPECT_EQ(icmp.stats().tx_errors, 1U);
 }
