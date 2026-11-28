@@ -1,0 +1,32 @@
+# Charon RFC Requirements Traceability Matrix
+
+Normative keywords follow RFC 2119 and RFC 8174 (`MUST`, `MUST NOT`, `SHOULD`, `SHOULD NOT`, `MAY`).
+
+## Compliance Status Legend
+- **Implemented & Tested:** Code implemented and verified by automated tests.
+- **Implemented (Untested):** Code exists, verification pending.
+- **Partially Implemented:** Subset implemented; gap documented.
+- **Not Implemented:** Planned for an upcoming milestone.
+- **Not Applicable:** Does not apply to embedded host profile.
+- **Blocked:** Normative dependency unavailable (e.g., restricted IEEE text).
+- **Deferred:** Optional capability intentionally deferred.
+
+## Traceability Matrix
+
+| Requirement ID | RFC | Section | Level | Requirement | Implementation | Test | Status |
+|---|---|---|---|---|---|---|---|
+| `CKSUM-001` | RFC 1071 | 1, 4 | MUST | Compute 16-bit one's complement of the one's complement sum of 16-bit words (network byte order) | `src/core/checksum.cpp` | `src/core/tests/test_core.cpp` (`core_checksum.*`) | Implemented & Tested |
+| `CKSUM-002` | RFC 1071 | 1 | MUST | Handle odd-length payloads by zero-padding the trailing octet during accumulation | `src/core/checksum.cpp` | `src/core/tests/test_core.cpp` (`core_checksum.odd_length_buffer`) | Implemented & Tested |
+| `ETH-001` | RFC 894 | 2 | MUST | Encapsulate IPv4 datagrams in Ethernet II frames with EtherType `0x0800` and max payload 1500 octets | Pending (`src/eth/`) | Pending (`test_eth.cpp`) | Not Implemented |
+| `ARP-001` | RFC 826 | Packet Reception | MUST | Validate hardware type Ethernet (`1`), protocol type IPv4 (`0x0800`), hlen `6`, plen `4` | Pending (`src/arp/`) | Pending (`test_arp.cpp`) | Not Implemented |
+| `ARP-002` | RFC 826 | Packet Reception | MUST | Reply to ARP requests targeting a local interface IPv4 address | Pending (`src/arp/`) | Pending (`test_arp.cpp`) | Not Implemented |
+| `IP4-001` | RFC 791 | 3.1 | MUST | Validate IPv4 version (`4`), IHL (`>= 5`), total length (`>= IHL*4` and `<= frame`), and header checksum | Pending (`src/ipv4/`) | Pending (`test_ipv4.cpp`) | Not Implemented |
+| `IP4-002` | RFC 1122 | 3.2.1.2 | MUST | Silently discard IPv4 datagrams with invalid header checksum | Pending (`src/ipv4/`) | Pending (`test_ipv4.cpp`) | Not Implemented |
+| `ICMP4-001` | RFC 792 | Echo | MUST | Reply to valid ICMP Echo Request with Echo Reply preserving identifier, sequence, and payload | Pending (`src/icmp/`) | Pending (`test_icmp.cpp`) | Not Implemented |
+| `ICMP4-002` | RFC 6633 | 3 | MUST NOT | Do not send ICMP Source Quench messages and silently ignore received ones | Pending (`src/icmp/`) | Pending (`test_icmp.cpp`) | Not Implemented |
+| `UDP-001` | RFC 768 | Format | MUST | Validate UDP length (`>= 8` and `<= IP payload`) and non-zero checksum over IPv4 pseudo-header | Pending (`src/udp/`) | Pending (`test_udp.cpp`) | Not Implemented |
+| `TCP-001` | RFC 9293 | 3.3.2 | MUST | Implement full TCP state machine transitions and 32-bit modulo-2^32 sequence arithmetic | Pending (`src/tcp/`) | Pending (`test_tcp.cpp`) | Not Implemented |
+| `TCP-002` | RFC 6298 | 2 | MUST | Compute SRTT, RTTVAR, and RTO per Jacobson/Karels with Karn's algorithm | Pending (`src/tcp/`) | Pending (`test_tcp.cpp`) | Not Implemented |
+| `TCP-003` | RFC 5681 | 3 | MUST | Implement Slow Start, Congestion Avoidance, Fast Retransmit, and Fast Recovery | Pending (`src/tcp/`) | Pending (`test_tcp.cpp`) | Not Implemented |
+
+*This matrix is expanded with full section-level requirements at the start of each protocol milestone.*

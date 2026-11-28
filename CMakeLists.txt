@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Mrunmoy <mrunmoy@gmail.com>
+
+cmake_minimum_required(VERSION 3.20)
+
+project(charon
+    VERSION 0.1.0
+    DESCRIPTION "Native modern C++20 embedded networking stack"
+    LANGUAGES CXX
+)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(CHARON_BUILD_TESTS "Build host GoogleTest unit and integration tests" ON)
+option(CHARON_BUILD_EXAMPLES "Build example applications" ON)
+option(CHARON_ENABLE_SANITIZERS "Enable ASan and UBSan on host builds" OFF)
+option(CHARON_ENABLE_LINUX_ADAPTER "Build Linux TAP platform adapter" ON)
+
+set(CHARON_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+
+include(charon)
+
+if(CHARON_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
+    enable_testing()
+    include(GoogleTest)
+
+    find_package(GTest QUIET)
+    if(NOT GTest_FOUND)
+        include(FetchContent)
+        FetchContent_Declare(
+            googletest
+            GIT_REPOSITORY https://github.com/google/googletest.git
+            GIT_TAG v1.14.0
+            GIT_SHALLOW TRUE
+        )
+        set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+        set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+        FetchContent_MakeAvailable(googletest)
+    endif()
+endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/CMakeLists.txt")
+    add_subdirectory(src)
+endif()
+
+if(CHARON_BUILD_EXAMPLES AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/CMakeLists.txt")
+    add_subdirectory(examples)
+endif()
+
+# Static allocation verification target for all compiled charon libraries.
+get_property(_charon_libs GLOBAL PROPERTY CHARON_LIBRARY_TARGETS)
+if(_charon_libs AND NOT CMAKE_CROSSCOMPILING)
+    set(_lib_files "")
+    foreach(_lib IN LISTS _charon_libs)
+        list(APPEND _lib_files "$<TARGET_FILE:${_lib}>")
+    endforeach()
+
+    add_custom_target(charon_verify_no_alloc
+        COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_no_alloc.py" ${_lib_files}
+        DEPENDS ${_charon_libs}
+        COMMENT "Verifying zero dynamic allocation symbols in charon static libraries"
+    )
+
+    add_custom_target(charon_report_footprint
+        COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/report_footprint.py" ${_lib_files}
+        DEPENDS ${_charon_libs}
+        COMMENT "Reporting static code and RAM footprint for charon libraries"
+    )
+
+    if(CHARON_BUILD_TESTS)
+        add_test(
+            NAME charon_no_dynamic_allocation
+            COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/check_no_alloc.py" ${_lib_files}
+        )
+    endif()
+endif()
