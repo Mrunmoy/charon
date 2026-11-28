@@ -79,12 +79,22 @@ public:
         const uint16_t send_id = spoof_bad_id ? static_cast<uint16_t>(id ^ 0xFFFFU) : id;
         charon::core::store_be16(std::span<uint8_t>(resp).subspan<0U, 2U>(), send_id);
 
-        const bool is_known = charon::dns::names_equal_ci(host, "example.com");
-        const uint16_t flags = is_known ? 0x8180U : 0x8183U; // QR=1, RD=1, RA=1, NOERROR / NXDOMAIN
+        const uint16_t arcount = charon::core::load_be16(payload.subspan<10U, 2U>());
+        const bool is_known = answer_all || charon::dns::names_equal_ci(host, "example.com");
+        uint16_t flags = is_known ? 0x8180U : 0x8183U;
+        uint16_t ancount = is_known ? 1U : 0U;
+        if (formerr_on_edns && arcount > 0U)
+        {
+            flags = 0x8181U; // FORMERR
+            ancount = 0U;
+        }
+        if (set_tc)
+        {
+            flags |= 0x0200U; // TC=1
+        }
         charon::core::store_be16(std::span<uint8_t>(resp).subspan<2U, 2U>(), flags);
         charon::core::store_be16(std::span<uint8_t>(resp).subspan<4U, 2U>(), 1U); // QDCOUNT
-        charon::core::store_be16(std::span<uint8_t>(resp).subspan<6U, 2U>(),
-                                 is_known ? 1U : 0U); // ANCOUNT
+        charon::core::store_be16(std::span<uint8_t>(resp).subspan<6U, 2U>(), ancount);
 
         // Echo question section verbatim.
         const size_t qsec_len = (qend.value() + 4U) - charon::dns::k_header_size;
@@ -93,7 +103,7 @@ public:
                     resp.begin() + static_cast<std::ptrdiff_t>(charon::dns::k_header_size));
         size_t pos = charon::dns::k_header_size + qsec_len;
 
-        if (is_known)
+        if (ancount > 0U)
         {
             // Compressed pointer to QNAME at offset 12 (0xC00C).
             resp[pos++] = 0xC0U;
@@ -121,6 +131,9 @@ public:
 
     bool silent{false};
     bool spoof_bad_id{false};
+    bool set_tc{false};
+    bool answer_all{false};
+    bool formerr_on_edns{false};
     size_t rx_queries{0};
 
 private:
@@ -478,6 +491,158 @@ TEST(dns_resolver, retries_timeout_anti_spoofing_and_validation)
     EXPECT_EQ(resolver.pending_count(), 0U);
     EXPECT_EQ(rec.count, 1U);
     EXPECT_EQ(rec.last_result.status, charon::core::error::timeout);
+    pump_wire(drv_c, nif_c, eth_c, drv_s, nif_s, eth_s);
+    EXPECT_EQ(pool_c.available(), 8U);
+    EXPECT_EQ(pool_s.available(), 8U);
+}
+
+TEST(dns_packet, rejects_oob_pointers_oversized_names_and_handles_cname_nodata)
+{
+    std::array<char, charon::dns::k_max_name_len> decoded{};
+    size_t dlen = 0U;
+
+    // Out-of-bounds compression pointer and forward pointer rejected.
+    const std::array<uint8_t, 6> oob_ptr = {0xC0U, 0xFFU, 0x00U, 0x00U, 0x00U, 0x00U};
+    EXPECT_EQ(charon::dns::decode_name(oob_ptr, 0U, decoded, dlen).err(),
+              charon::core::error::malformed_packet);
+    const std::array<uint8_t, 6> fwd_ptr = {0xC0U, 0x03U, 0x00U, 0x01U, 'a', 0x00U};
+    EXPECT_EQ(charon::dns::decode_name(fwd_ptr, 0U, decoded, dlen).err(),
+              charon::core::error::malformed_packet);
+
+    // Oversized decoded name (> k_max_name_len) rejected cleanly.
+    std::array<uint8_t, 265> huge_wire{};
+    size_t pos = 0U;
+    for (int i = 0; i < 5; ++i)
+    {
+        huge_wire[pos++] = 51U;
+        for (int j = 0; j < 51; ++j)
+        {
+            huge_wire[pos++] = 'a';
+        }
+    }
+    huge_wire[pos++] = 0U;
+    EXPECT_EQ(
+        charon::dns::decode_name(std::span<const uint8_t>(huge_wire).first(pos), 0U, decoded, dlen)
+            .err(),
+        charon::core::error::malformed_packet);
+
+    // CNAME with no A record (NODATA): parses cleanly with address_count == 0.
+    const std::array<uint8_t, 41> cname_only = {
+        0x56U, 0x78U, 0x81U, 0x80U, 0x00U, 0x01U, 0x00U, 0x01U, 0x00U, 0x00U, 0x00U,
+        0x00U, 3U,    'w',   'w',   'w',   2U,    'e',   'x',   2U,    'c',   'o',
+        0U,    0x00U, 0x01U, 0x00U, 0x01U, 0xC0U, 0x0CU, 0x00U, 0x05U, 0x00U, 0x01U,
+        0x00U, 0x00U, 0x00U, 0x3CU, 0x00U, 0x02U, 0xC0U, 0x10U,
+    };
+    const charon::core::result<charon::dns::parsed_response> nodata =
+        charon::dns::parse_response(cname_only);
+    ASSERT_TRUE(nodata.has_value());
+    EXPECT_EQ(nodata.value().code, charon::dns::rcode::no_error);
+    EXPECT_EQ(nodata.value().address_count, 0U);
+}
+
+TEST(dns_resolver, tc_not_cached_edns_formerr_fallback_cancel_and_lru_eviction)
+{
+    const std::array<uint8_t, 6> mac_c = {0x02U, 0xD1U, 0x00U, 0x00U, 0x00U, 0x05U};
+    const std::array<uint8_t, 6> mac_s = {0x02U, 0xD2U, 0x00U, 0x00U, 0x00U, 0x06U};
+    const charon::netif::ipv4_address ip_c =
+        charon::netif::ipv4_address::from_octets(10U, 12U, 0U, 2U);
+    const charon::netif::ipv4_address ip_s =
+        charon::netif::ipv4_address::from_octets(10U, 12U, 0U, 1U);
+    const charon::netif::ipv4_address mask =
+        charon::netif::ipv4_address::from_octets(255U, 255U, 255U, 0U);
+    const charon::netif::ipv4_address ans_ip =
+        charon::netif::ipv4_address::from_octets(203U, 0U, 113U, 7U);
+
+    charon::pal::mock::mock_clock clk(0U);
+    charon::pal::mock::mock_frame_driver<16U> drv_c(mac_c);
+    charon::pal::mock::mock_frame_driver<16U> drv_s(mac_s);
+    charon::core::packet_pool<1600U, 8U, 64U> pool_c;
+    charon::core::packet_pool<1600U, 8U, 64U> pool_s;
+    charon::core::event_bus<4U, 16U> bus_c;
+    charon::core::event_bus<4U, 16U> bus_s;
+
+    charon::netif::network_interface nif_c(0U, {drv_c, pool_c, bus_c});
+    charon::netif::network_interface nif_s(1U, {drv_s, pool_s, bus_s});
+    ASSERT_EQ(nif_c.set_ipv4_config({ip_c, mask, charon::netif::ipv4_address::any()}),
+              charon::core::error::ok);
+    ASSERT_EQ(nif_s.set_ipv4_config({ip_s, mask, charon::netif::ipv4_address::any()}),
+              charon::core::error::ok);
+
+    charon::eth::ethernet_layer eth_c;
+    charon::eth::ethernet_layer eth_s;
+    charon::arp::arp_layer arp_c({eth_c, bus_c, clk});
+    charon::arp::arp_layer arp_s({eth_s, bus_s, clk});
+    charon::ipv4::ipv4_layer ipv4_c({eth_c, arp_c});
+    charon::ipv4::ipv4_layer ipv4_s({eth_s, arp_s});
+    charon::udp::udp_layer udp_c({ipv4_c, nullptr});
+    charon::udp::udp_layer udp_s({ipv4_s, nullptr});
+
+    ASSERT_EQ(eth_c.register_handler(charon::eth::ethertype::arp, arp_c), charon::core::error::ok);
+    ASSERT_EQ(eth_c.register_handler(charon::eth::ethertype::ipv4, ipv4_c),
+              charon::core::error::ok);
+    ASSERT_EQ(ipv4_c.register_handler(charon::ipv4::protocol::udp, udp_c), charon::core::error::ok);
+    ASSERT_EQ(eth_s.register_handler(charon::eth::ethertype::arp, arp_s), charon::core::error::ok);
+    ASSERT_EQ(eth_s.register_handler(charon::eth::ethertype::ipv4, ipv4_s),
+              charon::core::error::ok);
+    ASSERT_EQ(ipv4_s.register_handler(charon::ipv4::protocol::udp, udp_s), charon::core::error::ok);
+
+    mock_dns_server server(udp_s, ans_ip);
+    ASSERT_TRUE(udp_s.bind({charon::dns::k_dns_port, charon::netif::ipv4_address::any(), server})
+                    .has_value());
+
+    charon::dns::dns_resolver resolver({udp_c, clk, nullptr});
+    const std::array<charon::netif::ipv4_address, 1> srvs = {ip_s};
+    ASSERT_EQ(resolver.set_servers(srvs), charon::core::error::ok);
+    dns_result_recorder rec;
+
+    // 1. TC=1 truncated response returns invalid_length and is NOT cached.
+    server.set_tc = true;
+    ASSERT_EQ(resolver.resolve_a(nif_c, "example.com", rec), charon::core::error::ok);
+    pump_wire(drv_c, nif_c, eth_c, drv_s, nif_s, eth_s);
+    EXPECT_EQ(rec.last_result.status, charon::core::error::invalid_length);
+    EXPECT_TRUE(rec.last_result.truncated);
+    EXPECT_EQ(resolver.cache_count(), 0U);
+    server.set_tc = false;
+
+    // 2. RFC 6891 Section 7: FORMERR on EDNS0 query retries automatically without OPT RR and wins.
+    server.formerr_on_edns = true;
+    ASSERT_EQ(resolver.resolve_a(nif_c, "example.com", rec), charon::core::error::ok);
+    pump_wire(drv_c, nif_c, eth_c, drv_s, nif_s, eth_s);
+    EXPECT_EQ(rec.last_result.status, charon::core::error::ok);
+    EXPECT_EQ(resolver.stats().queries_retried, 1U);
+    server.formerr_on_edns = false;
+
+    // 3. set_servers rejected while query is pending; cancel_all clears pending & unbinds cleanly.
+    server.silent = true;
+    ASSERT_EQ(resolver.resolve_a(nif_c, "pending.test", rec), charon::core::error::ok);
+    EXPECT_EQ(resolver.set_servers(srvs), charon::core::error::invalid_state);
+    EXPECT_EQ(resolver.cancel_all(), charon::core::error::ok);
+    EXPECT_EQ(resolver.pending_count(), 0U);
+    EXPECT_EQ(resolver.set_servers(srvs), charon::core::error::ok);
+    pump_wire(drv_c, nif_c, eth_c, drv_s, nif_s, eth_s);
+
+    // 4. LRU eviction: insert 9 distinct hosts into 8-slot cache; oldest ("h0.test") is evicted.
+    resolver.clear_cache();
+    server.silent = false;
+    server.answer_all = true;
+    const std::array<std::string_view, 9> hosts = {
+        "h0.test", "h1.test", "h2.test", "h3.test", "h4.test",
+        "h5.test", "h6.test", "h7.test", "h8.test",
+    };
+    for (const std::string_view host : hosts)
+    {
+        clk.advance_ms(10U);
+        ASSERT_EQ(resolver.resolve_a(nif_c, host, rec), charon::core::error::ok);
+        pump_wire(drv_c, nif_c, eth_c, drv_s, nif_s, eth_s);
+    }
+    EXPECT_EQ(resolver.cache_count(), charon::dns::dns_resolver::k_max_cache_entries);
+    // h8.test is a cache hit; h0.test was evicted and causes a cache miss.
+    const uint32_t misses_before = resolver.stats().cache_misses;
+    ASSERT_EQ(resolver.resolve_a(nif_c, "h8.test", rec), charon::core::error::ok);
+    EXPECT_TRUE(rec.last_result.from_cache);
+    EXPECT_EQ(resolver.stats().cache_misses, misses_before);
+    ASSERT_EQ(resolver.resolve_a(nif_c, "h0.test", rec), charon::core::error::ok);
+    EXPECT_EQ(resolver.stats().cache_misses, misses_before + 1U);
     pump_wire(drv_c, nif_c, eth_c, drv_s, nif_s, eth_s);
     EXPECT_EQ(pool_c.available(), 8U);
     EXPECT_EQ(pool_s.available(), 8U);

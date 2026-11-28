@@ -98,6 +98,8 @@ struct parsed_response
     }
 };
 
+// ── name helpers ─────────────────────────────────────────────
+
 /// @brief Compare two ASCII DNS hostnames case-insensitively per RFC 4343, ignoring one trailing
 /// dot.
 [[nodiscard]] bool names_equal_ci(std::string_view a, std::string_view b) noexcept;
@@ -119,6 +121,8 @@ struct parsed_response
 ///         @ref core::error::malformed_packet.
 [[nodiscard]] core::result<size_t> decode_name(std::span<const uint8_t> packet, size_t offset,
                                                std::span<char> out_name, size_t& out_len) noexcept;
+
+// ── query / response codec ───────────────────────────────────
 
 /// @brief Serialize a standard DNS query (with optional RFC 6891 EDNS0 OPT record) into @p out.
 /// @param params Query ID, hostname, type, and EDNS0 toggle.

@@ -21,6 +21,6 @@ flowchart LR
 ```
 
 ## Key Design Decisions
-- **Compression pointer security:** `decode_name()` rejects reserved label prefixes (`0x40`/`0x80`), self-referential pointers, out-of-bounds targets, and chains exceeding 16 hops so malformed or adversarial packets cannot infinite-loop.
-- **Anti-spoofing (RFC 5452):** Every in-flight query binds a dedicated ephemeral UDP port and generates a fresh 16-bit TXID; inbound responses must match `(src_port == 53, src_ip == queried_server, dst_port == local_port, id == txid, qname == queried_name)`.
+- **Compression pointer security:** `decode_name()` rejects reserved label prefixes (`0x40`/`0x80`), forward/self-referential pointers (`target >= pos` per RFC 1035 §4.1.4), and chains exceeding 16 hops so malformed or adversarial packets cannot infinite-loop.
+- **Anti-spoofing (RFC 5452):** Every in-flight query binds a dedicated ephemeral UDP port and generates a fresh 16-bit TXID (randomized when a cryptographic `pal::entropy_source` is injected into both `dns_resolver` and `udp_layer`); inbound responses must match `(src_port == 53, src_ip == queried_server, dst_port == local_port, id == txid, qtype == A, qname == queried_name)`.
 - **Re-entrancy safe:** Pending query slots are cleared and ephemeral UDP ports unbound *before* invoking `resolve_observer::on_dns_result()`.

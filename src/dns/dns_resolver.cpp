@@ -24,6 +24,15 @@ namespace
     return std::clamp(ttl_s, min_s, max_s);
 }
 
+[[nodiscard]] constexpr std::string_view normalize_hostname(const std::string_view name) noexcept
+{
+    if (!name.empty() && name.back() == '.')
+    {
+        return name.substr(0U, name.size() - 1U);
+    }
+    return name;
+}
+
 } // namespace
 
 // ── construction ─────────────────────────────────────────────
@@ -73,6 +82,10 @@ size_t dns_resolver::cache_count() const noexcept
 
 core::error dns_resolver::set_servers(const std::span<const netif::ipv4_address> servers) noexcept
 {
+    if (pending_count() > 0U)
+    {
+        return core::error::invalid_state;
+    }
     if (servers.empty() || servers.size() > k_max_servers)
     {
         return core::error::invalid_argument;
@@ -85,9 +98,9 @@ core::error dns_resolver::set_servers(const std::span<const netif::ipv4_address>
         }
     }
     m_server_count = servers.size();
-    for (size_t i = 0U; i < m_server_count; ++i)
+    for (size_t i = 0U; i < k_max_servers; ++i)
     {
-        m_servers[i] = servers[i];
+        m_servers[i] = (i < m_server_count) ? servers[i] : netif::ipv4_address::any();
     }
     return core::error::ok;
 }
@@ -100,20 +113,27 @@ void dns_resolver::clear_cache() noexcept
     }
 }
 
-void dns_resolver::cancel_all() noexcept
+core::error dns_resolver::cancel_all() noexcept
 {
+    core::error first_err = core::error::ok;
     for (pending_query& q : m_pending)
     {
         if (q.active)
         {
-            if (m_udp.unbind(q.local_port, netif::ipv4_address::any()) != core::error::ok)
+            const core::error unbind_err = m_udp.unbind(q.local_port, netif::ipv4_address::any());
+            if (unbind_err != core::error::ok)
             {
-                ++m_stats.tx_errors;
+                ++m_stats.unbind_errors;
+                if (first_err == core::error::ok)
+                {
+                    first_err = unbind_err;
+                }
             }
             q.active = false;
             q.observer = nullptr;
         }
     }
+    return first_err;
 }
 
 // ── resolution & servicing ───────────────────────────────────
@@ -121,7 +141,8 @@ void dns_resolver::cancel_all() noexcept
 core::error dns_resolver::resolve_a(netif::network_interface& nif, const std::string_view hostname,
                                     resolve_observer& observer) noexcept
 {
-    if (!is_valid_config(m_config) || hostname.empty() || hostname.size() > k_max_name_len)
+    const std::string_view norm_host = normalize_hostname(hostname);
+    if (!is_valid_config(m_config) || norm_host.empty() || norm_host.size() > k_max_name_len)
     {
         return core::error::invalid_argument;
     }
@@ -131,7 +152,7 @@ core::error dns_resolver::resolve_a(netif::network_interface& nif, const std::st
     }
 
     const core::timestamp_ms now_ms = m_clock.now_ms();
-    cache_entry* cached = find_cache(hostname, now_ms);
+    cache_entry* cached = find_cache(norm_host, now_ms);
     if (cached != nullptr)
     {
         cached->last_used_ms = now_ms;
@@ -162,7 +183,7 @@ core::error dns_resolver::resolve_a(netif::network_interface& nif, const std::st
 
     // Validate hostname encoding before reserving a slot or binding a UDP port.
     std::array<uint8_t, k_max_name_len + 2U> scratch{};
-    const core::result<size_t> enc_check = encode_name(hostname, scratch);
+    const core::result<size_t> enc_check = encode_name(norm_host, scratch);
     if (!enc_check)
     {
         return enc_check.err();
@@ -189,14 +210,15 @@ core::error dns_resolver::resolve_a(netif::network_interface& nif, const std::st
     }
 
     slot->active = true;
+    slot->use_edns0 = m_config.enable_edns0;
     slot->if_id = nif.id();
     slot->txid = next_txid();
     slot->local_port = local_port.value();
     slot->server_idx = 0U;
     slot->attempts_left = static_cast<uint8_t>(m_config.max_retries - 1U);
     slot->deadline_ms = now_ms + static_cast<core::timestamp_ms>(m_config.query_timeout_ms);
-    slot->name_len = hostname.size();
-    std::copy_n(hostname.begin(), hostname.size(), slot->name.begin());
+    slot->name_len = norm_host.size();
+    std::copy_n(norm_host.begin(), norm_host.size(), slot->name.begin());
     slot->observer = &observer;
 
     const core::error tx_err = send_query(nif, *slot);
@@ -204,7 +226,7 @@ core::error dns_resolver::resolve_a(netif::network_interface& nif, const std::st
     {
         if (m_udp.unbind(slot->local_port, netif::ipv4_address::any()) != core::error::ok)
         {
-            ++m_stats.tx_errors;
+            ++m_stats.unbind_errors;
         }
         slot->active = false;
         slot->observer = nullptr;
@@ -257,9 +279,13 @@ core::error dns_resolver::service(netif::network_interface& nif) noexcept
         q.observer = nullptr;
 
         const core::error unbind_err = m_udp.unbind(port, netif::ipv4_address::any());
-        if (unbind_err != core::error::ok && first_err == core::error::ok)
+        if (unbind_err != core::error::ok)
         {
-            first_err = unbind_err;
+            ++m_stats.unbind_errors;
+            if (first_err == core::error::ok)
+            {
+                first_err = unbind_err;
+            }
         }
 
         ++m_stats.queries_timed_out;
@@ -302,7 +328,9 @@ void dns_resolver::on_udp_datagram(const udp::datagram_info& info,
         }
         const std::string_view q_sv(q.name.data(), q.name_len);
         if (q.local_port == info.dst_port && q.txid == resp.id &&
-            m_servers[q.server_idx] == info.src_ip && names_equal_ci(resp.question_name(), q_sv))
+            m_servers[q.server_idx] == info.src_ip &&
+            resp.qtype_val == static_cast<uint16_t>(qtype::a) &&
+            names_equal_ci(resp.question_name(), q_sv))
         {
             matched = &q;
             break;
@@ -316,6 +344,38 @@ void dns_resolver::on_udp_datagram(const udp::datagram_info& info,
     }
 
     ++m_stats.rx_valid;
+    const core::timestamp_ms now_ms = m_clock.now_ms();
+
+    // RFC 6891 Section 7: Retry without EDNS0 OPT RR on FORMERR.
+    if (resp.code == rcode::format_error && matched->use_edns0 && matched->attempts_left > 0U)
+    {
+        matched->use_edns0 = false;
+        --matched->attempts_left;
+        matched->txid = next_txid();
+        matched->deadline_ms = now_ms + static_cast<core::timestamp_ms>(m_config.query_timeout_ms);
+        if (send_query(info.nif, *matched) == core::error::ok)
+        {
+            ++m_stats.queries_retried;
+        }
+        return;
+    }
+
+    // RFC 1034 Section 5.3.3: Fail over to the next configured server on SERVFAIL/REFUSED/NOTIMP.
+    const bool server_retryable =
+        (resp.code == rcode::server_failure || resp.code == rcode::refused ||
+         resp.code == rcode::not_implemented);
+    if (server_retryable && m_server_count > 1U && matched->attempts_left > 0U)
+    {
+        --matched->attempts_left;
+        matched->server_idx = static_cast<uint8_t>((matched->server_idx + 1U) % m_server_count);
+        matched->txid = next_txid();
+        matched->deadline_ms = now_ms + static_cast<core::timestamp_ms>(m_config.query_timeout_ms);
+        if (send_query(info.nif, *matched) == core::error::ok)
+        {
+            ++m_stats.queries_retried;
+        }
+        return;
+    }
 
     // Release pending slot and unbind ephemeral port before invoking observer (re-entrancy safe).
     std::array<char, k_max_name_len> name_copy = matched->name;
@@ -327,17 +387,21 @@ void dns_resolver::on_udp_datagram(const udp::datagram_info& info,
 
     if (m_udp.unbind(port, netif::ipv4_address::any()) != core::error::ok)
     {
-        ++m_stats.tx_errors;
+        ++m_stats.unbind_errors;
     }
 
     const std::string_view host_sv(name_copy.data(), name_len);
-    const core::timestamp_ms now_ms = m_clock.now_ms();
-
     resolve_result res{};
     res.dns_rcode = resp.code;
     res.from_cache = false;
+    res.truncated = resp.truncated;
 
-    if (resp.code == rcode::no_error && resp.address_count > 0U)
+    // RFC 1035 Section 7.4 / RFC 2181 Section 9: Truncated (TC=1) responses MUST NOT be cached.
+    if (resp.truncated)
+    {
+        res.status = core::error::invalid_length;
+    }
+    else if (resp.code == rcode::no_error && resp.address_count > 0U)
     {
         const uint32_t ttl_s = clamp_ttl(resp.min_ttl_s, m_config.min_ttl_s, m_config.max_ttl_s);
         res.status = core::error::ok;
@@ -458,7 +522,7 @@ core::error dns_resolver::send_query(netif::network_interface& nif, const pendin
         .id = q.txid,
         .hostname = std::string_view(q.name.data(), q.name_len),
         .type = qtype::a,
-        .include_edns0 = m_config.enable_edns0,
+        .include_edns0 = q.use_edns0,
     };
     const core::result<size_t> len = write_query(qp, buf);
     if (!len)

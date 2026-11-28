@@ -154,8 +154,8 @@ core::result<size_t> decode_name(const std::span<const uint8_t> packet, const si
             }
             const size_t target =
                 (static_cast<size_t>(len & 0x3FU) << 8U) | static_cast<size_t>(packet[pos + 1U]);
-            // Guard against out-of-bounds or self-referential pointers.
-            if (target >= packet.size() || target == pos)
+            // RFC 1035 Section 4.1.4: Compression pointers MUST reference a prior occurrence.
+            if (target >= pos)
             {
                 return core::error::malformed_packet;
             }
