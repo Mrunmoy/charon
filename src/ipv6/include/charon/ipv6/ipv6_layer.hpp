@@ -52,11 +52,10 @@ public:
     /// @brief Receive an IPv6 payload with base and extension headers stripped and trimmed.
     /// @param nif Receiving network interface.
     /// @param hdr Decoded 40-byte IPv6 base header.
-    /// @param upper_next_hdr Upper-layer Next Header value after walking extension headers.
     /// @param payload Owned packet buffer positioned at the upper-layer payload.
     /// @return @ref core::error::ok or a protocol error code.
     [[nodiscard]] virtual core::error on_ipv6_payload(netif::network_interface& nif,
-                                                      const header& hdr, uint8_t upper_next_hdr,
+                                                      const header& hdr,
                                                       core::packet_lease payload) noexcept = 0;
 
 protected:

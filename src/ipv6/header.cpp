@@ -116,10 +116,10 @@ core::error write_header(const header& hdr, const std::span<uint8_t> out) noexce
 
 // ── extension headers ────────────────────────────────────────
 
-core::result<parsed_chain> walk_extension_headers(const header& base,
+core::result<parsed_chain> walk_extension_headers(const uint8_t first_next_hdr,
                                                   const std::span<const uint8_t> payload) noexcept
 {
-    uint8_t cur_nh = base.next_hdr;
+    uint8_t cur_nh = first_next_hdr;
     size_t offset = 0U;
     size_t count = 0U;
 
@@ -178,9 +178,26 @@ core::result<parsed_chain> walk_extension_headers(const header& base,
 
         if (cur_nh == static_cast<uint8_t>(next_header::fragment))
         {
+            if (count >= k_max_extension_headers)
+            {
+                return core::error::malformed_packet;
+            }
             if ((payload.size() - offset) < 8U)
             {
                 return core::error::invalid_length;
+            }
+            const uint8_t next_nh = payload[offset];
+            const uint16_t off_flags =
+                core::load_be16(payload.subspan(offset + 2U, 2U).first<2U>());
+            const uint16_t frag_offset = static_cast<uint16_t>((off_flags >> 3U) & 0x1FFFU);
+            const bool more_fragments = (off_flags & 0x0001U) != 0U;
+            // RFC 6946: Atomic fragments (offset == 0 and M == 0) are processed without reassembly.
+            if (frag_offset == 0U && !more_fragments)
+            {
+                offset += 8U;
+                cur_nh = next_nh;
+                ++count;
+                continue;
             }
             return parsed_chain{cur_nh, offset, true};
         }

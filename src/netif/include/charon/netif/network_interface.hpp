@@ -118,9 +118,13 @@ public:
     /// @return @ref core::error::ok or the error returned by @ref core::event_publisher::publish.
     [[nodiscard]] core::error set_ipv4_config(const ipv4_config& cfg) noexcept;
 
-    /// @brief Update the interface's IPv6 configuration.
-    /// @param cfg New IPv6 interface configuration.
-    /// @return @ref core::error::ok.
+    /// @brief Update the interface's IPv6 configuration after validating fields.
+    /// @param cfg New IPv6 interface configuration (`prefix_len <= 128`, non-unspecified
+    ///            `link_local` must be in `fe80::/10`, and `global`/`gateway` must not be multicast
+    ///            or loopback).
+    /// @note IPv6 address-change event publication on @ref core::event_publisher is deferred until
+    ///       NDP/SLAAC (Milestone 6 part 2) defines the 128-bit event payload.
+    /// @return @ref core::error::ok or @ref core::error::invalid_argument.
     [[nodiscard]] core::error set_ipv6_config(const ipv6_config& cfg) noexcept;
 
     // ── polling & transmission ───────────────────────────────

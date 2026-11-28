@@ -87,14 +87,14 @@ struct parsed_chain
 [[nodiscard]] core::error write_header(const header& hdr, std::span<uint8_t> out) noexcept;
 
 /// @brief Walk RFC 8200 extension headers within @p payload (bytes immediately following the 40B
-///        base header).
-/// @param base Decoded IPv6 base header.
+///        base header), including RFC 6946 atomic fragment pass-through.
+/// @param first_next_hdr Next Header field from the 40-byte IPv6 base header.
 /// @param payload Payload bytes of length `base.payload_length`.
 /// @return @ref parsed_chain identifying the upper-layer protocol and offset, or
 ///         @ref core::error::invalid_length / @ref core::error::malformed_packet /
 ///         @ref core::error::unsupported_protocol on malformed or disallowed extension headers.
 [[nodiscard]] core::result<parsed_chain>
-walk_extension_headers(const header& base, std::span<const uint8_t> payload) noexcept;
+walk_extension_headers(uint8_t first_next_hdr, std::span<const uint8_t> payload) noexcept;
 
 /// @brief Fold the RFC 8200 Section 8.1 IPv6 upper-layer pseudo-header into @p acc.
 /// @param acc Running ones'-complement checksum accumulator.

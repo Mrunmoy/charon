@@ -80,7 +80,7 @@ core::result<netif::ipv6_address> ipv6_layer::select_source(const netif::network
 {
     if (!params.src.is_unspecified())
     {
-        if (params.src.is_multicast())
+        if (params.src.is_multicast() || params.src.is_loopback())
         {
             return core::error::invalid_argument;
         }
@@ -120,7 +120,9 @@ core::result<netif::ipv6_address> ipv6_layer::select_source(const netif::network
 core::error ipv6_layer::transmit(netif::network_interface& nif, const tx_params& params,
                                  core::packet_lease payload) noexcept
 {
-    if (!payload || params.dst.is_unspecified() || params.hop_limit == 0U)
+    // RFC 4291 Section 2.5.3: Loopback address MUST NOT be transmitted on a wire interface.
+    if (!payload || params.dst.is_unspecified() || params.dst.is_loopback() ||
+        params.hop_limit == 0U)
     {
         ++m_stats.tx_errors;
         return core::error::invalid_argument;
@@ -236,8 +238,8 @@ core::error ipv6_layer::on_eth_payload(netif::network_interface& nif,
 
     const header& hdr = parsed.value();
 
-    // RFC 4291 Section 2.7: Multicast address MUST NOT appear as IPv6 source address.
-    if (hdr.src.is_multicast())
+    // RFC 4291 Sections 2.5.3 & 2.7: Multicast source and loopback src/dst MUST NOT arrive on wire.
+    if (hdr.src.is_multicast() || hdr.src.is_loopback() || hdr.dst.is_loopback())
     {
         ++m_stats.rx_malformed;
         return core::error::malformed_packet;
@@ -266,7 +268,7 @@ core::error ipv6_layer::on_eth_payload(netif::network_interface& nif,
         return strip_err;
     }
 
-    const core::result<parsed_chain> chain = walk_extension_headers(hdr, payload->data());
+    const core::result<parsed_chain> chain = walk_extension_headers(hdr.next_hdr, payload->data());
     if (!chain)
     {
         ++m_stats.rx_malformed;
@@ -300,8 +302,7 @@ core::error ipv6_layer::on_eth_payload(netif::network_interface& nif,
         if (entry.handler != nullptr && entry.next_hdr == chain.value().upper_next_header)
         {
             ++m_stats.rx_dispatched;
-            return entry.handler->on_ipv6_payload(nif, hdr, chain.value().upper_next_header,
-                                                  std::move(payload));
+            return entry.handler->on_ipv6_payload(nif, hdr, std::move(payload));
         }
     }
 

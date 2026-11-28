@@ -77,6 +77,19 @@ core::error network_interface::set_ipv4_config(const ipv4_config& cfg) noexcept
 
 core::error network_interface::set_ipv6_config(const ipv6_config& cfg) noexcept
 {
+    if (cfg.prefix_len > 128U)
+    {
+        return core::error::invalid_argument;
+    }
+    if (!cfg.link_local.is_unspecified() && !cfg.link_local.is_link_local())
+    {
+        return core::error::invalid_argument;
+    }
+    if (cfg.global.is_multicast() || cfg.global.is_loopback() || cfg.gateway.is_multicast() ||
+        cfg.gateway.is_loopback())
+    {
+        return core::error::invalid_argument;
+    }
     m_ipv6 = cfg;
     return core::error::ok;
 }
