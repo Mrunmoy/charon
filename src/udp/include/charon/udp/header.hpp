@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Mrunmoy <mrunmoy@gmail.com>
+
+/// @file header.hpp
+/// @brief RFC 768 UDP header codec and IPv4 pseudo-header checksum helpers.
+
+#pragma once
+
+#include "charon/core/error.hpp"
+#include "charon/core/result.hpp"
+#include "charon/netif/address.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+
+namespace charon::udp
+{
+
+/// @brief Fixed UDP header length in bytes (RFC 768).
+inline constexpr size_t k_header_size = 8U;
+
+/// @brief Inclusive start of the IANA / RFC 6056 ephemeral port range.
+inline constexpr uint16_t k_ephemeral_port_min = 49152U;
+
+/// @brief Inclusive end of the IANA / RFC 6056 ephemeral port range.
+inline constexpr uint16_t k_ephemeral_port_max = 65535U;
+
+/// @brief Decoded RFC 768 UDP header fields in host byte order.
+struct header
+{
+    uint16_t src_port{0}; ///< Source port (0 if unused by sender).
+    uint16_t dst_port{0}; ///< Destination port.
+    uint16_t length{0};   ///< Total UDP length in bytes (header + payload, >= 8).
+    uint16_t checksum{0}; ///< Transmitted UDP checksum (0x0000 indicates omitted over IPv4).
+};
+
+/// @brief IPv4 pseudo-header fields required for RFC 768 UDP checksum calculation.
+struct ipv4_pseudo_header
+{
+    netif::ipv4_address src{}; ///< IPv4 source address.
+    netif::ipv4_address dst{}; ///< IPv4 destination address.
+    uint16_t udp_length{0};    ///< UDP segment length in bytes (header + payload).
+};
+
+/// @brief Compute the RFC 768 / RFC 1071 16-bit one's-complement UDP checksum over IPv4.
+/// @param pseudo IPv4 pseudo-header covering source IP, destination IP, protocol 17, and UDP
+/// length.
+/// @param udp_segment Complete UDP segment bytes (header + payload).
+/// @return 16-bit checksum in host byte order (0x0000 indicates valid checksum on verification).
+[[nodiscard]] uint16_t compute_ipv4_checksum(const ipv4_pseudo_header& pseudo,
+                                             std::span<const uint8_t> udp_segment) noexcept;
+
+/// @brief Parse and validate a UDP segment header and its IPv4 pseudo-header checksum.
+/// @param pseudo IPv4 pseudo-header (src and dst are used; udp_length is taken from the UDP
+/// header).
+/// @param udp_segment Complete IPv4 payload beginning at the UDP header.
+/// @return Decoded @ref header, @ref core::error::invalid_length, or @ref
+/// core::error::bad_checksum.
+[[nodiscard]] core::result<header> parse_header(const ipv4_pseudo_header& pseudo,
+                                                std::span<const uint8_t> udp_segment) noexcept;
+
+/// @brief Serialize a UDP header into @p udp_segment and populate the RFC 768 IPv4 checksum.
+/// @param hdr Header fields (src_port and dst_port are used; length is derived from @p
+/// udp_segment).
+/// @param pseudo IPv4 pseudo-header (src and dst addresses).
+/// @param udp_segment Complete UDP segment buffer (8-byte header followed by payload bytes).
+/// @return @ref core::error::ok or @ref core::error::invalid_length.
+/// @note Per RFC 768, a computed checksum of 0x0000 is encoded on the wire as 0xFFFF.
+[[nodiscard]] core::error write_segment_header(const header& hdr, const ipv4_pseudo_header& pseudo,
+                                               std::span<uint8_t> udp_segment) noexcept;
+
+} // namespace charon::udp
