@@ -24,5 +24,5 @@ stateDiagram-v2
 
 ## Key Design Decisions
 - **Unconfigured broadcast TX seam:** Because `ipv4_layer::transmit` allows `0.0.0.0 -> 255.255.255.255` limited broadcast when unconfigured, `dhcp_client` runs directly over `charon::udp` without special raw-socket bypasses.
-- **RFC 3396 / RFC 2131 Option Overload:** `parse_message()` honors Option 52 (`file` and `sname` overflow areas) via the same bounds-checked TLV scanner.
+- **RFC 2131 Option Overload:** `parse_message()` honors Option 52 (`file` and `sname` overflow areas, only when Option 52 appears in the main options block) via the same bounds-checked TLV scanner.
 - **ACD hook via `decline()`:** When paired with `charon::acd`, a conflict triggers `dhcp_client::decline()` to transmit `DHCPDECLINE`, clear the interface IP, and restart discovery.

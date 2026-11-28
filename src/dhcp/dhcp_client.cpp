@@ -15,6 +15,8 @@ namespace charon::dhcp
 namespace
 {
 
+inline constexpr uint64_t k_min_renew_rebind_retry_ms = 60000ULL;
+
 [[nodiscard]] constexpr bool is_valid_config(const dhcp_config& cfg) noexcept
 {
     return cfg.initial_retry_ms > 0U && cfg.initial_retry_ms <= cfg.max_retry_ms &&
@@ -28,8 +30,16 @@ namespace
     {
         return max_ms;
     }
-    const uint32_t doubled = (current > (max_ms / 2U)) ? max_ms : (current * 2U);
-    return doubled;
+    return (current > (max_ms / 2U)) ? max_ms : (current * 2U);
+}
+
+// RFC 2131 Section 4.4.5: Wait half the remaining time until T2/expiry, down to a 60 s floor.
+[[nodiscard]] constexpr core::timestamp_ms
+next_renew_retry_ms(const core::timestamp_ms now_ms, const core::timestamp_ms deadline_ms) noexcept
+{
+    const uint64_t remaining = (deadline_ms > now_ms) ? (deadline_ms - now_ms) : 0ULL;
+    const uint64_t delay = std::max<uint64_t>(k_min_renew_rebind_retry_ms, remaining / 2U);
+    return now_ms + delay;
 }
 
 } // namespace
@@ -118,8 +128,14 @@ core::error dhcp_client::release(netif::network_interface& nif) noexcept
     }
 
     const build_params rel{
-        message_type::release,      next_xid(),        0U,    0U, nif.mac(), m_lease.address,
-        netif::ipv4_address::any(), m_lease.server_id, false,
+        .type = message_type::release,
+        .xid = next_xid(),
+        .secs = 0U,
+        .flags = 0U,
+        .client_mac = nif.mac(),
+        .ciaddr = m_lease.address,
+        .server_id = m_lease.server_id,
+        .include_prl = false,
     };
     const core::error tx_err = send_dhcp(nif, m_lease.server_id, rel);
     if (tx_err == core::error::ok)
@@ -153,8 +169,14 @@ core::error dhcp_client::decline(netif::network_interface& nif) noexcept
         (m_state == dhcp_state::bound) ? m_lease.server_id : m_offered_server;
 
     const build_params dec{
-        message_type::decline,      m_xid,  0U,     0U,    nif.mac(),
-        netif::ipv4_address::any(), bad_ip, srv_ip, false,
+        .type = message_type::decline,
+        .xid = m_xid,
+        .secs = 0U,
+        .flags = 0U,
+        .client_mac = nif.mac(),
+        .requested_ip = bad_ip,
+        .server_id = srv_ip,
+        .include_prl = false,
     };
     const core::error tx_err = send_dhcp(nif, netif::ipv4_address::broadcast(), dec);
     if (tx_err == core::error::ok)
@@ -164,16 +186,23 @@ core::error dhcp_client::decline(netif::network_interface& nif) noexcept
 
     const core::error cfg_err = clear_interface_ip(nif);
     m_lease = {};
-    const core::error sel_err = enter_selecting(nif, m_clock.now_ms());
+
+    // RFC 2131 Section 3.1.5: Wait at least 10 s (decline_backoff_ms) before restarting discovery.
+    const core::timestamp_ms now_ms = m_clock.now_ms();
+    m_state = dhcp_state::selecting;
+    m_xid = next_xid();
+    m_start_ms = now_ms;
+    m_offered_ip = {};
+    m_offered_server = {};
+    m_request_retries = 0U;
+    m_backoff_ms = m_config.initial_retry_ms;
+    m_retry_ms = now_ms + static_cast<core::timestamp_ms>(m_config.decline_backoff_ms);
+
     if (tx_err != core::error::ok)
     {
         return tx_err;
     }
-    if (cfg_err != core::error::ok)
-    {
-        return cfg_err;
-    }
-    return sel_err;
+    return cfg_err;
 }
 
 core::error dhcp_client::service(netif::network_interface& nif) noexcept
@@ -192,15 +221,12 @@ core::error dhcp_client::service(netif::network_interface& nif) noexcept
             return core::error::ok;
         }
         const build_params disc{
-            message_type::discover,
-            m_xid,
-            elapsed_secs(now_ms),
-            k_flag_broadcast,
-            nif.mac(),
-            netif::ipv4_address::any(),
-            netif::ipv4_address::any(),
-            netif::ipv4_address::any(),
-            true,
+            .type = message_type::discover,
+            .xid = m_xid,
+            .secs = elapsed_secs(now_ms),
+            .flags = k_flag_broadcast,
+            .client_mac = nif.mac(),
+            .include_prl = true,
         };
         const core::error tx_err = send_dhcp(nif, netif::ipv4_address::broadcast(), disc);
         if (tx_err != core::error::ok)
@@ -224,16 +250,16 @@ core::error dhcp_client::service(netif::network_interface& nif) noexcept
             return enter_selecting(nif, now_ms);
         }
         const build_params req{
-            message_type::request,
-            m_xid,
-            elapsed_secs(now_ms),
-            k_flag_broadcast,
-            nif.mac(),
-            netif::ipv4_address::any(),
-            m_offered_ip,
-            m_offered_server,
-            true,
+            .type = message_type::request,
+            .xid = m_xid,
+            .secs = elapsed_secs(now_ms),
+            .flags = k_flag_broadcast,
+            .client_mac = nif.mac(),
+            .requested_ip = m_offered_ip,
+            .server_id = m_offered_server,
+            .include_prl = true,
         };
+        m_request_sent_ms = now_ms;
         const core::error tx_err = send_dhcp(nif, netif::ipv4_address::broadcast(), req);
         if (tx_err != core::error::ok)
         {
@@ -255,26 +281,24 @@ core::error dhcp_client::service(netif::network_interface& nif) noexcept
         m_state = dhcp_state::renewing;
         m_xid = next_xid();
         m_start_ms = now_ms;
-        m_backoff_ms = m_config.initial_retry_ms;
+        m_request_sent_ms = now_ms;
+        m_retry_ms = next_renew_retry_ms(now_ms, m_t2_ms);
+
         const build_params req{
-            message_type::request,
-            m_xid,
-            0U,
-            0U,
-            nif.mac(),
-            m_lease.address,
-            netif::ipv4_address::any(),
-            netif::ipv4_address::any(),
-            true,
+            .type = message_type::request,
+            .xid = m_xid,
+            .secs = 0U,
+            .flags = 0U,
+            .client_mac = nif.mac(),
+            .ciaddr = m_lease.address,
+            .include_prl = true,
         };
         const core::error tx_err = send_dhcp(nif, m_lease.server_id, req);
         if (tx_err != core::error::ok)
         {
-            m_retry_ms = now_ms + static_cast<core::timestamp_ms>(m_backoff_ms);
             return tx_err;
         }
         ++m_stats.tx_request;
-        m_retry_ms = now_ms + static_cast<core::timestamp_ms>(m_backoff_ms);
         return core::error::ok;
     }
 
@@ -283,20 +307,19 @@ core::error dhcp_client::service(netif::network_interface& nif) noexcept
         if (core::time_reached(now_ms, m_t2_ms))
         {
             m_state = dhcp_state::rebinding;
-            m_backoff_ms = m_config.initial_retry_ms;
+            m_request_sent_ms = now_ms;
+            m_retry_ms = next_renew_retry_ms(now_ms, m_expiry_ms);
+
             const build_params req{
-                message_type::request,
-                m_xid,
-                elapsed_secs(now_ms),
-                k_flag_broadcast,
-                nif.mac(),
-                m_lease.address,
-                netif::ipv4_address::any(),
-                netif::ipv4_address::any(),
-                true,
+                .type = message_type::request,
+                .xid = m_xid,
+                .secs = elapsed_secs(now_ms),
+                .flags = k_flag_broadcast,
+                .client_mac = nif.mac(),
+                .ciaddr = m_lease.address,
+                .include_prl = true,
             };
             const core::error tx_err = send_dhcp(nif, netif::ipv4_address::broadcast(), req);
-            m_retry_ms = now_ms + static_cast<core::timestamp_ms>(m_backoff_ms);
             if (tx_err != core::error::ok)
             {
                 return tx_err;
@@ -307,20 +330,18 @@ core::error dhcp_client::service(netif::network_interface& nif) noexcept
 
         if (core::time_reached(now_ms, m_retry_ms))
         {
+            m_request_sent_ms = now_ms;
+            m_retry_ms = next_renew_retry_ms(now_ms, m_t2_ms);
             const build_params req{
-                message_type::request,
-                m_xid,
-                elapsed_secs(now_ms),
-                0U,
-                nif.mac(),
-                m_lease.address,
-                netif::ipv4_address::any(),
-                netif::ipv4_address::any(),
-                true,
+                .type = message_type::request,
+                .xid = m_xid,
+                .secs = elapsed_secs(now_ms),
+                .flags = 0U,
+                .client_mac = nif.mac(),
+                .ciaddr = m_lease.address,
+                .include_prl = true,
             };
             const core::error tx_err = send_dhcp(nif, m_lease.server_id, req);
-            m_backoff_ms = clamp_backoff(m_backoff_ms, m_config.max_retry_ms);
-            m_retry_ms = now_ms + static_cast<core::timestamp_ms>(m_backoff_ms);
             if (tx_err != core::error::ok)
             {
                 return tx_err;
@@ -339,26 +360,29 @@ core::error dhcp_client::service(netif::network_interface& nif) noexcept
         {
             m_observer->on_dhcp_event(dhcp_event::lease_lost, m_lease);
         }
+        // Observer may have called stop() inside on_dhcp_event.
+        if (m_state == dhcp_state::idle || !m_port_bound)
+        {
+            return cfg_err;
+        }
         const core::error sel_err = enter_selecting(nif, now_ms);
         return (cfg_err != core::error::ok) ? cfg_err : sel_err;
     }
 
     if (core::time_reached(now_ms, m_retry_ms))
     {
+        m_request_sent_ms = now_ms;
+        m_retry_ms = next_renew_retry_ms(now_ms, m_expiry_ms);
         const build_params req{
-            message_type::request,
-            m_xid,
-            elapsed_secs(now_ms),
-            k_flag_broadcast,
-            nif.mac(),
-            m_lease.address,
-            netif::ipv4_address::any(),
-            netif::ipv4_address::any(),
-            true,
+            .type = message_type::request,
+            .xid = m_xid,
+            .secs = elapsed_secs(now_ms),
+            .flags = k_flag_broadcast,
+            .client_mac = nif.mac(),
+            .ciaddr = m_lease.address,
+            .include_prl = true,
         };
         const core::error tx_err = send_dhcp(nif, netif::ipv4_address::broadcast(), req);
-        m_backoff_ms = clamp_backoff(m_backoff_ms, m_config.max_retry_ms);
-        m_retry_ms = now_ms + static_cast<core::timestamp_ms>(m_backoff_ms);
         if (tx_err != core::error::ok)
         {
             return tx_err;
@@ -373,7 +397,7 @@ core::error dhcp_client::service(netif::network_interface& nif) noexcept
 void dhcp_client::on_udp_datagram(const udp::datagram_info& info,
                                   const std::span<const uint8_t> payload) noexcept
 {
-    if (m_state == dhcp_state::idle || info.nif.id() != m_if_id)
+    if (m_state == dhcp_state::idle || info.nif.id() != m_if_id || info.src_port != k_server_port)
     {
         ++m_stats.rx_ignored;
         return;
@@ -411,17 +435,17 @@ void dhcp_client::on_udp_datagram(const udp::datagram_info& info,
         m_request_retries = 0U;
         m_backoff_ms = m_config.initial_retry_ms;
         m_retry_ms = now_ms + static_cast<core::timestamp_ms>(m_backoff_ms);
+        m_request_sent_ms = now_ms;
 
         const build_params req{
-            message_type::request,
-            m_xid,
-            elapsed_secs(now_ms),
-            k_flag_broadcast,
-            info.nif.mac(),
-            netif::ipv4_address::any(),
-            m_offered_ip,
-            m_offered_server,
-            true,
+            .type = message_type::request,
+            .xid = m_xid,
+            .secs = elapsed_secs(now_ms),
+            .flags = k_flag_broadcast,
+            .client_mac = info.nif.mac(),
+            .requested_ip = m_offered_ip,
+            .server_id = m_offered_server,
+            .include_prl = true,
         };
         if (send_dhcp(info.nif, netif::ipv4_address::broadcast(), req) == core::error::ok)
         {
@@ -433,20 +457,32 @@ void dhcp_client::on_udp_datagram(const udp::datagram_info& info,
     if (m_state == dhcp_state::requesting || m_state == dhcp_state::renewing ||
         m_state == dhcp_state::rebinding)
     {
+        // RFC 2131 Section 4.4.1: In REQUESTING, ignore replies from unselected servers.
+        if (m_state == dhcp_state::requesting && !msg.server_id.is_unspecified() &&
+            msg.server_id != m_offered_server)
+        {
+            ++m_stats.rx_ignored;
+            return;
+        }
+
         if (msg.type == message_type::nak)
         {
             ++m_stats.rx_nak;
             const bool had_lease =
                 (m_state == dhcp_state::renewing || m_state == dhcp_state::rebinding);
-            const core::error cfg_err = clear_interface_ip(info.nif);
-            if (cfg_err != core::error::ok)
+            if (clear_interface_ip(info.nif) != core::error::ok)
             {
-                ++m_stats.tx_errors;
+                ++m_stats.cfg_errors;
             }
             m_lease = {};
             if (had_lease && m_observer != nullptr)
             {
                 m_observer->on_dhcp_event(dhcp_event::lease_lost, m_lease);
+            }
+            // Observer may have called stop() inside on_dhcp_event.
+            if (m_state == dhcp_state::idle || !m_port_bound)
+            {
+                return;
             }
             if (enter_selecting(info.nif, now_ms) != core::error::ok)
             {
@@ -481,19 +517,20 @@ void dhcp_client::on_udp_datagram(const udp::datagram_info& info,
                 ? msg.t2_s
                 : static_cast<uint32_t>((static_cast<uint64_t>(msg.lease_time_s) * 7ULL) / 8ULL);
 
-        const core::error cfg_err =
-            info.nif.set_ipv4_config({next.address, next.netmask, next.gateway});
-        if (cfg_err != core::error::ok)
+        if (info.nif.set_ipv4_config({next.address, next.netmask, next.gateway}) != core::error::ok)
         {
-            ++m_stats.tx_errors;
+            ++m_stats.cfg_errors;
             return;
         }
 
+        // RFC 2131 Section 4.4.1: Anchor lease timers to the time DHCPREQUEST was transmitted.
+        const core::timestamp_ms lease_base_ms = m_request_sent_ms;
         m_lease = next;
         m_state = dhcp_state::bound;
-        m_t1_ms = now_ms + (static_cast<core::timestamp_ms>(m_lease.t1_s) * 1000ULL);
-        m_t2_ms = now_ms + (static_cast<core::timestamp_ms>(m_lease.t2_s) * 1000ULL);
-        m_expiry_ms = now_ms + (static_cast<core::timestamp_ms>(m_lease.lease_time_s) * 1000ULL);
+        m_t1_ms = lease_base_ms + (static_cast<core::timestamp_ms>(m_lease.t1_s) * 1000ULL);
+        m_t2_ms = lease_base_ms + (static_cast<core::timestamp_ms>(m_lease.t2_s) * 1000ULL);
+        m_expiry_ms =
+            lease_base_ms + (static_cast<core::timestamp_ms>(m_lease.lease_time_s) * 1000ULL);
 
         if (m_observer != nullptr)
         {
@@ -571,15 +608,12 @@ core::error dhcp_client::enter_selecting(netif::network_interface& nif,
     m_retry_ms = now_ms + static_cast<core::timestamp_ms>(m_backoff_ms);
 
     const build_params disc{
-        message_type::discover,
-        m_xid,
-        0U,
-        k_flag_broadcast,
-        nif.mac(),
-        netif::ipv4_address::any(),
-        netif::ipv4_address::any(),
-        netif::ipv4_address::any(),
-        true,
+        .type = message_type::discover,
+        .xid = m_xid,
+        .secs = 0U,
+        .flags = k_flag_broadcast,
+        .client_mac = nif.mac(),
+        .include_prl = true,
     };
     const core::error tx_err = send_dhcp(nif, netif::ipv4_address::broadcast(), disc);
     if (tx_err != core::error::ok)

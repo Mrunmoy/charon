@@ -30,7 +30,8 @@ struct option_scan_state
 };
 
 [[nodiscard]] core::error parse_option_block(const std::span<const uint8_t> block,
-                                             parsed_message& msg, option_scan_state& state) noexcept
+                                             const bool allow_overload, parsed_message& msg,
+                                             option_scan_state& state) noexcept
 {
     size_t pos = 0U;
     while (pos < block.size())
@@ -89,7 +90,8 @@ struct option_scan_state
                 }
                 break;
             case option_code::option_overload:
-                if (len == 1U)
+                // RFC 2131 Section 4.1: Option 52 is only valid in the main options field.
+                if (allow_overload && len == 1U)
                 {
                     state.overload = val[0];
                 }
@@ -163,17 +165,18 @@ core::result<parsed_message> parse_message(const std::span<const uint8_t> raw) n
     std::copy_n(raw.begin() + 28, 6U, msg.chaddr.octets.begin());
 
     option_scan_state state{};
-    const core::error opt_err = parse_option_block(raw.subspan(k_min_message_size), msg, state);
+    const core::error opt_err =
+        parse_option_block(raw.subspan(k_min_message_size), true, msg, state);
     if (opt_err != core::error::ok)
     {
         return opt_err;
     }
 
-    // RFC 2131 Section 4.1 / RFC 3396: Parse overloaded `file` (bit 0) and `sname` (bit 1) fields.
+    // RFC 2131 Section 4.1: Parse overloaded `file` (bit 0) and `sname` (bit 1) fields.
     if ((state.overload & 0x01U) != 0U)
     {
         const core::error file_err =
-            parse_option_block(raw.subspan<k_file_offset, k_file_len>(), msg, state);
+            parse_option_block(raw.subspan<k_file_offset, k_file_len>(), false, msg, state);
         if (file_err != core::error::ok)
         {
             return file_err;
@@ -182,7 +185,7 @@ core::result<parsed_message> parse_message(const std::span<const uint8_t> raw) n
     if ((state.overload & 0x02U) != 0U)
     {
         const core::error sname_err =
-            parse_option_block(raw.subspan<k_sname_offset, k_sname_len>(), msg, state);
+            parse_option_block(raw.subspan<k_sname_offset, k_sname_len>(), false, msg, state);
         if (sname_err != core::error::ok)
         {
             return sname_err;
@@ -205,7 +208,8 @@ core::result<size_t> write_message(const build_params& params,
         return core::error::invalid_length;
     }
 
-    std::fill_n(out.begin(), k_min_message_size, uint8_t{0U});
+    // RFC 951 / RFC 1542: Zero-fill entire 300-byte minimum BOOTP message area.
+    std::fill_n(out.begin(), k_max_tx_message_size, uint8_t{0U});
     out[0] = static_cast<uint8_t>(bootp_op::request);
     out[1] = k_htype_ethernet;
     out[2] = k_hlen_ethernet;
@@ -254,9 +258,9 @@ core::result<size_t> write_message(const build_params& params,
         out[pos++] = static_cast<uint8_t>(option_code::rebinding_time);
     }
 
-    // Option 255: End.
-    out[pos++] = static_cast<uint8_t>(option_code::end);
-    return pos;
+    // Option 255: End (trailing bytes up to 300 are already zero-padded).
+    out[pos] = static_cast<uint8_t>(option_code::end);
+    return k_max_tx_message_size;
 }
 
 } // namespace charon::dhcp

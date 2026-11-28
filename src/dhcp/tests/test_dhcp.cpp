@@ -488,33 +488,74 @@ TEST(dhcp_client, handles_nak_decline_release_and_retry_backoff)
     EXPECT_EQ(client.stats().tx_discover, 3U);
     pump_wire(drv_c, nif_c, eth_c, drv_s, nif_s, eth_s);
 
-    // Server replies with OFFER then NAK -> client receives NAK and restarts SELECTING.
+    // Server replies with OFFER then NAK -> client receives NAK, increments rx_nak, and restarts
+    // SELECTING with a fresh xid.
     server.silent = false;
     server.send_nak = true;
     const uint32_t xid_before_nak = client.xid();
     clk.advance_ms(16000U);
     ASSERT_EQ(client.service(nif_c), charon::core::error::ok);
-    // Run 2 rounds so DISCOVER -> OFFER -> REQUEST -> NAK completes, then stop before re-offering.
-    server.send_nak = false; // Second DISCOVER after NAK will succeed if we pump further.
-    // Force NAK on first REQUEST by setting send_nak=true and doing single-step wire transfer.
-    server.send_nak = true;
-    pump_wire(drv_c, nif_c, eth_c, drv_s, nif_s, eth_s);
-    EXPECT_GE(client.stats().rx_nak, 1U);
+    // Single-step wire: DISCOVER -> OFFER -> REQUEST -> NAK (4 hops, stop server before next
+    // DISCOVER so exact rx_nak == 1 and selecting state can be asserted).
+    EXPECT_EQ(charon::pal::mock::mock_frame_driver<16U>::transfer_wire(drv_c, drv_s), 1U);
+    {
+        charon::core::result<charon::core::packet_lease> rx = nif_s.poll_rx();
+        ASSERT_TRUE(rx.has_value());
+        EXPECT_EQ(eth_s.on_rx(nif_s, std::move(rx.value())), charon::core::error::ok);
+    }
+    EXPECT_EQ(charon::pal::mock::mock_frame_driver<16U>::transfer_wire(drv_s, drv_c), 1U);
+    {
+        charon::core::result<charon::core::packet_lease> rx = nif_c.poll_rx();
+        ASSERT_TRUE(rx.has_value());
+        EXPECT_EQ(eth_c.on_rx(nif_c, std::move(rx.value())), charon::core::error::ok);
+    }
+    EXPECT_EQ(client.state(), charon::dhcp::dhcp_state::requesting);
+    EXPECT_EQ(charon::pal::mock::mock_frame_driver<16U>::transfer_wire(drv_c, drv_s), 1U);
+    {
+        charon::core::result<charon::core::packet_lease> rx = nif_s.poll_rx();
+        ASSERT_TRUE(rx.has_value());
+        EXPECT_EQ(eth_s.on_rx(nif_s, std::move(rx.value())), charon::core::error::ok);
+    }
+    server.silent = true;
+    EXPECT_EQ(charon::pal::mock::mock_frame_driver<16U>::transfer_wire(drv_s, drv_c), 1U);
+    {
+        charon::core::result<charon::core::packet_lease> rx = nif_c.poll_rx();
+        ASSERT_TRUE(rx.has_value());
+        EXPECT_EQ(eth_c.on_rx(nif_c, std::move(rx.value())), charon::core::error::ok);
+    }
+    EXPECT_EQ(client.stats().rx_nak, 1U);
+    EXPECT_EQ(client.state(), charon::dhcp::dhcp_state::selecting);
     EXPECT_NE(client.xid(), xid_before_nak);
+    pump_wire(drv_c, nif_c, eth_c, drv_s, nif_s, eth_s);
 
-    // Now allow ACK -> client binds, then decline() sends DHCPDECLINE and restarts SELECTING.
+    // Allow ACK -> client binds, then decline() sends DHCPDECLINE and holds off for 10 s.
+    server.silent = false;
     server.send_nak = false;
     clk.advance_ms(64000U);
     ASSERT_EQ(client.service(nif_c), charon::core::error::ok);
     pump_wire(drv_c, nif_c, eth_c, drv_s, nif_s, eth_s);
     ASSERT_EQ(client.state(), charon::dhcp::dhcp_state::bound);
 
+    const uint32_t discovers_before_decline = client.stats().tx_discover;
     ASSERT_EQ(client.decline(nif_c), charon::core::error::ok);
     EXPECT_EQ(client.stats().tx_decline, 1U);
     EXPECT_TRUE(nif_c.ipv4().address.is_unspecified());
     EXPECT_EQ(client.state(), charon::dhcp::dhcp_state::selecting);
+    EXPECT_EQ(client.stats().tx_discover, discovers_before_decline);
+
+    // Before 10 s hold-off elapses, service() MUST NOT transmit DHCPDISCOVER.
+    clk.advance_ms(9999U);
+    ASSERT_EQ(client.service(nif_c), charon::core::error::ok);
+    EXPECT_EQ(client.stats().tx_discover, discovers_before_decline);
     pump_wire(drv_c, nif_c, eth_c, drv_s, nif_s, eth_s);
     EXPECT_EQ(server.rx_decline, 1U);
+    EXPECT_EQ(client.state(), charon::dhcp::dhcp_state::selecting);
+
+    // Once 10 s hold-off elapses, discovery resumes and binds.
+    clk.advance_ms(1U);
+    ASSERT_EQ(client.service(nif_c), charon::core::error::ok);
+    EXPECT_EQ(client.stats().tx_discover, discovers_before_decline + 1U);
+    pump_wire(drv_c, nif_c, eth_c, drv_s, nif_s, eth_s);
     ASSERT_EQ(client.state(), charon::dhcp::dhcp_state::bound);
 
     // release() sends DHCPRELEASE, clears IP, and stops client.
@@ -526,4 +567,91 @@ TEST(dhcp_client, handles_nak_decline_release_and_retry_backoff)
     EXPECT_EQ(server.rx_release, 1U);
     EXPECT_EQ(pool_c.available(), 8U);
     EXPECT_EQ(pool_s.available(), 8U);
+}
+
+TEST(dhcp_client, observer_stop_on_lease_lost_stays_idle)
+{
+    class stop_on_lost final : public charon::dhcp::dhcp_observer
+    {
+    public:
+        explicit stop_on_lost(charon::dhcp::dhcp_client& c) noexcept
+            : m_client(c)
+        {
+        }
+        void on_dhcp_event(const charon::dhcp::dhcp_event event,
+                           const charon::dhcp::lease_info& /*lease*/) noexcept override
+        {
+            if (event == charon::dhcp::dhcp_event::lease_lost)
+            {
+                ++lost_count;
+                stop_err = m_client.stop();
+            }
+        }
+        size_t lost_count{0};
+        charon::core::error stop_err{charon::core::error::ok};
+
+    private:
+        charon::dhcp::dhcp_client& m_client;
+    };
+
+    const std::array<uint8_t, 6> mac_c = {0x02U, 0xCCU, 0x00U, 0x00U, 0x00U, 0x03U};
+    const std::array<uint8_t, 6> mac_s = {0x02U, 0x55U, 0x00U, 0x00U, 0x00U, 0x04U};
+    const charon::netif::ipv4_address srv_ip =
+        charon::netif::ipv4_address::from_octets(10U, 0U, 70U, 1U);
+    const charon::netif::ipv4_address offer_ip =
+        charon::netif::ipv4_address::from_octets(10U, 0U, 70U, 20U);
+    const charon::netif::ipv4_address mask =
+        charon::netif::ipv4_address::from_octets(255U, 255U, 255U, 0U);
+
+    charon::pal::mock::mock_clock clk(0U);
+    charon::pal::mock::mock_frame_driver<16U> drv_c(mac_c);
+    charon::pal::mock::mock_frame_driver<16U> drv_s(mac_s);
+    charon::core::packet_pool<1600U, 8U, 64U> pool_c;
+    charon::core::packet_pool<1600U, 8U, 64U> pool_s;
+    charon::core::event_bus<4U, 16U> bus_c;
+    charon::core::event_bus<4U, 16U> bus_s;
+
+    charon::netif::network_interface nif_c(0U, {drv_c, pool_c, bus_c});
+    charon::netif::network_interface nif_s(1U, {drv_s, pool_s, bus_s});
+    ASSERT_EQ(nif_s.set_ipv4_config({srv_ip, mask, charon::netif::ipv4_address::any()}),
+              charon::core::error::ok);
+
+    charon::eth::ethernet_layer eth_c;
+    charon::eth::ethernet_layer eth_s;
+    charon::arp::arp_layer arp_c({eth_c, bus_c, clk});
+    charon::arp::arp_layer arp_s({eth_s, bus_s, clk});
+    charon::ipv4::ipv4_layer ip_c({eth_c, arp_c});
+    charon::ipv4::ipv4_layer ip_s({eth_s, arp_s});
+    charon::udp::udp_layer udp_c({ip_c, nullptr});
+    charon::udp::udp_layer udp_s({ip_s, nullptr});
+
+    ASSERT_EQ(eth_c.register_handler(charon::eth::ethertype::arp, arp_c), charon::core::error::ok);
+    ASSERT_EQ(eth_c.register_handler(charon::eth::ethertype::ipv4, ip_c), charon::core::error::ok);
+    ASSERT_EQ(ip_c.register_handler(charon::ipv4::protocol::udp, udp_c), charon::core::error::ok);
+    ASSERT_EQ(eth_s.register_handler(charon::eth::ethertype::arp, arp_s), charon::core::error::ok);
+    ASSERT_EQ(eth_s.register_handler(charon::eth::ethertype::ipv4, ip_s), charon::core::error::ok);
+    ASSERT_EQ(ip_s.register_handler(charon::ipv4::protocol::udp, udp_s), charon::core::error::ok);
+
+    mock_dhcp_server server(udp_s, srv_ip, offer_ip);
+    ASSERT_TRUE(
+        udp_s.bind({charon::dhcp::k_server_port, charon::netif::ipv4_address::any(), server})
+            .has_value());
+
+    charon::dhcp::dhcp_client client({udp_c, clk, nullptr});
+    stop_on_lost obs(client);
+    ASSERT_EQ(client.start(nif_c, &obs), charon::core::error::ok);
+    pump_wire(drv_c, nif_c, eth_c, drv_s, nif_s, eth_s);
+    ASSERT_EQ(client.state(), charon::dhcp::dhcp_state::bound);
+
+    // Silence server and expire lease: observer calls stop(), client MUST remain idle.
+    server.silent = true;
+    clk.advance_ms(60000U);
+    ASSERT_EQ(client.service(nif_c), charon::core::error::ok);
+    clk.advance_ms(45000U);
+    ASSERT_EQ(client.service(nif_c), charon::core::error::ok);
+    clk.advance_ms(15000U);
+    ASSERT_EQ(client.service(nif_c), charon::core::error::ok);
+    EXPECT_EQ(obs.lost_count, 1U);
+    EXPECT_EQ(obs.stop_err, charon::core::error::ok);
+    EXPECT_EQ(client.state(), charon::dhcp::dhcp_state::idle);
 }

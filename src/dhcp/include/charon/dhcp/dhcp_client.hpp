@@ -25,7 +25,7 @@ namespace charon::dhcp
 enum class dhcp_state : uint8_t
 {
     idle = 0,   ///< Client stopped; UDP port 68 unbound.
-    selecting,  ///< Sent DHCPDISCOVER; waiting for DHCPOFFER.
+    selecting,  ///< Waiting to send or awaiting DHCPOFFER for DHCPDISCOVER.
     requesting, ///< Sent DHCPREQUEST for an offer; waiting for DHCPACK/NAK.
     bound,      ///< Active lease configured on the network interface.
     renewing,   ///< T1 elapsed; unicasting DHCPREQUEST to leasing server.
@@ -40,18 +40,18 @@ enum class dhcp_event : uint8_t
     lease_lost,      ///< Lease expired or rejected via DHCPNAK; interface IP cleared.
 };
 
-/// @brief Active DHCPv4 lease parameters.
+/// @brief Active DHCPv4 lease parameters (valid in BOUND, RENEWING, and REBINDING states).
 struct lease_info
 {
-    netif::ipv4_address address{};
-    netif::ipv4_address netmask{};
-    netif::ipv4_address gateway{};
-    netif::ipv4_address server_id{};
-    std::array<netif::ipv4_address, k_max_dns_servers> dns_servers{};
-    uint8_t dns_count{0};
-    uint32_t lease_time_s{0};
-    uint32_t t1_s{0};
-    uint32_t t2_s{0};
+    netif::ipv4_address address{};   ///< Assigned client IPv4 address.
+    netif::ipv4_address netmask{};   ///< Assigned subnet mask (Option 1).
+    netif::ipv4_address gateway{};   ///< Default router IPv4 address (Option 3).
+    netif::ipv4_address server_id{}; ///< Leasing DHCP server identifier (Option 54).
+    std::array<netif::ipv4_address, k_max_dns_servers> dns_servers{}; ///< Option 6 DNS servers.
+    uint8_t dns_count{0};     ///< Valid entries in dns_servers.
+    uint32_t lease_time_s{0}; ///< Total lease lifetime in seconds (Option 51).
+    uint32_t t1_s{0};         ///< Renewal timer T1 in seconds (Option 58 or 0.5 * lease).
+    uint32_t t2_s{0};         ///< Rebinding timer T2 in seconds (Option 59 or 0.875 * lease).
 };
 
 /// @brief Non-owning observer notified of DHCPv4 lease lifecycle events.
@@ -81,25 +81,27 @@ struct dhcp_deps
 /// @brief Configurable retry and backoff parameters for @ref dhcp_client.
 struct dhcp_config
 {
-    uint32_t initial_retry_ms{4000U}; ///< Initial retransmission timeout (RFC 2131: 4 s).
-    uint32_t max_retry_ms{64000U};    ///< Maximum exponential backoff cap (RFC 2131: 64 s).
-    uint8_t max_request_retries{4U};  ///< REQUESTING retries before falling back to SELECTING.
+    uint32_t initial_retry_ms{4000U};    ///< Initial retransmission timeout (RFC 2131: 4 s).
+    uint32_t max_retry_ms{64000U};       ///< Maximum exponential backoff cap (RFC 2131: 64 s).
+    uint32_t decline_backoff_ms{10000U}; ///< Hold-off after DHCPDECLINE (RFC 2131 §3.1.5: 10 s).
+    uint8_t max_request_retries{4U};     ///< REQUESTING retries before falling back to SELECTING.
 };
 
 /// @brief Cumulative DHCPv4 client counters.
 struct dhcp_stats
 {
-    uint32_t tx_discover{0};
-    uint32_t tx_request{0};
-    uint32_t tx_release{0};
-    uint32_t tx_decline{0};
-    uint32_t rx_offer{0};
-    uint32_t rx_ack{0};
-    uint32_t rx_nak{0};
-    uint32_t rx_ignored{0};
-    uint32_t rx_malformed{0};
-    uint32_t tx_errors{0};
-    uint32_t entropy_failures{0};
+    uint32_t tx_discover{0};      ///< DHCPDISCOVER messages transmitted.
+    uint32_t tx_request{0};       ///< DHCPREQUEST messages transmitted.
+    uint32_t tx_release{0};       ///< DHCPRELEASE messages transmitted.
+    uint32_t tx_decline{0};       ///< DHCPDECLINE messages transmitted.
+    uint32_t rx_offer{0};         ///< Valid DHCPOFFER messages accepted.
+    uint32_t rx_ack{0};           ///< Valid DHCPACK messages accepted.
+    uint32_t rx_nak{0};           ///< Matching DHCPNAK messages received.
+    uint32_t rx_ignored{0};       ///< Inbound datagrams ignored (wrong xid/MAC/server/state).
+    uint32_t rx_malformed{0};     ///< Inbound datagrams failing wire-format validation.
+    uint32_t tx_errors{0};        ///< Outbound serialization or UDP transmission errors.
+    uint32_t cfg_errors{0};       ///< Interface IPv4 configuration update failures.
+    uint32_t entropy_failures{0}; ///< Entropy source failures that fell back to sequential xid.
 };
 
 /// @brief Zero-allocation RFC 2131 DHCPv4 client state machine.
@@ -150,8 +152,8 @@ public:
     /// @return @ref core::error::ok, @ref core::error::invalid_state, or a TX/unbind error.
     [[nodiscard]] core::error release(netif::network_interface& nif) noexcept;
 
-    /// @brief Send DHCPDECLINE (e.g., after RFC 5227 ACD conflict), clear IP, and restart
-    /// discovery.
+    /// @brief Send DHCPDECLINE (e.g., after RFC 5227 ACD conflict), clear IP, and schedule
+    ///        re-discovery after @ref dhcp_config::decline_backoff_ms (RFC 2131 Section 3.1.5).
     /// @param nif Network interface whose offered/bound IP conflicted.
     /// @return @ref core::error::ok, @ref core::error::invalid_state, or a TX error.
     [[nodiscard]] core::error decline(netif::network_interface& nif) noexcept;
@@ -200,6 +202,7 @@ private:
     uint32_t m_xid{0};
     uint32_t m_xid_fallback{0x43484152U};
     core::timestamp_ms m_start_ms{0};
+    core::timestamp_ms m_request_sent_ms{0};
     core::timestamp_ms m_retry_ms{0};
     uint32_t m_backoff_ms{0};
     uint8_t m_request_retries{0};
