@@ -8,9 +8,9 @@
   - **Milestone 3 — UDP:** Complete (PR #6 `charon::udp`, RFC 768 / 1122 §4.1 / 6056 / 8085; 35/35 tests passing, 22.0 KiB `-Os` flash, 0 forbidden symbols)
   - **Milestone 4 — Network Configuration:** Complete (PR #7 `charon::acd`, PR #8 `charon::dhcp`, PR #9 `charon::dns`; 51/51 tests passing, 36.9 KiB `-Os` flash, 0 forbidden symbols)
   - **Milestone 5 — TCP:** Complete (PR #10 `charon::tcp` primitives + PR #11 `tcp_layer` engine; 65/65 tests passing, 0 forbidden symbols)
-  - **Milestone 6 (1/2) — IPv6 Core:** Complete (`charon::ipv6` + `netif::ipv6_address` / `ipv6_config`)
-- **Next Milestone:** Milestone 6 (2/2) — ICMPv6, Neighbor Discovery & SLAAC (`charon::icmpv6`, `charon::ndp`)
+  - **Milestone 6 — IPv6, ICMPv6, NDP & SLAAC:** Complete (PR #12 `charon::ipv6` + PR #13 `charon::icmpv6`)
+- **Next Milestone:** Milestone 7 — Advanced Embedded Protocols (802.1Q VLAN, IGMPv2, SNTPv4, HTTP/1.1, TLS seam)
 - **Last Updated:** 2026-11-29
 
 ## Exact Next Actions
-1. Implement **Milestone 6 (2/2) — ICMPv6, NDP & SLAAC** (`feat/m6-icmpv6-ndp`): RFC 4443 ICMPv6 Echo/Error, RFC 4861 NS/NA Neighbor Cache & RS/RA, RFC 4862 SLAAC + DAD.
+1. Start **Milestone 7 (1/2) — IEEE 802.1Q VLAN & IGMPv2** (`feat/m7-vlan-igmp`): 802.1Q tagging in `charon::eth` and RFC 2236 IGMPv2 host membership in `charon::igmp`.
