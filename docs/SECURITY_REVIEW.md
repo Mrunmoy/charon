@@ -11,7 +11,7 @@
 
 | Module | Review Status | Key Mitigations | Open Findings |
 |---|---|---|---|
-| Core (`byte_reader`, `packet_buffer`, `event_bus`) | Pending M1 | Bounds-checked spans, bounded queues, non-recursive dispatch | None yet |
+| Core (`byte_reader`, `checksum`, `packet_buffer`, `event_bus`) | Reviewed (M1) | Fixed-extent span helpers, `memmove` overlap safety, carry-folded checksum, generational handles, non-recursive dispatch | None |
 | Ethernet / ARP | Pending M2 | Frame length checks, bounded ARP table & pending slots | None yet |
 | IPv4 / ICMPv4 | Pending M2 | IHL/total-length/checksum validation, bounded reassembly, no Source Quench | None yet |
 | UDP | Pending M3 | Length and pseudo-header checksum validation | None yet |

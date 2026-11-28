@@ -3,7 +3,7 @@
 `charon` is developed hardware-free using strict Test-Driven Development (TDD) with GoogleTest / GoogleMock on Linux host builds.
 
 ## 1. Test Pyramid
-1. **Unit Tests (per module `src/<mod>/test/test_<mod>.cpp`):**
+1. **Unit Tests (per module `src/<mod>/tests/test_<mod>.cpp`):**
    - Pure deterministic logic, bounds-checked parsing/serialization, checksums, state transitions, wraparound arithmetic, and explicit resource-exhaustion paths.
    - Zero real-time sleeps: all timing uses injected `mock_clock` with explicit `advance_ms()`.
    - Deterministic `mock_entropy` for reproducible sequence numbers, XIDs, and TXIDs.

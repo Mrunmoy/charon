@@ -23,12 +23,16 @@ All memory in `charon` is statically allocated at compile time or owned by the c
 
 ## 2. Measured Subsystem Static Consumption
 
-*Populated with actual `sizeof(...)` and linker map measurements as each milestone lands.*
+*Measured on x86_64 (`g++ 11.4.0 -std=c++20 -fno-exceptions -fno-rtti`); ARM Cortex-M/A9 sizes will be added upon cross-compile validation.*
 
 | Subsystem | Type / Object | Measured Size (Bytes) | Milestone |
 |---|---|---|---|
-| Core | *Pending Milestone 1 build* | — | M1 |
-| PAL / Netif | *Pending Milestone 1 build* | — | M1 |
+| Core | `packet_buffer` | `32` | M1 |
+| Core | `packet_lease` | `16` | M1 |
+| Core | `packet_pool<1600, 16, 64>` | `26368` | M1 |
+| Core | `event_bus<16, 32>` | `944` | M1 |
+| Core | `timer_scheduler<32>` | `1296` | M1 |
+| Netif | `network_interface` | `72` | M1 |
 | Ethernet / ARP | *Pending Milestone 2 build* | — | M2 |
 | IPv4 / ICMPv4 | *Pending Milestone 2 build* | — | M2 |
 | UDP | *Pending Milestone 3 build* | — | M3 |

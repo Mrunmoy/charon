@@ -15,8 +15,8 @@ Normative keywords follow RFC 2119 and RFC 8174 (`MUST`, `MUST NOT`, `SHOULD`, `
 
 | Requirement ID | RFC | Section | Level | Requirement | Implementation | Test | Status |
 |---|---|---|---|---|---|---|---|
-| `CKSUM-001` | RFC 1071 | 1, 4 | MUST | Compute 16-bit one's complement of the one's complement sum of 16-bit words (network byte order) | `src/core/checksum.cpp` | `src/core/test/test_core.cpp` (`core_checksum.*`) | Implemented & Tested |
-| `CKSUM-002` | RFC 1071 | 1 | MUST | Handle odd-length payloads by zero-padding the trailing octet during accumulation | `src/core/checksum.cpp` | `src/core/test/test_core.cpp` (`core_checksum.odd_length_buffer`) | Implemented & Tested |
+| `CKSUM-001` | RFC 1071 | 1, 4 | MUST | Compute 16-bit one's complement of the one's complement sum of 16-bit words (network byte order) | `src/core/checksum.cpp` | `src/core/tests/test_core.cpp` (`core_checksum.*`) | Implemented & Tested |
+| `CKSUM-002` | RFC 1071 | 1 | MUST | Handle odd-length payloads by zero-padding the trailing octet during accumulation | `src/core/checksum.cpp` | `src/core/tests/test_core.cpp` (`core_checksum.odd_length_buffer`) | Implemented & Tested |
 | `ETH-001` | RFC 894 | 2 | MUST | Encapsulate IPv4 datagrams in Ethernet II frames with EtherType `0x0800` and max payload 1500 octets | Pending (`src/eth/`) | Pending (`test_eth.cpp`) | Not Implemented |
 | `ARP-001` | RFC 826 | Packet Reception | MUST | Validate hardware type Ethernet (`1`), protocol type IPv4 (`0x0800`), hlen `6`, plen `4` | Pending (`src/arp/`) | Pending (`test_arp.cpp`) | Not Implemented |
 | `ARP-002` | RFC 826 | Packet Reception | MUST | Reply to ARP requests targeting a local interface IPv4 address | Pending (`src/arp/`) | Pending (`test_arp.cpp`) | Not Implemented |

@@ -27,4 +27,4 @@ Changes to frozen shared contracts (`src/core/include/`, `src/pal/include/`, `sr
 ## Phase Execution Status
 - **Phase A (Parallel Investigation):** Complete (`ms-os`/lwIP, `ms-runloop`/`ms-ringbuffer`/HelixDrift CMake, RFC corpus).
 - **Phase B (Common Architecture):** Complete (`v0.1.0-m0` contracts frozen in `docs/ARCHITECTURE.md`).
-- **Phase C (Milestone 1 Implementation):** Ready to launch parallel workstreams for `src/core/`, `src/pal/`, and `src/netif/` once base `core/error.hpp` and `core/result.hpp` contracts are committed.
+- **Phase C (Milestone 1 Implementation):** Complete (`src/core/`, `src/pal/`, `src/netif/`). Milestone 2 (`eth`, `arp`, `ipv4`, `icmp`) next.

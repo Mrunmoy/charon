@@ -2,11 +2,11 @@
 
 *Summary roll-up derived from `docs/RFC_TRACEABILITY.md` and automated test runs.*
 
-## Current Summary (Milestone 0)
+## Current Summary (Milestone 1 Complete)
 
 | Protocol | Authoritative RFCs | Status |
 |---|---|---|
-| Checksum | RFC 1071, 1141, 1624 | Not Implemented (Scheduled M1) |
+| Checksum | RFC 1071 | Implemented & Tested (`src/core/checksum.cpp`, `src/core/tests/test_core.cpp`) |
 | Ethernet / ARP | RFC 894, 826, 5227 | Not Implemented (Scheduled M2 / M4) |
 | IPv4 / ICMPv4 | RFC 791, 792, 919, 922, 6633, 6864, 6918 | Not Implemented (Scheduled M2) |
 | UDP | RFC 768, 8085 | Not Implemented (Scheduled M3) |
