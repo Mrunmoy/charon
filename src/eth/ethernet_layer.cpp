@@ -3,6 +3,7 @@
 
 #include "charon/eth/ethernet_layer.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <utility>
 
@@ -73,8 +74,9 @@ core::error ethernet_layer::on_rx(netif::network_interface& nif, core::packet_le
         return core::error::invalid_argument;
     }
 
-    const size_t max_frame = k_header_size + static_cast<size_t>(nif.mtu());
-    if (frame->length() > max_frame)
+    // RFC 894 caps Ethernet II payload at 1500 octets regardless of driver MTU.
+    const size_t max_payload = std::min<size_t>(nif.mtu(), k_max_payload_size);
+    if (frame->length() > k_header_size + max_payload)
     {
         ++m_stats.rx_malformed;
         return core::error::invalid_length;
@@ -85,6 +87,20 @@ core::error ethernet_layer::on_rx(netif::network_interface& nif, core::packet_le
     {
         ++m_stats.rx_malformed;
         return hdr.err();
+    }
+
+    // IEEE 802.3 requires a unicast source MAC; drop frames with group bit set in src.
+    if (hdr.value().src.is_multicast())
+    {
+        ++m_stats.rx_malformed;
+        return core::error::malformed_packet;
+    }
+
+    // Drop reflected frames sourced from our own MAC unless promiscuous.
+    if (!m_promiscuous && hdr.value().src == nif.mac())
+    {
+        ++m_stats.rx_filtered;
+        return core::error::ok;
     }
 
     if (!accept_destination(nif, hdr.value().dst))
@@ -100,6 +116,7 @@ core::error ethernet_layer::on_rx(netif::network_interface& nif, core::packet_le
         return core::error::unsupported_protocol;
     }
 
+    // parse_header() already validated length >= k_header_size, but check explicitly per standard.
     const core::error pull_err = frame->pull(k_header_size);
     if (pull_err != core::error::ok)
     {
@@ -119,7 +136,9 @@ core::error ethernet_layer::transmit(netif::network_interface& nif, const tx_par
         ++m_stats.tx_errors;
         return core::error::invalid_argument;
     }
-    if (payload->length() > static_cast<size_t>(nif.mtu()))
+
+    const size_t max_payload = std::min<size_t>(nif.mtu(), k_max_payload_size);
+    if (payload->length() > max_payload)
     {
         ++m_stats.tx_errors;
         return core::error::invalid_length;
@@ -173,7 +192,8 @@ bool ethernet_layer::accept_destination(const netif::network_interface& nif,
     {
         return true;
     }
-    return dst == nif.mac() || dst.is_broadcast() || dst.is_multicast();
+    // is_multicast() covers both multicast and broadcast (I/G bit set).
+    return dst == nif.mac() || dst.is_multicast();
 }
 
 ethertype_handler* ethernet_layer::find_handler(const uint16_t type) const noexcept

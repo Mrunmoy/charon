@@ -13,6 +13,7 @@
 
 #include <array>
 #include <cstdint>
+#include <span>
 #include <utility>
 
 namespace
@@ -43,6 +44,18 @@ public:
     charon::core::error m_return_err{charon::core::error::ok};
 };
 
+[[nodiscard]] charon::core::packet_lease
+make_frame(charon::core::packet_allocator& pool, const charon::eth::frame_header& hdr,
+           const size_t total_len = charon::eth::k_min_frame_size)
+{
+    charon::core::result<charon::core::packet_lease> lease = charon::core::acquire_packet(pool, 0U);
+    EXPECT_TRUE(lease.has_value());
+    charon::core::result<std::span<uint8_t>> span = lease.value()->append(total_len);
+    EXPECT_TRUE(span.has_value());
+    EXPECT_EQ(charon::eth::write_header(hdr, span.value()), charon::core::error::ok);
+    return std::move(lease.value());
+}
+
 } // namespace
 
 TEST(eth_frame, parse_and_serialize_round_trip)
@@ -58,7 +71,7 @@ TEST(eth_frame, parse_and_serialize_round_trip)
     EXPECT_EQ(raw[12], 0x08U);
     EXPECT_EQ(raw[13], 0x06U);
 
-    const auto parsed = charon::eth::parse_header(raw);
+    const charon::core::result<charon::eth::frame_header> parsed = charon::eth::parse_header(raw);
     ASSERT_TRUE(parsed.has_value());
     EXPECT_EQ(parsed.value().dst, expected.dst);
     EXPECT_EQ(parsed.value().src, expected.src);
@@ -107,8 +120,7 @@ TEST(eth_layer, tx_encapsulation_padding_and_rx_dispatch_over_wire)
     EXPECT_EQ(eth_b.register_handler(charon::eth::ethertype::ipv4, ipv4_handler),
               charon::core::error::already_exists);
 
-    // Transmit a short 4-byte payload from A to B; Ethernet pads to 60 bytes.
-    auto lease = pool_a.acquire(64U);
+    charon::core::result<charon::core::packet_lease> lease = pool_a.acquire(64U);
     ASSERT_TRUE(lease.has_value());
     const std::array<uint8_t, 4> payload = {0x45U, 0x00U, 0x00U, 0x14U};
     ASSERT_EQ(lease.value()->append_bytes(payload), charon::core::error::ok);
@@ -118,9 +130,8 @@ TEST(eth_layer, tx_encapsulation_padding_and_rx_dispatch_over_wire)
     EXPECT_EQ(eth_a.stats().tx_sent, 1U);
     EXPECT_EQ(pool_a.available(), 4U);
 
-    // Transfer over virtual wire and receive on B.
     EXPECT_EQ(charon::pal::mock::mock_frame_driver<8U>::transfer_wire(drv_a, drv_b), 1U);
-    auto rx_frame = nif_b.poll_rx();
+    charon::core::result<charon::core::packet_lease> rx_frame = nif_b.poll_rx();
     ASSERT_TRUE(rx_frame.has_value());
     EXPECT_EQ(rx_frame.value()->length(), charon::eth::k_min_frame_size);
 
@@ -133,13 +144,15 @@ TEST(eth_layer, tx_encapsulation_padding_and_rx_dispatch_over_wire)
     EXPECT_EQ(pool_b.available(), 4U);
 }
 
-TEST(eth_layer, filters_foreign_unicast_and_propagates_handler_errors)
+TEST(eth_layer, mac_filtering_source_validation_and_error_propagation)
 {
     const std::array<uint8_t, 6> local_mac = {0x02U, 0x00U, 0x00U, 0x00U, 0x00U, 0x01U};
+    const std::array<uint8_t, 6> peer_mac = {0x02U, 0x00U, 0x00U, 0x00U, 0x00U, 0x02U};
     const std::array<uint8_t, 6> foreign_mac = {0x02U, 0x00U, 0x00U, 0x00U, 0x00U, 0x99U};
+    const std::array<uint8_t, 6> mcast_mac = {0x01U, 0x00U, 0x5EU, 0x00U, 0x00U, 0x01U};
 
     charon::pal::mock::mock_frame_driver<4U> drv(local_mac);
-    charon::core::packet_pool<256U, 4U, 64U> pool;
+    charon::core::packet_pool<1600U, 4U, 64U> pool;
     charon::core::event_bus<4U, 8U> bus;
     charon::netif::network_interface nif(0U, {drv, pool, bus});
 
@@ -147,29 +160,109 @@ TEST(eth_layer, filters_foreign_unicast_and_propagates_handler_errors)
     capture_handler handler;
     ASSERT_EQ(eth.register_handler(charon::eth::ethertype::ipv4, handler), charon::core::error::ok);
 
-    // Frame addressed to a foreign unicast MAC is filtered cleanly.
-    auto pkt = pool.acquire(0U);
-    ASSERT_TRUE(pkt.has_value());
-    auto span = pkt.value()->append(charon::eth::k_min_frame_size);
-    ASSERT_TRUE(span.has_value());
-    const charon::eth::frame_header foreign_hdr{
-        {foreign_mac},
-        charon::netif::mac_address::zero(),
+    // Reject multicast source MAC (IEEE 802.3 requires unicast src).
+    const charon::eth::frame_header bad_src_hdr{
+        {local_mac},
+        {mcast_mac},
         static_cast<uint16_t>(charon::eth::ethertype::ipv4),
     };
-    ASSERT_EQ(charon::eth::write_header(foreign_hdr, span.value()), charon::core::error::ok);
-    EXPECT_EQ(eth.on_rx(nif, std::move(pkt.value())), charon::core::error::ok);
-    EXPECT_EQ(handler.m_calls, 0U);
-    EXPECT_EQ(eth.stats().rx_filtered, 1U);
+    EXPECT_EQ(eth.on_rx(nif, make_frame(pool, bad_src_hdr)), charon::core::error::malformed_packet);
+    EXPECT_EQ(eth.stats().rx_malformed, 1U);
 
-    // Promiscuous mode accepts the foreign unicast frame and propagates handler error.
+    // Filter reflected frames sourced from our own MAC.
+    const charon::eth::frame_header reflected_hdr{
+        charon::netif::mac_address::broadcast(),
+        {local_mac},
+        static_cast<uint16_t>(charon::eth::ethertype::ipv4),
+    };
+    EXPECT_EQ(eth.on_rx(nif, make_frame(pool, reflected_hdr)), charon::core::error::ok);
+    EXPECT_EQ(eth.stats().rx_filtered, 1U);
+    EXPECT_EQ(handler.m_calls, 0U);
+
+    // Accept broadcast and multicast destinations from a valid unicast peer.
+    const charon::eth::frame_header bcast_hdr{
+        charon::netif::mac_address::broadcast(),
+        {peer_mac},
+        static_cast<uint16_t>(charon::eth::ethertype::ipv4),
+    };
+    EXPECT_EQ(eth.on_rx(nif, make_frame(pool, bcast_hdr)), charon::core::error::ok);
+    const charon::eth::frame_header mcast_hdr{
+        {mcast_mac},
+        {peer_mac},
+        static_cast<uint16_t>(charon::eth::ethertype::ipv4),
+    };
+    EXPECT_EQ(eth.on_rx(nif, make_frame(pool, mcast_hdr)), charon::core::error::ok);
+    EXPECT_EQ(handler.m_calls, 2U);
+
+    // Foreign unicast filtered normally, accepted in promiscuous mode, propagates handler error.
+    const charon::eth::frame_header foreign_hdr{
+        {foreign_mac},
+        {peer_mac},
+        static_cast<uint16_t>(charon::eth::ethertype::ipv4),
+    };
+    EXPECT_EQ(eth.on_rx(nif, make_frame(pool, foreign_hdr)), charon::core::error::ok);
+    EXPECT_EQ(eth.stats().rx_filtered, 2U);
+
     eth.set_promiscuous(true);
     handler.m_return_err = charon::core::error::malformed_packet;
-    auto pkt2 = pool.acquire(0U);
-    ASSERT_TRUE(pkt2.has_value());
-    auto span2 = pkt2.value()->append(charon::eth::k_min_frame_size);
-    ASSERT_TRUE(span2.has_value());
-    ASSERT_EQ(charon::eth::write_header(foreign_hdr, span2.value()), charon::core::error::ok);
-    EXPECT_EQ(eth.on_rx(nif, std::move(pkt2.value())), charon::core::error::malformed_packet);
-    EXPECT_EQ(handler.m_calls, 1U);
+    EXPECT_EQ(eth.on_rx(nif, make_frame(pool, foreign_hdr)), charon::core::error::malformed_packet);
+    EXPECT_EQ(handler.m_calls, 3U);
+}
+
+TEST(eth_layer, handler_table_limits_and_error_paths)
+{
+    const std::array<uint8_t, 6> local_mac = {0x02U, 0x00U, 0x00U, 0x00U, 0x00U, 0x01U};
+    const std::array<uint8_t, 6> peer_mac = {0x02U, 0x00U, 0x00U, 0x00U, 0x00U, 0x02U};
+
+    charon::pal::mock::mock_frame_driver<4U> drv(local_mac);
+    charon::core::packet_pool<1600U, 4U, 64U> pool;
+    charon::core::event_bus<4U, 8U> bus;
+    charon::netif::network_interface nif(0U, {drv, pool, bus});
+
+    charon::eth::ethernet_layer eth;
+    capture_handler handler;
+
+    // Fill all k_max_handlers slots, verify table_full and unregister.
+    for (uint16_t i = 0U; i < charon::eth::ethernet_layer::k_max_handlers; ++i)
+    {
+        const charon::eth::ethertype type = static_cast<charon::eth::ethertype>(0x8800U + i);
+        EXPECT_EQ(eth.register_handler(type, handler), charon::core::error::ok);
+    }
+    EXPECT_EQ(eth.register_handler(charon::eth::ethertype::ipv4, handler),
+              charon::core::error::table_full);
+    EXPECT_EQ(eth.unregister_handler(charon::eth::ethertype::ipv4), charon::core::error::not_found);
+    EXPECT_EQ(eth.unregister_handler(static_cast<charon::eth::ethertype>(0x8800U)),
+              charon::core::error::ok);
+
+    // Unhandled EtherType returns unsupported_protocol.
+    const charon::eth::frame_header arp_hdr{
+        {local_mac},
+        {peer_mac},
+        static_cast<uint16_t>(charon::eth::ethertype::arp),
+    };
+    EXPECT_EQ(eth.on_rx(nif, make_frame(pool, arp_hdr)), charon::core::error::unsupported_protocol);
+    EXPECT_EQ(eth.stats().rx_unhandled, 1U);
+
+    // Null leases rejected.
+    EXPECT_EQ(eth.on_rx(nif, charon::core::packet_lease{}), charon::core::error::invalid_argument);
+    const charon::eth::tx_params params{{peer_mac}, charon::eth::ethertype::ipv4};
+    EXPECT_EQ(eth.transmit(nif, params, charon::core::packet_lease{}),
+              charon::core::error::invalid_argument);
+
+    // Oversize RX frame (> 1514 bytes) rejected.
+    EXPECT_EQ(eth.on_rx(nif, make_frame(pool, arp_hdr, charon::eth::k_header_size + 1501U)),
+              charon::core::error::invalid_length);
+
+    // Oversize TX payload (> 1500 bytes) rejected.
+    charon::core::result<charon::core::packet_lease> big_tx = pool.acquire(64U);
+    ASSERT_TRUE(big_tx.has_value());
+    ASSERT_TRUE(big_tx.value()->append(1501U).has_value());
+    EXPECT_EQ(eth.transmit(nif, params, std::move(big_tx.value())),
+              charon::core::error::invalid_length);
+
+    // Missing headroom on TX rejected.
+    charon::core::result<charon::core::packet_lease> no_headroom = pool.acquire(0U);
+    ASSERT_TRUE(no_headroom.has_value());
+    EXPECT_EQ(eth.transmit(nif, params, std::move(no_headroom.value())),
+              charon::core::error::invalid_length);
 }

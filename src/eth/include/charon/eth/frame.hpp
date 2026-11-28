@@ -34,7 +34,9 @@ enum class ethertype : uint16_t
 {
     ipv4 = 0x0800U, ///< Internet Protocol version 4 (RFC 894).
     arp = 0x0806U,  ///< Address Resolution Protocol (RFC 826).
-    vlan = 0x8100U, ///< IEEE 802.1Q VLAN-tagged frame.
+    /// @brief IEEE 802.1Q VLAN tag TPID.
+    /// @note Tagged frames are passed through raw until Milestone 7 adds 802.1Q TCI decoding.
+    vlan = 0x8100U,
     ipv6 = 0x86DDU, ///< Internet Protocol version 6 (RFC 2464).
 };
 
@@ -57,8 +59,8 @@ struct frame_header
 /// @brief Serialize an Ethernet II header into the first 14 bytes of @p out.
 /// @param header Header fields to serialize.
 /// @param[out] out Destination span (must be at least @ref k_header_size bytes).
-/// @return @ref core::error::ok or @ref core::error::invalid_length / @ref
-/// core::error::invalid_argument.
+/// @return @ref core::error::ok, @ref core::error::invalid_length, or
+///         @ref core::error::invalid_argument.
 [[nodiscard]] core::error write_header(const frame_header& header, std::span<uint8_t> out) noexcept;
 
 } // namespace charon::eth

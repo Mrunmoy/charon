@@ -28,6 +28,8 @@ public:
     /// @param header Decoded Ethernet II header.
     /// @param payload Owned packet buffer positioned at the L3/ARP payload.
     /// @return @ref core::error::ok or a protocol error code.
+    /// @note Per RFC 894, frames shorter than 60 octets arrive zero-padded to 46 payload octets;
+    ///       upper layers must trim @p payload to their own protocol length field.
     [[nodiscard]] virtual core::error on_eth_payload(netif::network_interface& nif,
                                                      const frame_header& header,
                                                      core::packet_lease payload) noexcept = 0;
@@ -47,8 +49,8 @@ struct tx_params
 struct ethernet_stats
 {
     uint32_t rx_dispatched{0}; ///< Valid frames delivered to a registered handler.
-    uint32_t rx_filtered{0};   ///< Frames dropped by destination MAC filter.
-    uint32_t rx_malformed{0};  ///< Frames dropped due to invalid length or EtherType.
+    uint32_t rx_filtered{0};   ///< Frames dropped by destination or reflected-source MAC filter.
+    uint32_t rx_malformed{0};  ///< Frames dropped due to invalid length, source MAC, or EtherType.
     uint32_t rx_unhandled{0};  ///< Valid frames with no registered EtherType handler.
     uint32_t tx_sent{0};       ///< Frames successfully handed to the interface.
     uint32_t tx_errors{0};     ///< Outbound encapsulation or transmit failures.
@@ -58,6 +60,7 @@ struct ethernet_stats
 class ethernet_layer
 {
 public:
+    /// @brief Fixed compile-time capacity of the EtherType handler dispatch table.
     static constexpr size_t k_max_handlers = 8U;
 
     // ── construction ─────────────────────────────────────────
@@ -80,15 +83,20 @@ public:
 
     // ── configuration ────────────────────────────────────────
 
-    /// @brief Enable or disable promiscuous mode (accept all destination MACs).
+    /// @brief Enable or disable promiscuous mode (accept all valid frames regardless of MAC).
+    /// @param enabled True to accept all destination MACs and reflected frames.
     void set_promiscuous(bool enabled) noexcept;
 
     /// @brief Register @p handler for @p type.
-    /// @return @ref core::error::ok, @ref core::error::already_exists, or @ref
-    /// core::error::table_full.
+    /// @param type EtherType to bind.
+    /// @param handler Handler instance receiving matching payloads.
+    /// @return @ref core::error::ok, @ref core::error::already_exists, or
+    ///         @ref core::error::table_full.
+    /// @note The layer stores a non-owning pointer; @p handler must outlive its registration.
     [[nodiscard]] core::error register_handler(ethertype type, ethertype_handler& handler) noexcept;
 
-    /// @brief Unregister the handler for @p type.
+    /// @brief Unregister the handler bound to @p type.
+    /// @param type EtherType to unbind.
     /// @return @ref core::error::ok or @ref core::error::not_found.
     [[nodiscard]] core::error unregister_handler(ethertype type) noexcept;
 
@@ -98,6 +106,8 @@ public:
     /// @param nif Receiving network interface.
     /// @param frame Owned packet buffer containing the raw Layer-2 frame.
     /// @return @ref core::error::ok on delivery or benign MAC filter drop, or an error code.
+    /// @note Accepts local unicast, broadcast, and all multicast destinations (per-group multicast
+    ///       filtering is deferred to Milestone 7 IGMP/MLD).
     [[nodiscard]] core::error on_rx(netif::network_interface& nif,
                                     core::packet_lease frame) noexcept;
 
@@ -115,6 +125,8 @@ private:
         uint16_t type{0};
         ethertype_handler* handler{nullptr};
     };
+
+    // ── helpers ──────────────────────────────────────────────
 
     [[nodiscard]] bool accept_destination(const netif::network_interface& nif,
                                           const netif::mac_address& dst) const noexcept;

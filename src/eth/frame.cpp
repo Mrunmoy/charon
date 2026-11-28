@@ -5,7 +5,7 @@
 
 #include "charon/core/byte_order.hpp"
 
-#include <cstring>
+#include <algorithm>
 
 namespace charon::eth
 {
@@ -14,18 +14,16 @@ namespace charon::eth
 
 core::result<frame_header> parse_header(const std::span<const uint8_t> frame) noexcept
 {
-    if (frame.size() < k_header_size)
-    {
-        return core::error::invalid_length;
-    }
+    frame_header hdr{};
+    constexpr size_t k_mac_len = hdr.dst.octets.size();
 
     core::byte_reader reader(frame);
-    core::result<std::span<const uint8_t>> dst_bytes = reader.read_bytes(6U);
+    core::result<std::span<const uint8_t>> dst_bytes = reader.read_bytes(k_mac_len);
     if (!dst_bytes)
     {
         return dst_bytes.err();
     }
-    core::result<std::span<const uint8_t>> src_bytes = reader.read_bytes(6U);
+    core::result<std::span<const uint8_t>> src_bytes = reader.read_bytes(k_mac_len);
     if (!src_bytes)
     {
         return src_bytes.err();
@@ -42,19 +40,14 @@ core::result<frame_header> parse_header(const std::span<const uint8_t> frame) no
         return core::error::unsupported_protocol;
     }
 
-    frame_header hdr{};
-    std::memcpy(hdr.dst.octets.data(), dst_bytes.value().data(), 6U);
-    std::memcpy(hdr.src.octets.data(), src_bytes.value().data(), 6U);
+    std::copy(dst_bytes.value().begin(), dst_bytes.value().end(), hdr.dst.octets.begin());
+    std::copy(src_bytes.value().begin(), src_bytes.value().end(), hdr.src.octets.begin());
     hdr.type = eth_type.value();
     return hdr;
 }
 
 core::error write_header(const frame_header& header, const std::span<uint8_t> out) noexcept
 {
-    if (out.size() < k_header_size)
-    {
-        return core::error::invalid_length;
-    }
     if (header.type < k_min_ethertype)
     {
         return core::error::invalid_argument;
