@@ -1,0 +1,29 @@
+# Build directories
+build/
+build-*/
+out/
+cmake-build-*/
+.cache/
+
+# Compilation database
+compile_commands.json
+
+# Downloaded RFC corpus (reproducible via tools/fetch_rfcs.py)
+references/rfcs/
+references/metadata/
+references/errata.json
+references/manifest.json
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Testing/
