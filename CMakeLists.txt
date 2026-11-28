@@ -17,6 +17,7 @@ option(CHARON_BUILD_TESTS "Build host GoogleTest unit and integration tests" ON)
 option(CHARON_BUILD_EXAMPLES "Build example applications" ON)
 option(CHARON_ENABLE_SANITIZERS "Enable ASan and UBSan on host builds" OFF)
 option(CHARON_ENABLE_LINUX_ADAPTER "Build Linux TAP platform adapter" ON)
+option(CHARON_ENABLE_LIBFUZZER "Build standalone libFuzzer parser target (requires Clang)" OFF)
 
 set(CHARON_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
@@ -50,7 +51,9 @@ if(CHARON_BUILD_EXAMPLES AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/CMakeL
     add_subdirectory(examples)
 endif()
 
-if(CHARON_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/fuzz/CMakeLists.txt")
+charon_tests_enabled(fuzz _fuzz_tests_on)
+if((_fuzz_tests_on OR (CHARON_ENABLE_LIBFUZZER AND NOT CMAKE_CROSSCOMPILING))
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/fuzz/CMakeLists.txt")
     add_subdirectory(fuzz)
 endif()
 

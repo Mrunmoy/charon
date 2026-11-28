@@ -1,28 +1,28 @@
 # Charon Security Review
 
-## Memory Safety & Resource Exhaustion
+## 1. Threat Model & Assumptions
+- All bytes received from any `pal::frame_driver` are treated as untrusted, adversarial input.
+- No packet parser may dereference unvalidated offsets, cast raw buffers to packed structs, trigger signed integer overflow, or loop unboundedly.
+- Production entropy must be supplied by an injected `pal::entropy_source`. Deterministic mock entropy is strictly restricted to test targets.
+- **Platform Note (`ms-os` Zynq-7000):** `hal::rngRead` currently returns `kNoSys` on Zynq-7000. With `pal::msos::rtos_entropy`, that translates to `core::error::io_error` on the first call, causing TCP ISN, DNS TXID, and DHCP XID generation to fail. Deployments on platforms without a hardware TRNG must seed a cryptographically strong PRNG from available platform entropy and document the residual risk.
+- `charon` does not implement custom cryptographic primitives; TLS 1.3 (RFC 9846) is integrated via a zero-allocation adapter boundary (`charon::tls::tls_session`) to an audited embedded TLS library.
 
-| Threat Class | Mitigation in `charon` | Verification |
-|---|---|---|
-| Heap fragmentation / OOM / UAF | Zero dynamic allocation across all 17 static libraries; RAII `packet_lease` and `sntp_client` destructor; generation-checked `tcp::connection_handle` | `tools/check_no_alloc.py`, ASan + UBSan |
-| Stack overflow on MCU tasks | No large stack buffers (TCP TX copies ring slices straight into `packet_lease`), iterative parsers (no unbounded recursion) | Code review + ASan |
-| Parser OOB / integer overflow | Bounds-checked `std::span` / `byte_reader` / `byte_writer` across all 12 wire parsers; overflow-checked `Content-Length` & sequence arithmetic | `fuzz/test_fuzz_parsers.cpp` (10,000 inputs under ASan+UBSan) |
-| Infinite option/pointer loops | DNS backward-only compression pointers (`target < pos`, RFC 1035), NDP zero-length option discard (RFC 4861 §4.6), IPv6 max 8 extension headers | Unit tests + fuzz suite |
+## 2. Per-Module Security Audits
 
-## Protocol-Specific Security Mitigations
+| Module | Review Status | Key Mitigations | Open Findings |
+| :--- | :--- | :--- | :--- |
+| Core (`byte_reader`, `checksum`, `packet_buffer`, `event_bus`, `timer_scheduler`) | Reviewed (M1, M8) | Fixed-extent span helpers, `memmove` overlap safety, carry-folded checksum, generational handles, non-recursive dispatch, zero heap allocation (`check_no_alloc.py`) | None |
+| PAL (`frame_driver`, `monotonic_clock`, `entropy_source`, `msos_adapter`) | Reviewed (M1, M8) | Construction-time `create()`/`valid()` validation, explicit `k_tx_busy` -> `would_block`, RX length bounds check (`rc <= dst.size()`) | Zynq-7000 `hal::rngRead` returns `kNoSys` (see §1) |
+| Ethernet / 802.1Q VLAN / ARP | Reviewed (M2, M7, M8) | Single-tag `0x8100` bounds checks, QinQ (`0x88A8`/`0x9100`/nested `0x8100`) rejection, bounded ARP table & pending TX slots, gratuitous/spoofed entry guards | None |
+| IPv4 / ICMPv4 / IGMPv2 | Reviewed (M2, M7, M8) | IHL/total-length/checksum validation, bounded reassembly (RFC 815), no Source Quench (RFC 6633), `multicast_filter` seam, IGMPv2 checksum & `hdr.dst` validation | None |
+| IPv6 / ICMPv6 / NDP / SLAAC | Reviewed (M6, M8) | Loopback (`::1`) RX/TX rejection, RFC 5095 RH0 drop, RFC 6946 atomic fragment isolation, Hop-Limit 255 guard, RFC 4861 §7.2.5 unsolicited NA anti-poisoning, RFC 4862 §5.4.3 tentative NS discard, bounded 16-entry LRU cache | None |
+| UDP | Reviewed (M3, M8) | Length and pseudo-header checksum validation, bounded binding table | None |
+| ACD / DHCPv4 / DNS | Reviewed (M4, M8) | RFC 5227 conflict detection, DHCP option bounds & magic cookie checks, TXID/XID entropy, RFC 1035 label compression pointer loop & forward-reference guards | None |
+| TCP | Reviewed (M5, M8) | RFC 9293 state machine, RFC 5961 blind RST/SYN/data mitigations, ISN entropy, fixed-size PCB pool, RTO/NewReno & persist timer bounds | None |
+| SNTPv4 / HTTP/1.1 / TLS seam | Reviewed (M7, M8) | SNTPv4 transmit-timestamp anti-spoofing nonce, KoD handling, NTP Era 1 support; HTTP RFC 9110 `tchar` header validation, `obs-fold`/bare-LF/CL+TE smuggling rejection; zero-alloc TLS transport seam | None |
 
-- **Ethernet / 802.1Q (`charon::eth`):** Rejects multicast source MACs, reserved VLAN ID `4095`, double-tagged QinQ (`0x8100`/`0x88A8`), and oversize frames.
-- **TCP (`charon::tcp`):**
-  - RFC 5961 §3.2 blind RST mitigation (exact `SEQ == RCV.NXT`, in-window challenge ACK).
-  - RFC 5961 §4.2 blind SYN mitigation (any SYN in synchronized state triggers challenge ACK).
-  - RFC 6528 4-tuple FNV-1a hashed ISN fallback when entropy is absent.
-  - Per-listener `max_half_open` limit resisting SYN flood TCB exhaustion.
-  - RFC 9293 §3.10.7.4 `SND.WL1`/`SND.WL2` window-update ordering.
-- **DNS (`charon::dns`):** RFC 5452 anti-spoofing tuple check (`port`, `txid`, `server_ip`, case-insensitive `QNAME`, `QTYPE`), backward-only compression pointers, and `TC=1` non-caching.
-- **IPv6 & NDP (`charon::ipv6`, `charon::icmpv6`):**
-  - RFC 4291 §2.5.3 & §2.7 loopback and multicast source rejection on wire.
-  - RFC 4861 mandatory `Hop Limit == 255` on all RS/RA/NS/NA messages (prevents off-link NDP spoofing).
-  - RFC 4861 §7.2.5 unsolicited NA cache-poisoning prevention (ignores NAs without an existing cache or pending entry; respects Override flag).
-  - RFC 4862 §5.4.3 DAD conflict isolation (unicast NS for tentative address discarded).
-- **SNTPv4 (`charon::sntp`):** RFC 4330 §5 originate timestamp nonce matching, source IP/port check, `LI == 3` and `stratum > 15` rejection, Kiss-o'-Death (`stratum == 0`) handling, and Era 1 (post-2036) support.
-- **HTTP/1.1 (`charon::http`):** RFC 9110 `tchar` header-name validation (blocks obs-fold and whitespace-before-colon), CR/LF/NUL/CTL rejection on request & response fields, framing header ownership in `write_request()`, and RFC 9112 §6.3 simultaneous `Transfer-Encoding` + `Content-Length` smuggling rejection.
+## 3. Fuzzing & Sanitizer Coverage
+- **Harness:** `fuzz/test_fuzz_parsers.cpp` exercises all 12 wire parsers (`eth`, `arp`, `ipv4`, `udp`, `tcp`, `dhcp`, `dns`, `ipv6` + extension headers, `icmpv6` + NDP options, `igmp`, `sntp`, `http`) under ASan + UBSan (`host-sanitizers`).
+- **Structure-aware seed mutations:** 10 valid protocol seeds (IPv4, TCP with options, UDP, DHCP with magic cookie + options, DNS with compression pointer, IPv6 + extension headers, NDP options, IGMPv2, HTTP `Content-Length` and chunked responses) are mutated 500 times each (5,000 inputs) with bit flips, byte overwrites, truncations, and checksum fixups so deep option/compression/body-framing paths are exercised.
+- **Random inputs:** 10,000 deterministic pseudo-random inputs across lengths `0..512` plus empty, all-zero, and all-`0xFF` edge cases.
+- **Coverage-guided fuzzing:** `fuzz/fuzz_parsers_libfuzzer.cpp` provides `LLVMFuzzerTestOneInput` behind `-DCHARON_ENABLE_LIBFUZZER=ON` for Clang libFuzzer campaigns.

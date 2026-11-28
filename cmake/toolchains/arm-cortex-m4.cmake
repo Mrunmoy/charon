@@ -19,6 +19,8 @@ set(CHARON_ARM_CPU_FLAGS
 )
 
 set(CMAKE_C_FLAGS_INIT "${CHARON_ARM_CPU_FLAGS}")
+# Note: -fno-exceptions -fno-rtti intentionally duplicate charon_apply_embedded_flags() so that
+# any vendor or RTOS C++ code built in the same superbuild tree shares the same bare-metal ABI.
 set(CMAKE_CXX_FLAGS_INIT "${CHARON_ARM_CPU_FLAGS} -fno-exceptions -fno-rtti -fno-threadsafe-statics")
 
 set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
