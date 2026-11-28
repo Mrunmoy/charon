@@ -6,7 +6,9 @@
 #include "charon/core/byte_order.hpp"
 
 #include <array>
+#include <bit>
 #include <cstddef>
+#include <cstring>
 
 namespace charon::core
 {
@@ -18,11 +20,20 @@ namespace
 
 [[nodiscard]] constexpr uint16_t fold_sum(uint32_t sum) noexcept
 {
-    while ((sum >> 16U) != 0U)
-    {
-        sum = (sum & 0xFFFFU) + (sum >> 16U);
-    }
+    sum = (sum & 0xFFFFU) + (sum >> 16U);
+    sum = (sum & 0xFFFFU) + (sum >> 16U);
     return static_cast<uint16_t>(sum);
+}
+
+[[nodiscard]] constexpr uint32_t fold_u64(const uint64_t sum) noexcept
+{
+    const uint64_t folded32 = (sum & 0xFFFFFFFFULL) + (sum >> 32U);
+    return static_cast<uint32_t>((folded32 & 0xFFFFFFFFULL) + (folded32 >> 32U));
+}
+
+[[nodiscard]] constexpr uint16_t swap16(const uint16_t v) noexcept
+{
+    return static_cast<uint16_t>((v << 8U) | (v >> 8U));
 }
 
 } // namespace
@@ -41,21 +52,42 @@ void checksum_accumulator::add_bytes(const std::span<const uint8_t> data) noexce
         idx = 1U;
     }
 
-    // Fold periodically so arbitrarily long streams never overflow the 32-bit accumulator.
-    while (idx + 1U < data.size())
+    // RFC 1071 §2(B): 1's-complement addition is endian-independent; accumulate 32-bit native
+    // words into a 64-bit register (branchless hot loop, alignment-safe via memcpy) and swap once
+    // on little-endian targets when folding into the big-endian m_sum.
+    const uint8_t* ptr = data.data() + idx;
+    size_t remaining = data.size() - idx;
+
+    uint64_t chunk_sum = 0ULL;
+    while (remaining >= 4U)
     {
-        m_sum += static_cast<uint32_t>(detail::load_be16_unchecked(data.data() + idx));
-        if ((m_sum & 0xFFFF0000U) != 0U)
-        {
-            m_sum = (m_sum & 0xFFFFU) + (m_sum >> 16U);
-        }
-        idx += 2U;
+        uint32_t word = 0U;
+        std::memcpy(&word, ptr, sizeof(word));
+        chunk_sum += static_cast<uint64_t>(word);
+        ptr += 4U;
+        remaining -= 4U;
     }
 
-    if (idx < data.size())
+    if (remaining >= 2U)
+    {
+        uint16_t half = 0U;
+        std::memcpy(&half, ptr, sizeof(half));
+        chunk_sum += static_cast<uint64_t>(half);
+        ptr += 2U;
+        remaining -= 2U;
+    }
+
+    uint16_t chunk_folded = fold_sum(fold_u64(chunk_sum));
+    if constexpr (std::endian::native == std::endian::little)
+    {
+        chunk_folded = swap16(chunk_folded);
+    }
+    m_sum += static_cast<uint32_t>(chunk_folded);
+
+    if (remaining == 1U)
     {
         // RFC 1071 Section 1: trailing odd octet is high byte of 16-bit word.
-        m_sum += static_cast<uint32_t>(data[idx]) << 8U;
+        m_sum += static_cast<uint32_t>(*ptr) << 8U;
         m_odd_pending = true;
     }
 

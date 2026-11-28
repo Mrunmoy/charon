@@ -24,6 +24,7 @@ jobs:
           DIRS="src"
           if [ -d examples ]; then DIRS="$DIRS examples"; fi
           if [ -d fuzz ]; then DIRS="$DIRS fuzz"; fi
+          if [ -d benchmarks ]; then DIRS="$DIRS benchmarks"; fi
           find $DIRS -type f \( -name "*.hpp" -o -name "*.cpp" \) -exec clang-format --dry-run --Werror {} +
 
       - name: Check no relative includes
@@ -31,6 +32,7 @@ jobs:
           DIRS="src/"
           if [ -d examples ]; then DIRS="$DIRS examples/"; fi
           if [ -d fuzz ]; then DIRS="$DIRS fuzz/"; fi
+          if [ -d benchmarks ]; then DIRS="$DIRS benchmarks/"; fi
           ! grep -rn '#include.*\.\.' $DIRS
 
       - name: Configure and test (host-debug)
