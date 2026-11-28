@@ -52,7 +52,8 @@ struct arp_stats
     uint32_t cache_misses{0};      ///< Cache lookup misses.
     uint32_t cache_expirations{0}; ///< Cache entries expired by timeout.
     uint32_t pending_flushed{0};   ///< Queued TX packets flushed upon resolution.
-    uint32_t pending_dropped{0};   ///< Queued TX packets dropped on timeout or failure.
+    uint32_t pending_dropped{0};  ///< Accepted queued TX packets dropped on timeout/eviction/error.
+    uint32_t pending_rejected{0}; ///< Outbound packets rejected because the pending queue was full.
 };
 
 /// @brief Pending outbound packet waiting for ARP resolution.
@@ -98,12 +99,15 @@ public:
 
     // ── resolution & cache ───────────────────────────────────
 
-    /// @brief Look up @p ip in the ARP cache without sending a request.
+    /// @brief Look up @p ip on interface @p if_id in the ARP cache without sending a request.
+    /// @param if_id Interface identifier scoping the neighbor entry.
     /// @param ip Target IPv4 address.
     /// @return Resolved MAC address, or @ref core::error::not_found if absent/incomplete/expired.
-    [[nodiscard]] core::result<netif::mac_address> lookup(netif::ipv4_address ip) noexcept;
+    [[nodiscard]] core::result<netif::mac_address> lookup(core::interface_id if_id,
+                                                          netif::ipv4_address ip) noexcept;
 
-    /// @brief Resolve @p target_ip to a MAC address, broadcasting an ARP request if uncached.
+    /// @brief Resolve @p target_ip on @p nif to a MAC address, broadcasting an ARP request if
+    ///        uncached.
     /// @param nif Outbound network interface.
     /// @param target_ip Target IPv4 address on the local link.
     /// @return Resolved MAC address, @ref core::error::would_block if an ARP request was sent,
@@ -111,20 +115,29 @@ public:
     [[nodiscard]] core::result<netif::mac_address> resolve(netif::network_interface& nif,
                                                            netif::ipv4_address target_ip) noexcept;
 
-    /// @brief Queue an outbound packet waiting for @p tx.next_hop to resolve.
+    /// @brief Queue an outbound packet waiting for @p tx.next_hop to resolve on @p nif.
     /// @param nif Outbound network interface.
     /// @param tx Pending next-hop IP, EtherType, and owned packet buffer.
-    /// @return @ref core::error::ok or @ref core::error::queue_full if all pending slots are used.
+    /// @return @ref core::error::ok if queued or transmitted immediately (if already reachable),
+    ///         @ref core::error::not_found if no resolution is in progress for @p tx.next_hop,
+    ///         or @ref core::error::queue_full if all pending slots are occupied.
     [[nodiscard]] core::error enqueue_pending(netif::network_interface& nif,
                                               pending_tx tx) noexcept;
 
-    /// @brief Process retransmissions and cache expirations at the current clock time.
-    /// @param nif Network interface used for retransmitted ARP requests.
+    /// @brief Process retransmissions and cache expirations for @p nif at the current clock time.
+    /// @param nif Network interface whose entries are serviced.
     /// @return @ref core::error::ok or the first transmission/event error encountered.
     [[nodiscard]] core::error service(netif::network_interface& nif) noexcept;
 
     // ── ethertype_handler interface ──────────────────────────
 
+    /// @brief Process an inbound RFC 826 ARP payload received from @ref eth::ethernet_layer.
+    /// @param nif Receiving network interface.
+    /// @param header Decoded Ethernet II header.
+    /// @param payload Owned packet buffer positioned at the ARP message.
+    /// @return @ref core::error::ok on success, @ref core::error::malformed_packet if the sender
+    ///         MAC is multicast/zero or the opcode is invalid, or an underlying codec/TX error.
+    /// @note Replies to local-IP requests and flushes pending packets inline during this call.
     [[nodiscard]] core::error on_eth_payload(netif::network_interface& nif,
                                              const eth::frame_header& header,
                                              core::packet_lease payload) noexcept override;
@@ -140,6 +153,7 @@ private:
     struct cache_entry
     {
         entry_state state{entry_state::empty};
+        core::interface_id if_id{0};
         netif::ipv4_address ip{};
         netif::mac_address mac{};
         core::timestamp_ms deadline_ms{0};
@@ -150,6 +164,7 @@ private:
     struct pending_slot
     {
         bool active{false};
+        core::interface_id if_id{0};
         netif::network_interface* nif{nullptr};
         netif::ipv4_address next_hop{};
         eth::ethertype type{eth::ethertype::ipv4};
@@ -158,15 +173,17 @@ private:
 
     // ── helpers ──────────────────────────────────────────────
 
-    [[nodiscard]] cache_entry* find_entry(netif::ipv4_address ip) noexcept;
-    [[nodiscard]] cache_entry& allocate_entry(core::timestamp_ms now_ms) noexcept;
+    [[nodiscard]] cache_entry* find_entry(core::interface_id if_id,
+                                          netif::ipv4_address ip) noexcept;
+    [[nodiscard]] cache_entry& allocate_entry(core::timestamp_ms now_ms,
+                                              core::error& event_err) noexcept;
     [[nodiscard]] core::error send_request(netif::network_interface& nif,
                                            netif::ipv4_address target_ip) noexcept;
     [[nodiscard]] core::error send_reply(netif::network_interface& nif,
                                          const packet& request) noexcept;
-    [[nodiscard]] core::error flush_pending(netif::ipv4_address ip,
+    [[nodiscard]] core::error flush_pending(core::interface_id if_id, netif::ipv4_address ip,
                                             netif::mac_address mac) noexcept;
-    void drop_pending(netif::ipv4_address ip) noexcept;
+    void drop_pending(core::interface_id if_id, netif::ipv4_address ip) noexcept;
 
     eth::ethernet_layer& m_eth;
     core::event_publisher& m_events;

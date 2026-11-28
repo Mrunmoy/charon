@@ -53,10 +53,11 @@ size_t arp_layer::pending_count() const noexcept
 
 // ── resolution & cache ───────────────────────────────────────
 
-core::result<netif::mac_address> arp_layer::lookup(const netif::ipv4_address ip) noexcept
+core::result<netif::mac_address> arp_layer::lookup(const core::interface_id if_id,
+                                                   const netif::ipv4_address ip) noexcept
 {
     const core::timestamp_ms now_ms = m_clock.now_ms();
-    cache_entry* entry = find_entry(ip);
+    cache_entry* entry = find_entry(if_id, ip);
     if (entry == nullptr || entry->state != entry_state::reachable ||
         core::time_reached(now_ms, entry->deadline_ms))
     {
@@ -78,7 +79,7 @@ core::result<netif::mac_address> arp_layer::resolve(netif::network_interface& ni
     }
 
     const core::timestamp_ms now_ms = m_clock.now_ms();
-    cache_entry* entry = find_entry(target_ip);
+    cache_entry* entry = find_entry(nif.id(), target_ip);
     if (entry != nullptr && entry->state == entry_state::reachable &&
         !core::time_reached(now_ms, entry->deadline_ms))
     {
@@ -95,8 +96,10 @@ core::result<netif::mac_address> arp_layer::resolve(netif::network_interface& ni
         return core::error::would_block;
     }
 
-    cache_entry& slot = (entry != nullptr) ? *entry : allocate_entry(now_ms);
+    core::error evict_err = core::error::ok;
+    cache_entry& slot = (entry != nullptr) ? *entry : allocate_entry(now_ms, evict_err);
     slot.state = entry_state::incomplete;
+    slot.if_id = nif.id();
     slot.ip = target_ip;
     slot.mac = netif::mac_address::zero();
     slot.retries_left = m_config.max_retries;
@@ -110,6 +113,11 @@ core::result<netif::mac_address> arp_layer::resolve(netif::network_interface& ni
         return tx_err;
     }
 
+    if (evict_err != core::error::ok)
+    {
+        return evict_err;
+    }
+
     return core::error::would_block;
 }
 
@@ -120,11 +128,31 @@ core::error arp_layer::enqueue_pending(netif::network_interface& nif, pending_tx
         return core::error::invalid_argument;
     }
 
+    const core::timestamp_ms now_ms = m_clock.now_ms();
+    cache_entry* entry = find_entry(nif.id(), tx.next_hop);
+    if (entry == nullptr)
+    {
+        return core::error::not_found;
+    }
+
+    // If the entry already resolved, transmit immediately instead of stranding the buffer.
+    if (entry->state == entry_state::reachable && !core::time_reached(now_ms, entry->deadline_ms))
+    {
+        const eth::tx_params params{entry->mac, tx.type};
+        return m_eth.transmit(nif, params, std::move(tx.payload));
+    }
+
+    if (entry->state != entry_state::incomplete)
+    {
+        return core::error::not_found;
+    }
+
     for (pending_slot& slot : m_pending)
     {
         if (!slot.active)
         {
             slot.active = true;
+            slot.if_id = nif.id();
             slot.nif = &nif;
             slot.next_hop = tx.next_hop;
             slot.type = tx.type;
@@ -133,7 +161,7 @@ core::error arp_layer::enqueue_pending(netif::network_interface& nif, pending_tx
         }
     }
 
-    ++m_stats.pending_dropped;
+    ++m_stats.pending_rejected;
     return core::error::queue_full;
 }
 
@@ -144,7 +172,8 @@ core::error arp_layer::service(netif::network_interface& nif) noexcept
 
     for (cache_entry& entry : m_entries)
     {
-        if (entry.state == entry_state::empty || !core::time_reached(now_ms, entry.deadline_ms))
+        if (entry.state == entry_state::empty || entry.if_id != nif.id() ||
+            !core::time_reached(now_ms, entry.deadline_ms))
         {
             continue;
         }
@@ -173,7 +202,7 @@ core::error arp_layer::service(netif::network_interface& nif) noexcept
             const netif::ipv4_address failed_ip = entry.ip;
             entry.state = entry_state::empty;
             ++m_stats.cache_expirations;
-            drop_pending(failed_ip);
+            drop_pending(nif.id(), failed_ip);
             const core::error pub_err =
                 m_events.publish(core::arp_resolved_event{nif.id(), failed_ip.value, {}, false});
             if (pub_err != core::error::ok && first_err == core::error::ok)
@@ -225,11 +254,12 @@ core::error arp_layer::on_eth_payload(netif::network_interface& nif,
     const core::timestamp_ms now_ms = m_clock.now_ms();
     bool merged = false;
     bool newly_resolved = false;
+    core::error first_err = core::error::ok;
 
-    // RFC 826: If sender IP is already in our table, update its MAC mapping.
+    // RFC 826: If sender IP is already in our table for this interface, update its MAC mapping.
     if (!pkt.sender_ip.is_unspecified())
     {
-        cache_entry* existing = find_entry(pkt.sender_ip);
+        cache_entry* existing = find_entry(nif.id(), pkt.sender_ip);
         if (existing != nullptr)
         {
             newly_resolved = (existing->state == entry_state::incomplete);
@@ -246,8 +276,14 @@ core::error arp_layer::on_eth_payload(netif::network_interface& nif,
 
     if (for_us && !merged && !pkt.sender_ip.is_unspecified())
     {
-        cache_entry& slot = allocate_entry(now_ms);
+        core::error evict_err = core::error::ok;
+        cache_entry& slot = allocate_entry(now_ms, evict_err);
+        if (evict_err != core::error::ok && first_err == core::error::ok)
+        {
+            first_err = evict_err;
+        }
         slot.state = entry_state::reachable;
+        slot.if_id = nif.id();
         slot.ip = pkt.sender_ip;
         slot.mac = pkt.sender_mac;
         slot.deadline_ms = now_ms + static_cast<core::timestamp_ms>(m_config.entry_ttl_ms);
@@ -255,17 +291,15 @@ core::error arp_layer::on_eth_payload(netif::network_interface& nif,
         newly_resolved = true;
     }
 
-    core::error first_err = core::error::ok;
-
     if (newly_resolved)
     {
         const core::error pub_err = m_events.publish(
             core::arp_resolved_event{nif.id(), pkt.sender_ip.value, pkt.sender_mac.octets, true});
-        if (pub_err != core::error::ok)
+        if (pub_err != core::error::ok && first_err == core::error::ok)
         {
             first_err = pub_err;
         }
-        const core::error flush_err = flush_pending(pkt.sender_ip, pkt.sender_mac);
+        const core::error flush_err = flush_pending(nif.id(), pkt.sender_ip, pkt.sender_mac);
         if (flush_err != core::error::ok && first_err == core::error::ok)
         {
             first_err = flush_err;
@@ -286,11 +320,12 @@ core::error arp_layer::on_eth_payload(netif::network_interface& nif,
 
 // ── helpers ──────────────────────────────────────────────────
 
-arp_layer::cache_entry* arp_layer::find_entry(const netif::ipv4_address ip) noexcept
+arp_layer::cache_entry* arp_layer::find_entry(const core::interface_id if_id,
+                                              const netif::ipv4_address ip) noexcept
 {
     for (cache_entry& entry : m_entries)
     {
-        if (entry.state != entry_state::empty && entry.ip == ip)
+        if (entry.state != entry_state::empty && entry.if_id == if_id && entry.ip == ip)
         {
             return &entry;
         }
@@ -298,27 +333,46 @@ arp_layer::cache_entry* arp_layer::find_entry(const netif::ipv4_address ip) noex
     return nullptr;
 }
 
-arp_layer::cache_entry& arp_layer::allocate_entry(const core::timestamp_ms now_ms) noexcept
+arp_layer::cache_entry& arp_layer::allocate_entry(const core::timestamp_ms now_ms,
+                                                  core::error& event_err) noexcept
 {
-    // Prefer an empty slot; otherwise evict the least-recently-used entry.
-    cache_entry* oldest = &m_entries[0];
+    event_err = core::error::ok;
+
+    // 1. Prefer an empty slot.
+    // 2. Otherwise evict the least-recently-used reachable entry.
+    // 3. Only if all entries are incomplete, evict the oldest incomplete entry and notify.
+    cache_entry* oldest_reachable = nullptr;
+    cache_entry* oldest_any = &m_entries[0];
+
     for (cache_entry& entry : m_entries)
     {
         if (entry.state == entry_state::empty)
         {
             return entry;
         }
-        if (static_cast<int64_t>(entry.last_used_ms - oldest->last_used_ms) < 0)
+        if (entry.state == entry_state::reachable)
         {
-            oldest = &entry;
+            if (oldest_reachable == nullptr ||
+                static_cast<int64_t>(entry.last_used_ms - oldest_reachable->last_used_ms) < 0)
+            {
+                oldest_reachable = &entry;
+            }
+        }
+        if (static_cast<int64_t>(entry.last_used_ms - oldest_any->last_used_ms) < 0)
+        {
+            oldest_any = &entry;
         }
     }
-    if (oldest->state == entry_state::incomplete)
+
+    cache_entry* const victim = (oldest_reachable != nullptr) ? oldest_reachable : oldest_any;
+    if (victim->state == entry_state::incomplete)
     {
-        drop_pending(oldest->ip);
+        drop_pending(victim->if_id, victim->ip);
+        event_err =
+            m_events.publish(core::arp_resolved_event{victim->if_id, victim->ip.value, {}, false});
     }
-    oldest->last_used_ms = now_ms;
-    return *oldest;
+    victim->last_used_ms = now_ms;
+    return *victim;
 }
 
 core::error arp_layer::send_request(netif::network_interface& nif,
@@ -392,13 +446,13 @@ core::error arp_layer::send_reply(netif::network_interface& nif, const packet& r
     return core::error::ok;
 }
 
-core::error arp_layer::flush_pending(const netif::ipv4_address ip,
+core::error arp_layer::flush_pending(const core::interface_id if_id, const netif::ipv4_address ip,
                                      const netif::mac_address mac) noexcept
 {
     core::error first_err = core::error::ok;
     for (pending_slot& slot : m_pending)
     {
-        if (!slot.active || slot.next_hop != ip)
+        if (!slot.active || slot.if_id != if_id || slot.next_hop != ip)
         {
             continue;
         }
@@ -425,11 +479,11 @@ core::error arp_layer::flush_pending(const netif::ipv4_address ip,
     return first_err;
 }
 
-void arp_layer::drop_pending(const netif::ipv4_address ip) noexcept
+void arp_layer::drop_pending(const core::interface_id if_id, const netif::ipv4_address ip) noexcept
 {
     for (pending_slot& slot : m_pending)
     {
-        if (slot.active && slot.next_hop == ip)
+        if (slot.active && slot.if_id == if_id && slot.next_hop == ip)
         {
             slot.payload.reset();
             slot.active = false;

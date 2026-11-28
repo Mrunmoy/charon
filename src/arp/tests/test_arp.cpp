@@ -52,15 +52,27 @@ public:
     size_t m_received{0};
 };
 
+[[nodiscard]] charon::core::packet_lease make_arp_payload(charon::core::packet_allocator& pool,
+                                                          const charon::arp::packet& pkt)
+{
+    charon::core::result<charon::core::packet_lease> lease = charon::core::acquire_packet(pool, 0U);
+    EXPECT_TRUE(lease.has_value());
+    charon::core::result<std::span<uint8_t>> body =
+        lease.value()->append(charon::arp::k_packet_size);
+    EXPECT_TRUE(body.has_value());
+    EXPECT_EQ(charon::arp::write_packet(pkt, body.value()), charon::core::error::ok);
+    return std::move(lease.value());
+}
+
 } // namespace
 
 TEST(arp_packet, round_trip_and_validation)
 {
     const charon::arp::packet expected{
-        charon::arp::opcode::request,
+        charon::arp::opcode::reply,
         {{0x02U, 0x11U, 0x22U, 0x33U, 0x44U, 0x55U}},
         charon::netif::ipv4_address::from_octets(10U, 0U, 0U, 1U),
-        charon::netif::mac_address::zero(),
+        {{0x02U, 0x66U, 0x77U, 0x88U, 0x99U, 0xAAU}},
         charon::netif::ipv4_address::from_octets(10U, 0U, 0U, 2U),
     };
 
@@ -72,17 +84,31 @@ TEST(arp_packet, round_trip_and_validation)
     EXPECT_EQ(parsed.value().op, expected.op);
     EXPECT_EQ(parsed.value().sender_mac, expected.sender_mac);
     EXPECT_EQ(parsed.value().sender_ip, expected.sender_ip);
+    EXPECT_EQ(parsed.value().target_mac, expected.target_mac);
     EXPECT_EQ(parsed.value().target_ip, expected.target_ip);
 
-    // Truncated packet rejected.
+    // Truncated packet rejected before header field checks.
     const std::array<uint8_t, 27> short_buf{};
     EXPECT_EQ(charon::arp::parse_packet(short_buf).err(), charon::core::error::invalid_length);
 
-    // Non-Ethernet htype rejected.
+    // Invalid htype, ptype, hlen, plen rejected.
     std::array<uint8_t, 28> bad_htype = raw;
     bad_htype[1] = 6U;
     EXPECT_EQ(charon::arp::parse_packet(bad_htype).err(),
               charon::core::error::unsupported_protocol);
+
+    std::array<uint8_t, 28> bad_ptype = raw;
+    bad_ptype[2] = 0x86U;
+    EXPECT_EQ(charon::arp::parse_packet(bad_ptype).err(),
+              charon::core::error::unsupported_protocol);
+
+    std::array<uint8_t, 28> bad_hlen = raw;
+    bad_hlen[4] = 8U;
+    EXPECT_EQ(charon::arp::parse_packet(bad_hlen).err(), charon::core::error::unsupported_protocol);
+
+    std::array<uint8_t, 28> bad_plen = raw;
+    bad_plen[5] = 16U;
+    EXPECT_EQ(charon::arp::parse_packet(bad_plen).err(), charon::core::error::unsupported_protocol);
 
     // Invalid opcode rejected.
     std::array<uint8_t, 28> bad_op = raw;
@@ -132,7 +158,16 @@ TEST(arp_layer, two_peer_resolution_and_pending_tx_flush)
     ASSERT_EQ(eth_b.register_handler(charon::eth::ethertype::ipv4, ipv4_b),
               charon::core::error::ok);
 
-    // Peer A tries to resolve Peer B -> sends ARP request, returns would_block.
+    // Enqueueing before resolve returns not_found and does not strand the buffer.
+    charon::core::result<charon::core::packet_lease> early = pool_a.acquire(64U);
+    ASSERT_TRUE(early.has_value());
+    EXPECT_EQ(arp_a.enqueue_pending(nif_a,
+                                    {ip_b, charon::eth::ethertype::ipv4, std::move(early.value())}),
+              charon::core::error::not_found);
+    EXPECT_EQ(arp_a.pending_count(), 0U);
+    EXPECT_EQ(pool_a.available(), 8U);
+
+    // Peer A resolves Peer B -> sends ARP request, returns would_block.
     EXPECT_EQ(arp_a.resolve(nif_a, ip_b).err(), charon::core::error::would_block);
     EXPECT_EQ(arp_a.stats().tx_requests, 1U);
 
@@ -153,14 +188,14 @@ TEST(arp_layer, two_peer_resolution_and_pending_tx_flush)
     ASSERT_EQ(eth_b.on_rx(nif_b, std::move(req_frame.value())), charon::core::error::ok);
     EXPECT_EQ(arp_b.stats().rx_requests, 1U);
     EXPECT_EQ(arp_b.stats().tx_replies, 1U);
-    EXPECT_EQ(arp_b.lookup(ip_a).value(), charon::netif::mac_address{mac_a});
+    EXPECT_EQ(arp_b.lookup(nif_b.id(), ip_a).value(), charon::netif::mac_address{mac_a});
 
     // Deliver ARP reply B -> A; A resolves B, publishes event, and flushes pending IPv4 packet.
     EXPECT_EQ(charon::pal::mock::mock_frame_driver<8U>::transfer_wire(drv_b, drv_a), 1U);
     charon::core::result<charon::core::packet_lease> rep_frame = nif_a.poll_rx();
     ASSERT_TRUE(rep_frame.has_value());
     ASSERT_EQ(eth_a.on_rx(nif_a, std::move(rep_frame.value())), charon::core::error::ok);
-    EXPECT_EQ(arp_a.lookup(ip_b).value(), charon::netif::mac_address{mac_b});
+    EXPECT_EQ(arp_a.lookup(nif_a.id(), ip_b).value(), charon::netif::mac_address{mac_b});
     EXPECT_EQ(arp_a.pending_count(), 0U);
     EXPECT_EQ(arp_a.stats().pending_flushed, 1U);
 
@@ -168,15 +203,27 @@ TEST(arp_layer, two_peer_resolution_and_pending_tx_flush)
     EXPECT_EQ(rec_a.m_count, 1U);
     EXPECT_TRUE(rec_a.m_last.resolved);
 
-    // Transfer flushed IPv4 packet A -> B and verify B receives it.
-    EXPECT_EQ(charon::pal::mock::mock_frame_driver<8U>::transfer_wire(drv_a, drv_b), 1U);
-    charon::core::result<charon::core::packet_lease> ipv4_frame = nif_b.poll_rx();
-    ASSERT_TRUE(ipv4_frame.has_value());
-    ASSERT_EQ(eth_b.on_rx(nif_b, std::move(ipv4_frame.value())), charon::core::error::ok);
-    EXPECT_EQ(ipv4_b.m_received, 1U);
+    // Enqueueing once reachable transmits immediately without occupying a pending slot.
+    charon::core::result<charon::core::packet_lease> immediate = pool_a.acquire(64U);
+    ASSERT_TRUE(immediate.has_value());
+    ASSERT_EQ(immediate.value()->append_bytes(dummy_ipv4), charon::core::error::ok);
+    ASSERT_EQ(arp_a.enqueue_pending(
+                  nif_a, {ip_b, charon::eth::ethertype::ipv4, std::move(immediate.value())}),
+              charon::core::error::ok);
+    EXPECT_EQ(arp_a.pending_count(), 0U);
+
+    // Transfer both IPv4 packets A -> B and verify B receives both.
+    EXPECT_EQ(charon::pal::mock::mock_frame_driver<8U>::transfer_wire(drv_a, drv_b), 2U);
+    for (int i = 0; i < 2; ++i)
+    {
+        charon::core::result<charon::core::packet_lease> ipv4_frame = nif_b.poll_rx();
+        ASSERT_TRUE(ipv4_frame.has_value());
+        ASSERT_EQ(eth_b.on_rx(nif_b, std::move(ipv4_frame.value())), charon::core::error::ok);
+    }
+    EXPECT_EQ(ipv4_b.m_received, 2U);
 }
 
-TEST(arp_layer, retries_timeout_expiry_and_queue_limits)
+TEST(arp_layer, retries_timeout_expiry_lru_and_malformed_packets)
 {
     const std::array<uint8_t, 6> mac_a = {0x02U, 0x00U, 0x00U, 0x00U, 0x00U, 0x01U};
     const charon::netif::ipv4_address ip_a =
@@ -185,9 +232,9 @@ TEST(arp_layer, retries_timeout_expiry_and_queue_limits)
         charon::netif::ipv4_address::from_octets(10U, 0U, 0U, 99U);
 
     charon::pal::mock::mock_clock clk(0U);
-    charon::pal::mock::mock_frame_driver<16U> drv(mac_a);
+    charon::pal::mock::mock_frame_driver<32U> drv(mac_a);
     charon::core::packet_pool<256U, 8U, 64U> pool;
-    charon::core::event_bus<4U, 8U> bus;
+    charon::core::event_bus<4U, 32U> bus;
     arp_event_recorder rec;
     ASSERT_TRUE(bus.subscribe(rec).has_value());
 
@@ -201,12 +248,11 @@ TEST(arp_layer, retries_timeout_expiry_and_queue_limits)
     const charon::arp::arp_config cfg{5000U, 500U, 2U};
     charon::arp::arp_layer arp({eth, bus, clk}, cfg);
 
+    // Incomplete resolution retries and queue_full -> pending_rejected.
     EXPECT_EQ(arp.resolve(nif, target).err(), charon::core::error::would_block);
-    // Repeated resolve while incomplete does not re-send immediately.
     EXPECT_EQ(arp.resolve(nif, target).err(), charon::core::error::would_block);
     EXPECT_EQ(arp.stats().tx_requests, 1U);
 
-    // Fill all k_max_pending slots and verify queue_full on the next packet.
     for (size_t i = 0U; i < charon::arp::arp_layer::k_max_pending; ++i)
     {
         charon::core::result<charon::core::packet_lease> p = pool.acquire(64U);
@@ -220,21 +266,84 @@ TEST(arp_layer, retries_timeout_expiry_and_queue_limits)
     EXPECT_EQ(
         arp.enqueue_pending(nif, {target, charon::eth::ethertype::ipv4, std::move(extra.value())}),
         charon::core::error::queue_full);
+    EXPECT_EQ(arp.stats().pending_rejected, 1U);
 
-    // Advance through 2 retries (500ms each) then final expiration at 1500ms.
     clk.advance_ms(500U);
     EXPECT_EQ(arp.service(nif), charon::core::error::ok);
     EXPECT_EQ(arp.stats().tx_requests, 2U);
-
     clk.advance_ms(500U);
     EXPECT_EQ(arp.service(nif), charon::core::error::ok);
     EXPECT_EQ(arp.stats().tx_requests, 3U);
-
     clk.advance_ms(500U);
     EXPECT_EQ(arp.service(nif), charon::core::error::ok);
     EXPECT_EQ(arp.entry_count(), 0U);
     EXPECT_EQ(arp.pending_count(), 0U);
+    EXPECT_EQ(arp.stats().pending_dropped, charon::arp::arp_layer::k_max_pending);
     EXPECT_EQ(bus.dispatch(), 1U);
-    EXPECT_EQ(rec.m_count, 1U);
     EXPECT_FALSE(rec.m_last.resolved);
+
+    // Reject multicast and all-zero sender MACs.
+    const charon::eth::frame_header dummy_eth{};
+    const charon::arp::packet mcast_sender{
+        charon::arp::opcode::request,
+        {{0x01U, 0x00U, 0x5EU, 0x00U, 0x00U, 0x01U}},
+        charon::netif::ipv4_address::from_octets(10U, 0U, 0U, 5U),
+        charon::netif::mac_address::zero(),
+        ip_a,
+    };
+    EXPECT_EQ(arp.on_eth_payload(nif, dummy_eth, make_arp_payload(pool, mcast_sender)),
+              charon::core::error::malformed_packet);
+
+    const charon::arp::packet zero_sender{
+        charon::arp::opcode::request,
+        charon::netif::mac_address::zero(),
+        charon::netif::ipv4_address::from_octets(10U, 0U, 0U, 5U),
+        charon::netif::mac_address::zero(),
+        ip_a,
+    };
+    EXPECT_EQ(arp.on_eth_payload(nif, dummy_eth, make_arp_payload(pool, zero_sender)),
+              charon::core::error::malformed_packet);
+    EXPECT_EQ(arp.stats().rx_malformed, 2U);
+
+    // Foreign-target ARP request is ignored (no reply, no new cache entry).
+    const charon::arp::packet foreign_req{
+        charon::arp::opcode::request,
+        {{0x02U, 0x00U, 0x00U, 0x00U, 0x00U, 0x55U}},
+        charon::netif::ipv4_address::from_octets(10U, 0U, 0U, 55U),
+        charon::netif::mac_address::zero(),
+        charon::netif::ipv4_address::from_octets(10U, 0U, 0U, 77U),
+    };
+    EXPECT_EQ(arp.on_eth_payload(nif, dummy_eth, make_arp_payload(pool, foreign_req)),
+              charon::core::error::ok);
+    EXPECT_EQ(arp.stats().tx_replies, 0U);
+    EXPECT_EQ(arp.entry_count(), 0U);
+
+    // Fill cache beyond k_max_entries to exercise LRU eviction + reachable TTL expiration.
+    for (uint8_t i = 0U; i < charon::arp::arp_layer::k_max_entries + 1U; ++i)
+    {
+        clk.advance_ms(10U);
+        const charon::arp::packet req{
+            charon::arp::opcode::request,
+            {{0x02U, 0x00U, 0x00U, 0x00U, 0x01U, static_cast<uint8_t>(i + 1U)}},
+            charon::netif::ipv4_address::from_octets(10U, 0U, 1U, static_cast<uint8_t>(i + 1U)),
+            charon::netif::mac_address::zero(),
+            ip_a,
+        };
+        EXPECT_EQ(arp.on_eth_payload(nif, dummy_eth, make_arp_payload(pool, req)),
+                  charon::core::error::ok);
+    }
+    EXPECT_EQ(arp.entry_count(), charon::arp::arp_layer::k_max_entries);
+    // Entry 1 was LRU and evicted; entry 17 is present.
+    EXPECT_EQ(arp.lookup(nif.id(), charon::netif::ipv4_address::from_octets(10U, 0U, 1U, 1U)).err(),
+              charon::core::error::not_found);
+    EXPECT_TRUE(arp.lookup(nif.id(), charon::netif::ipv4_address::from_octets(10U, 0U, 1U, 17U))
+                    .has_value());
+
+    // Advance past entry_ttl_ms (5000ms) -> reachable entries expire.
+    clk.advance_ms(5001U);
+    EXPECT_EQ(arp.service(nif), charon::core::error::ok);
+    EXPECT_EQ(arp.entry_count(), 0U);
+    EXPECT_EQ(
+        arp.lookup(nif.id(), charon::netif::ipv4_address::from_octets(10U, 0U, 1U, 17U)).err(),
+        charon::core::error::not_found);
 }
