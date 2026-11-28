@@ -17,12 +17,12 @@ bool rtt_estimator::initialized() const noexcept
 
 uint32_t rtt_estimator::srtt_ms() const noexcept
 {
-    return m_srtt_ms;
+    return m_srtt_scaled >> 3U;
 }
 
 uint32_t rtt_estimator::rttvar_ms() const noexcept
 {
-    return m_rttvar_ms;
+    return m_rttvar_scaled >> 2U;
 }
 
 uint32_t rtt_estimator::rto_ms() const noexcept
@@ -34,29 +34,31 @@ uint32_t rtt_estimator::rto_ms() const noexcept
 
 void rtt_estimator::update(const uint32_t sample_ms) noexcept
 {
-    // Clamp extreme samples to prevent uint32_t overflow in 4 * rttvar.
+    // Clamp extreme samples to prevent uint32_t overflow in scaled fixed-point math.
     const uint32_t r = std::min(sample_ms, k_max_rto_ms);
 
     if (!m_initialized)
     {
-        // RFC 6298 Section 2.2: SRTT = R, RTTVAR = R / 2.
-        m_srtt_ms = r;
-        m_rttvar_ms = r / 2U;
+        // RFC 6298 Section 2.2: SRTT = R (scaled *8), RTTVAR = R/2 (scaled *4 = 2*R).
+        m_srtt_scaled = r << 3U;
+        m_rttvar_scaled = r << 1U;
         m_initialized = true;
     }
     else
     {
-        // RFC 6298 Section 2.3:
-        // RTTVAR <- (1 - 1/4) * RTTVAR + 1/4 * |SRTT - R|
-        // SRTT   <- (1 - 1/8) * SRTT   + 1/8 * R
-        const uint32_t diff = (m_srtt_ms >= r) ? (m_srtt_ms - r) : (r - m_srtt_ms);
-        m_rttvar_ms = ((3U * m_rttvar_ms) + diff) / 4U;
-        m_srtt_ms = ((7U * m_srtt_ms) + r) / 8U;
+        // RFC 6298 Section 2.3 (Jacobson fixed-point):
+        // RTTVAR*4 <- RTTVAR*4 - (RTTVAR*4)/4 + |R - SRTT|
+        // SRTT*8   <- SRTT*8   - (SRTT*8)/8   + R
+        const uint32_t srtt = m_srtt_scaled >> 3U;
+        const uint32_t diff = (srtt >= r) ? (srtt - r) : (r - srtt);
+        m_rttvar_scaled = m_rttvar_scaled - (m_rttvar_scaled >> 2U) + diff;
+        m_srtt_scaled = m_srtt_scaled - (m_srtt_scaled >> 3U) + r;
     }
 
-    // RFC 6298 Section 2.2/2.3/2.4: RTO = SRTT + max(G, K * RTTVAR), K = 4, clamped to [1s, 60s].
-    const uint32_t k_var = std::max(k_clock_granularity_ms, 4U * m_rttvar_ms);
-    m_rto_ms = std::clamp(m_srtt_ms + k_var, k_min_rto_ms, k_max_rto_ms);
+    // RFC 6298 Section 2.2/2.3/2.4: RTO = SRTT + max(G, 4 * RTTVAR), clamped to [1s, 60s].
+    // Note: m_rttvar_scaled already equals 4 * RTTVAR.
+    const uint32_t k_var = std::max(k_clock_granularity_ms, m_rttvar_scaled);
+    m_rto_ms = std::clamp((m_srtt_scaled >> 3U) + k_var, k_min_rto_ms, k_max_rto_ms);
 }
 
 void rtt_estimator::backoff() noexcept
@@ -75,8 +77,8 @@ void rtt_estimator::backoff() noexcept
 void rtt_estimator::reset() noexcept
 {
     m_initialized = false;
-    m_srtt_ms = 0U;
-    m_rttvar_ms = 0U;
+    m_srtt_scaled = 0U;
+    m_rttvar_scaled = 0U;
     m_rto_ms = k_initial_rto_ms;
 }
 

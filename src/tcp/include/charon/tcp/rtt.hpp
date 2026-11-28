@@ -23,7 +23,8 @@ inline constexpr uint32_t k_max_rto_ms = 60000U;
 /// @brief Clock granularity G in milliseconds (1 ms monotonic clock).
 inline constexpr uint32_t k_clock_granularity_ms = 1U;
 
-/// @brief RFC 6298 RTT/RTO estimator (Karn's algorithm: feed only unambiguous samples).
+/// @brief RFC 6298 RTT/RTO estimator using BSD/Jacobson scaled fixed-point arithmetic (SRTT*8,
+///        RTTVAR*4) to avoid low-RTT integer truncation drift.
 class rtt_estimator
 {
 public:
@@ -60,8 +61,8 @@ public:
 
 private:
     bool m_initialized{false};
-    uint32_t m_srtt_ms{0};
-    uint32_t m_rttvar_ms{0};
+    uint32_t m_srtt_scaled{0};   ///< SRTT scaled by 8 (1/8 ms resolution).
+    uint32_t m_rttvar_scaled{0}; ///< RTTVAR scaled by 4 (1/4 ms resolution).
     uint32_t m_rto_ms{k_initial_rto_ms};
 };
 

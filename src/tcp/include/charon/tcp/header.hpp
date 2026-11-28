@@ -36,15 +36,17 @@ inline constexpr uint8_t k_max_window_scale = 14U;
 /// @brief Maximum number of RFC 2018 SACK blocks that fit in a 40-byte options area.
 inline constexpr size_t k_max_sack_blocks = 4U;
 
-/// @brief TCP header control flag bits (RFC 9293 Section 3.1).
-inline constexpr uint8_t k_flag_fin = 0x01U;
-inline constexpr uint8_t k_flag_syn = 0x02U;
-inline constexpr uint8_t k_flag_rst = 0x04U;
-inline constexpr uint8_t k_flag_psh = 0x08U;
-inline constexpr uint8_t k_flag_ack = 0x10U;
-inline constexpr uint8_t k_flag_urg = 0x20U;
-inline constexpr uint8_t k_flag_ece = 0x40U;
-inline constexpr uint8_t k_flag_cwr = 0x80U;
+/// @name TCP header control flag bits (RFC 9293 Section 3.1)
+/// @{
+inline constexpr uint8_t k_flag_fin = 0x01U; ///< FIN: No more data from sender.
+inline constexpr uint8_t k_flag_syn = 0x02U; ///< SYN: Synchronize sequence numbers.
+inline constexpr uint8_t k_flag_rst = 0x04U; ///< RST: Reset the connection.
+inline constexpr uint8_t k_flag_psh = 0x08U; ///< PSH: Push function.
+inline constexpr uint8_t k_flag_ack = 0x10U; ///< ACK: Acknowledgment field significant.
+inline constexpr uint8_t k_flag_urg = 0x20U; ///< URG: Urgent pointer field significant.
+inline constexpr uint8_t k_flag_ece = 0x40U; ///< ECE: ECN-Echo.
+inline constexpr uint8_t k_flag_cwr = 0x80U; ///< CWR: Congestion Window Reduced.
+/// @}
 
 /// @brief TCP option kind codes (RFC 9293 / RFC 7323 / RFC 2018).
 enum class option_kind : uint8_t
@@ -108,6 +110,7 @@ struct ipv4_endpoints
 ///        complete TCP segment.
 /// @param endpoints Source and destination IPv4 addresses.
 /// @param tcp_segment Complete TCP segment bytes (header + payload).
+/// @pre `tcp_segment.size() <= 65535` (IPv4 maximum datagram payload limit).
 /// @return 16-bit checksum in host byte order (0x0000 indicates valid checksum on verification).
 [[nodiscard]] uint16_t compute_ipv4_checksum(const ipv4_endpoints& endpoints,
                                              std::span<const uint8_t> tcp_segment) noexcept;

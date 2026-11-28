@@ -2,11 +2,14 @@
 // Copyright (c) 2026 Mrunmoy <mrunmoy@gmail.com>
 
 /// @file congestion.hpp
-/// @brief RFC 5681 / RFC 6582 TCP NewReno congestion control state machine.
+/// @brief RFC 5681 / RFC 6582 / RFC 3390 TCP NewReno congestion control state machine.
 
 #pragma once
 
+#include "charon/tcp/header.hpp"
+
 #include <cstdint>
+#include <limits>
 
 namespace charon::tcp
 {
@@ -18,15 +21,24 @@ enum class cc_action : uint8_t
     fast_retransmit, ///< 3rd duplicate ACK or NewReno partial ACK: retransmit oldest unacked byte.
 };
 
+/// @brief Context passed to @ref newreno_controller::on_dup_ack (RFC 6582 Section 3.2).
+struct dup_ack_params
+{
+    uint32_t ack_num{0};     ///< Cumulative acknowledgment number carried by the duplicate ACK.
+    uint32_t flight_size{0}; ///< Currently unacknowledged bytes in flight (SND.NXT - SND.UNA).
+    uint32_t snd_nxt{0};     ///< Highest sequence number transmitted so far.
+};
+
 /// @brief RFC 5681 / RFC 6582 NewReno congestion controller (Slow Start, CA, Fast Recovery).
 class newreno_controller
 {
 public:
     // ── construction ─────────────────────────────────────────
 
-    /// @brief Construct a NewReno controller initialized for @p smss (Sender MSS in bytes).
-    /// @param smss Sender Maximum Segment Size (must be > 0; defaults to 536 bytes).
-    explicit newreno_controller(uint16_t smss = 536U) noexcept;
+    /// @brief Construct a NewReno controller initialized for @p smss and initial sequence @p iss.
+    /// @param smss Sender Maximum Segment Size (must be > 0; defaults to @ref k_default_mss).
+    /// @param iss Initial send sequence number (seeds RFC 6582 `recover`).
+    explicit newreno_controller(uint16_t smss = k_default_mss, uint32_t iss = 0U) noexcept;
 
     // ── observers ────────────────────────────────────────────
 
@@ -47,8 +59,8 @@ public:
 
     // ── updates ──────────────────────────────────────────────
 
-    /// @brief Re-initialize cwnd and ssthresh for a negotiated @p smss (RFC 5681 Section 3.1).
-    void reset(uint16_t smss) noexcept;
+    /// @brief Re-initialize cwnd, ssthresh, and RFC 6582 `recover` for @p smss and @p iss.
+    void reset(uint16_t smss, uint32_t iss = 0U) noexcept;
 
     /// @brief Process an ACK advancing SND.UNA by @p acked_bytes.
     /// @param ack_num Newly acknowledged sequence number (SEG.ACK).
@@ -57,23 +69,23 @@ public:
     [[nodiscard]] cc_action on_new_ack(uint32_t ack_num, uint32_t acked_bytes) noexcept;
 
     /// @brief Process a duplicate ACK per RFC 5681 Section 3.2 / RFC 6582 Section 3.2.
-    /// @param flight_size Currently unacknowledged bytes in flight (SND.NXT - SND.UNA).
-    /// @param snd_nxt Highest sequence number transmitted so far (used as NewReno `recover`).
-    /// @return @ref cc_action::fast_retransmit on the 3rd duplicate ACK, else @ref cc_action::none.
-    [[nodiscard]] cc_action on_dup_ack(uint32_t flight_size, uint32_t snd_nxt) noexcept;
+    /// @param params Duplicate ACK's ack_num, current flight_size, and snd_nxt.
+    /// @return @ref cc_action::fast_retransmit on the 3rd duplicate ACK when `ack_num > recover`,
+    ///         else @ref cc_action::none.
+    [[nodiscard]] cc_action on_dup_ack(const dup_ack_params& params) noexcept;
 
-    /// @brief Handle a Retransmission Timeout (RTO) per RFC 5681 Section 3.1.
+    /// @brief Handle a Retransmission Timeout (RTO) per RFC 5681 Section 3.1 / RFC 6582.
     /// @param flight_size Currently unacknowledged bytes in flight.
-    /// @param snd_nxt Highest sequence number transmitted so far.
+    /// @param snd_nxt Highest sequence number transmitted so far (stored as `recover`).
     void on_timeout(uint32_t flight_size, uint32_t snd_nxt) noexcept;
 
 private:
-    /// @brief Compute RFC 5681 Section 3.1 initial congestion window (IW) for @p smss.
+    /// @brief Compute RFC 3390 initial congestion window: min(4*SMSS, max(2*SMSS, 4380)).
     [[nodiscard]] static uint32_t initial_window(uint16_t smss) noexcept;
 
-    uint16_t m_smss{536U};
+    uint16_t m_smss{k_default_mss};
     uint32_t m_cwnd{0};
-    uint32_t m_ssthresh{0xFFFFFFFFU};
+    uint32_t m_ssthresh{std::numeric_limits<uint32_t>::max()};
     uint32_t m_ca_bytes_acked{0};
     uint32_t m_recover_seq{0};
     uint8_t m_dup_acks{0};

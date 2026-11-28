@@ -13,9 +13,9 @@ namespace charon::tcp
 
 // ── construction ─────────────────────────────────────────────
 
-newreno_controller::newreno_controller(const uint16_t smss) noexcept
+newreno_controller::newreno_controller(const uint16_t smss, const uint32_t iss) noexcept
 {
-    reset(smss);
+    reset(smss, iss);
 }
 
 // ── observers ────────────────────────────────────────────────
@@ -47,13 +47,13 @@ uint8_t newreno_controller::dup_acks() const noexcept
 
 // ── updates ──────────────────────────────────────────────────
 
-void newreno_controller::reset(const uint16_t smss) noexcept
+void newreno_controller::reset(const uint16_t smss, const uint32_t iss) noexcept
 {
-    m_smss = (smss == 0U) ? 536U : smss;
+    m_smss = (smss == 0U) ? k_default_mss : smss;
     m_cwnd = initial_window(m_smss);
     m_ssthresh = std::numeric_limits<uint32_t>::max();
     m_ca_bytes_acked = 0U;
-    m_recover_seq = 0U;
+    m_recover_seq = iss;
     m_dup_acks = 0U;
     m_in_recovery = false;
 }
@@ -129,8 +129,7 @@ cc_action newreno_controller::on_new_ack(const uint32_t ack_num,
     return cc_action::none;
 }
 
-cc_action newreno_controller::on_dup_ack(const uint32_t flight_size,
-                                         const uint32_t snd_nxt) noexcept
+cc_action newreno_controller::on_dup_ack(const dup_ack_params& params) noexcept
 {
     const uint32_t smss32 = static_cast<uint32_t>(m_smss);
     if (m_in_recovery)
@@ -148,12 +147,13 @@ cc_action newreno_controller::on_dup_ack(const uint32_t flight_size,
         ++m_dup_acks;
     }
 
-    if (m_dup_acks == 3U)
+    // RFC 6582 Section 3.2 step 1: Enter Fast Recovery on the 3rd duplicate ACK only if
+    // the cumulative ACK is strictly greater than `recover`.
+    if (m_dup_acks == 3U && seq_gt(params.ack_num, m_recover_seq))
     {
-        // RFC 5681 Section 3.2 / RFC 6582: Enter Fast Recovery.
-        m_ssthresh = std::max(flight_size / 2U, 2U * smss32);
+        m_ssthresh = std::max(params.flight_size / 2U, 2U * smss32);
         m_cwnd = m_ssthresh + (3U * smss32);
-        m_recover_seq = snd_nxt;
+        m_recover_seq = params.snd_nxt;
         m_in_recovery = true;
         return cc_action::fast_retransmit;
     }
@@ -177,20 +177,9 @@ void newreno_controller::on_timeout(const uint32_t flight_size, const uint32_t s
 
 uint32_t newreno_controller::initial_window(const uint16_t smss) noexcept
 {
-    // RFC 5681 Section 3.1:
-    // If SMSS > 2190: IW = 2 * SMSS
-    // If 1095 < SMSS <= 2190: IW = 3 * SMSS
-    // If SMSS <= 1095: IW = 4 * SMSS (capped at 4380)
+    // RFC 3390 Section 2: IW = min(4 * SMSS, max(2 * SMSS, 4380)).
     const uint32_t s = static_cast<uint32_t>(smss);
-    if (s > 2190U)
-    {
-        return 2U * s;
-    }
-    if (s > 1095U)
-    {
-        return std::min<uint32_t>(3U * s, 4380U);
-    }
-    return std::min<uint32_t>(4U * s, 4380U);
+    return std::min<uint32_t>(4U * s, std::max<uint32_t>(2U * s, 4380U));
 }
 
 } // namespace charon::tcp

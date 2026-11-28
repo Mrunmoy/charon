@@ -138,10 +138,8 @@ uint16_t compute_ipv4_checksum(const ipv4_endpoints& endpoints,
                                const std::span<const uint8_t> tcp_segment) noexcept
 {
     core::checksum_accumulator acc;
-    acc.add_u32(endpoints.src.value);
-    acc.add_u32(endpoints.dst.value);
-    acc.add_u16(static_cast<uint16_t>(ipv4::protocol::tcp));
-    acc.add_u16(static_cast<uint16_t>(tcp_segment.size()));
+    ipv4::add_pseudo_header(acc, endpoints.src, endpoints.dst, ipv4::protocol::tcp,
+                            static_cast<uint16_t>(tcp_segment.size()));
     acc.add_bytes(tcp_segment);
     return acc.finalize();
 }
