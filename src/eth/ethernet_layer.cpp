@@ -74,19 +74,20 @@ core::error ethernet_layer::on_rx(netif::network_interface& nif, core::packet_le
         return core::error::invalid_argument;
     }
 
-    // RFC 894 caps Ethernet II payload at 1500 octets regardless of driver MTU.
-    const size_t max_payload = std::min<size_t>(nif.mtu(), k_max_payload_size);
-    if (frame->length() > k_header_size + max_payload)
-    {
-        ++m_stats.rx_malformed;
-        return core::error::invalid_length;
-    }
-
     core::result<frame_header> hdr = parse_header(frame->data());
     if (!hdr)
     {
         ++m_stats.rx_malformed;
         return hdr.err();
+    }
+
+    // RFC 894 caps Ethernet II payload at 1500 octets regardless of driver MTU (+4B for 802.1Q).
+    const size_t max_payload = std::min<size_t>(nif.mtu(), k_max_payload_size);
+    const size_t hdr_len = hdr.value().has_vlan ? k_vlan_header_size : k_header_size;
+    if (frame->length() > hdr_len + max_payload)
+    {
+        ++m_stats.rx_malformed;
+        return core::error::invalid_length;
     }
 
     // IEEE 802.3 requires a unicast source MAC; drop frames with group bit set in src.
@@ -116,8 +117,8 @@ core::error ethernet_layer::on_rx(netif::network_interface& nif, core::packet_le
         return core::error::unsupported_protocol;
     }
 
-    // parse_header() already validated length >= k_header_size, but check explicitly per standard.
-    const core::error pull_err = frame->pull(k_header_size);
+    // parse_header() already validated length >= hdr_len, but check explicitly per standard.
+    const core::error pull_err = frame->pull(hdr_len);
     if (pull_err != core::error::ok)
     {
         ++m_stats.rx_malformed;
@@ -144,14 +145,16 @@ core::error ethernet_layer::transmit(netif::network_interface& nif, const tx_par
         return core::error::invalid_length;
     }
 
-    core::result<std::span<uint8_t>> hdr_span = payload->prepend(k_header_size);
+    const size_t hdr_len = params.has_vlan ? k_vlan_header_size : k_header_size;
+    core::result<std::span<uint8_t>> hdr_span = payload->prepend(hdr_len);
     if (!hdr_span)
     {
         ++m_stats.tx_errors;
         return hdr_span.err();
     }
 
-    const frame_header hdr{params.dst, nif.mac(), static_cast<uint16_t>(params.type)};
+    const frame_header hdr{params.dst, nif.mac(), static_cast<uint16_t>(params.type),
+                           params.has_vlan, params.vlan};
     const core::error write_err = write_header(hdr, hdr_span.value());
     if (write_err != core::error::ok)
     {

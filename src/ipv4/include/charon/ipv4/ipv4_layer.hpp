@@ -21,6 +21,21 @@
 namespace charon::ipv4
 {
 
+/// @brief Optional IPv4 multicast membership filter (implemented by IGMP).
+class multicast_filter
+{
+public:
+    /// @brief Return true if interface @p if_id has joined multicast @p group.
+    /// @param if_id Interface identifier.
+    /// @param group Multicast IPv4 destination address.
+    /// @return True if the interface should accept packets addressed to @p group.
+    [[nodiscard]] virtual bool is_member(core::interface_id if_id,
+                                         netif::ipv4_address group) const noexcept = 0;
+
+protected:
+    ~multicast_filter() noexcept = default;
+};
+
 /// @brief Abstract upper-layer protocol handler registered per IPv4 protocol number.
 class protocol_handler
 {
@@ -106,6 +121,10 @@ public:
     /// @return @ref core::error::ok or @ref core::error::not_found.
     [[nodiscard]] core::error unregister_handler(protocol proto) noexcept;
 
+    /// @brief Attach or detach a multicast group membership filter (e.g. IGMPv2).
+    /// @param filter Pointer to filter (may be nullptr to detach; must outlive layer).
+    void set_multicast_filter(const multicast_filter* filter) noexcept;
+
     // ── data path ────────────────────────────────────────────
 
     /// @brief Encapsulate @p payload in an IPv4 header, resolve next-hop L2 MAC, and transmit.
@@ -143,6 +162,7 @@ private:
 
     eth::ethernet_layer& m_eth;
     arp::arp_layer& m_arp;
+    const multicast_filter* m_multicast_filter{nullptr};
     std::array<handler_entry, k_max_handlers> m_handlers{};
     ipv4_stats m_stats{};
     uint16_t m_next_id{1U};
