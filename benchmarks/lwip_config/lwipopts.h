@@ -11,7 +11,7 @@
 #define LWIP_TIMERS 1
 #define SYS_LIGHTWEIGHT_PROT 0
 
-#define MEM_ALIGNMENT 4
+#define MEM_ALIGNMENT 8
 #define MEM_SIZE (64 * 1024)
 
 #define MEMP_NUM_PBUF 32

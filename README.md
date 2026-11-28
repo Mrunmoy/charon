@@ -20,15 +20,15 @@ Native modern C++20 embedded networking stack designed for bare-metal microcontr
 
 Full measured tables (all 16 ARM Cortex-M4F archives, caller-owned instance `sizeof` RAM budget, and Google Benchmark methodology) live in **[docs/PERFORMANCE_REPORT.md](docs/PERFORMANCE_REPORT.md)** and **[docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md)**. Live footprint tables are also published to GitHub Actions Job Summaries on every CI run.
 
-| Metric | `charon` | `lwIP 2.2.0` (`NO_SYS=1`) |
-| :--- | ---: | ---: |
-| **ARM Cortex-M4F Flash** (`-Os`, all 16 dual-stack libs) | **42,368 B (41.4 KiB)** | — |
-| **Library Static RAM** (`.data + .bss`) | **0 B** *(all state caller-owned)* | Global pools in `.bss` |
-| **RFC 1071 Checksum (1460 B, `-O3`)** | **95.4 ns (14.25 GiB/s)** | 106 ns (12.85 GiB/s) |
-| **Packet Pool Alloc + Free (`-O3`)** | **7.64 ns (130.9 M/s)** | 13.4 ns (74.5 M/s) |
-| **UDP TX 1024 B (`-O3`, full Eth+IPv4+ARP+UDP)** | **175 ns (5.46 GiB/s)** | 123 ns (7.73 GiB/s) |
-| **UDP RX 1024 B (`-O3`, full Eth+IPv4+UDP)** | **241 ns (3.96 GiB/s)** | 115 ns (8.31 GiB/s) |
-| **ICMPv4 Echo 64 B (`-O3`, full stack)** | **326 ns (3.07 M pkt/s)** | 115 ns (8.70 M pkt/s) |
+| Metric | `charon` | `lwIP 2.2.0` (`NO_SYS=1`) | Relative |
+| :--- | ---: | ---: | :--- |
+| **ARM Cortex-M4F Flash** (`-Os`, 16 dual-stack libs) | **42,368 B (41.4 KiB)** | — | Measured via `arm-none-eabi-size` |
+| **ARM Cortex-M4F Library Static RAM** (`.data + .bss`) | **0 B** *(caller-owned)* | Global pools in `.bss` | Host x86_64 PIE adds 480 B `.data` |
+| **RFC 1071 Checksum (1460 B, `-O3`)** | **95.4 ns (14.25 GiB/s)** | 106 ns (12.85 GiB/s) | `charon` 1.11× faster |
+| **Packet Pool Alloc + Free (`-O3`)** | **7.64 ns (130.9 M/s)** | 13.4 ns (74.5 M/s) | `charon` 1.75× faster |
+| **UDP TX 1024 B (`-O3`, Eth+IPv4+ARP+UDP)** | 175 ns (5.46 GiB/s) | **123 ns (7.73 GiB/s)** | `lwIP` 1.42× faster |
+| **UDP RX 1024 B (`-O3`, Eth+IPv4+UDP)** | 241 ns (3.96 GiB/s) | **115 ns (8.31 GiB/s)** | `lwIP` 2.10× faster |
+| **ICMPv4 Echo 64 B (`-O3`, full stack)** | 326 ns (3.07 M pkt/s) | **115 ns (8.70 M pkt/s)** | `lwIP` 2.83× faster |
 
 ## Architecture Overview
 

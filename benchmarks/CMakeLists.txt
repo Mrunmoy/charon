@@ -23,13 +23,16 @@ set(CHARON_LWIP_SOURCE_DIR "" CACHE PATH "Optional local path to lwIP 2.2.0 sour
 if(CHARON_LWIP_SOURCE_DIR)
     set(_lwip_src "${CHARON_LWIP_SOURCE_DIR}/src")
 else()
+    # Point SOURCE_SUBDIR at a header-only directory without a CMakeLists.txt so
+    # FetchContent_MakeAvailable populates lwip_SOURCE_DIR cleanly under CMP0169.
     FetchContent_Declare(
         lwip
         GIT_REPOSITORY https://github.com/lwip-tcpip/lwip.git
         GIT_TAG STABLE-2_2_0_RELEASE
         GIT_SHALLOW TRUE
+        SOURCE_SUBDIR src/include
     )
-    FetchContent_Populate(lwip)
+    FetchContent_MakeAvailable(lwip)
     set(_lwip_src "${lwip_SOURCE_DIR}/src")
 endif()
 
@@ -55,7 +58,7 @@ add_library(charon_bench_lwip STATIC
     "${_lwip_src}/netif/ethernet.c"
     "${CMAKE_CURRENT_SOURCE_DIR}/lwip_sys_now.c"
 )
-target_include_directories(charon_bench_lwip PUBLIC
+target_include_directories(charon_bench_lwip SYSTEM PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/lwip_config"
     "${_lwip_src}/include"
 )

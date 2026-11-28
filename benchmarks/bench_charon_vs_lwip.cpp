@@ -100,7 +100,7 @@ public:
         std::memcpy(m_rx_buf.data(), frame.data(), m_rx_len);
     }
 
-    size_t tx_frames() const noexcept
+    [[nodiscard]] size_t tx_frames() const noexcept
     {
         return m_tx_frames;
     }
@@ -122,7 +122,7 @@ public:
         m_rx_bytes += payload.size();
     }
 
-    size_t rx_count() const noexcept
+    [[nodiscard]] size_t rx_count() const noexcept
     {
         return m_rx_count;
     }
@@ -197,7 +197,11 @@ lwip_bench_netif& shared_lwip_netif()
         IP4_ADDR(&ip, 10, 0, 0, 1);
         IP4_ADDR(&mask, 255, 255, 255, 0);
         IP4_ADDR(&gw, 10, 0, 0, 254);
-        netif_add(&instance.nif, &ip, &mask, &gw, &instance, lwip_netif_init, ethernet_input);
+        if (netif_add(&instance.nif, &ip, &mask, &gw, &instance, lwip_netif_init, ethernet_input) ==
+            nullptr)
+        {
+            std::abort();
+        }
         netif_set_default(&instance.nif);
         netif_set_up(&instance.nif);
         netif_set_link_up(&instance.nif);
@@ -337,9 +341,9 @@ std::vector<uint8_t> build_udp_frame(const size_t payload_len)
     return frame;
 }
 
-// ── 1. RFC 1071 Checksum Throughput ──────────────────────────────────────────
+// ── checksum throughput ──────────────────────────────────────
 
-void BM_Checksum_Charon(benchmark::State& state)
+void bench_checksum_charon(benchmark::State& state)
 {
     const size_t len = static_cast<size_t>(state.range(0));
     std::vector<uint8_t> buf(len, 0x5AU);
@@ -351,7 +355,7 @@ void BM_Checksum_Charon(benchmark::State& state)
     state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) * static_cast<int64_t>(len));
 }
 
-void BM_Checksum_Lwip(benchmark::State& state)
+void bench_checksum_lwip(benchmark::State& state)
 {
     const size_t len = static_cast<size_t>(state.range(0));
     std::vector<uint8_t> buf(len, 0x5AU);
@@ -363,42 +367,47 @@ void BM_Checksum_Lwip(benchmark::State& state)
     state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) * static_cast<int64_t>(len));
 }
 
-BENCHMARK(BM_Checksum_Charon)->Arg(64)->Arg(512)->Arg(1460);
-BENCHMARK(BM_Checksum_Lwip)->Arg(64)->Arg(512)->Arg(1460);
+BENCHMARK(bench_checksum_charon)->Arg(64)->Arg(512)->Arg(1460);
+BENCHMARK(bench_checksum_lwip)->Arg(64)->Arg(512)->Arg(1460);
 
-// ── 2. Packet Buffer Pool Allocate + Release ─────────────────────────────────
+// ── packet buffer pool allocate + release ────────────────────
 
-void BM_PacketPool_Charon(benchmark::State& state)
+void bench_packet_pool_charon(benchmark::State& state)
 {
     charon::core::packet_pool<1600U, 32U, 64U> pool;
     for (auto _ : state)
     {
         charon::core::result<charon::core::packet_lease> lease = pool.acquire();
+        if (!lease.has_value())
+        {
+            std::abort();
+        }
         bool ok = lease.has_value();
         benchmark::DoNotOptimize(ok);
     }
     state.SetItemsProcessed(static_cast<int64_t>(state.iterations()));
 }
 
-void BM_PbufPool_Lwip(benchmark::State& state)
+void bench_pbuf_pool_lwip(benchmark::State& state)
 {
     ensure_lwip_initialized();
     for (auto _ : state)
     {
         pbuf* p = pbuf_alloc(PBUF_RAW, 1500U, PBUF_POOL);
-        benchmark::DoNotOptimize(p);
-        if (p != nullptr)
+        if (p == nullptr)
         {
-            pbuf_free(p);
+            std::abort();
         }
+        benchmark::DoNotOptimize(p);
+        pbuf_free(p);
     }
     state.SetItemsProcessed(static_cast<int64_t>(state.iterations()));
 }
 
-BENCHMARK(BM_PacketPool_Charon);
-BENCHMARK(BM_PbufPool_Lwip);
+BENCHMARK(bench_packet_pool_charon);
+BENCHMARK(bench_pbuf_pool_lwip);
 
-// ── 3. Full-Stack Ethernet + IPv4 + ICMPv4 Echo Round-Trip ───────────────────
+// ── icmpv4 echo round-trip ───────────────────────────────────
 
 struct charon_bench_stack
 {
@@ -457,42 +466,69 @@ struct charon_bench_stack
     }
 };
 
-void BM_IcmpEcho_Charon(benchmark::State& state)
+void bench_icmp_echo_charon(benchmark::State& state)
 {
     charon_bench_stack stack;
     const std::vector<uint8_t> req = build_icmp_echo_frame(64U);
+
+    // Checked warm-up to prove success path before timing.
+    if (stack.inject_and_poll(req) != charon::core::error::ok)
+    {
+        std::abort();
+    }
+    const size_t tx_before = stack.drv.tx_frames();
+
     for (auto _ : state)
     {
         charon::core::error err = stack.inject_and_poll(req);
+        if (err != charon::core::error::ok)
+        {
+            std::abort();
+        }
         benchmark::DoNotOptimize(err);
+    }
+    if (stack.drv.tx_frames() - tx_before != static_cast<size_t>(state.iterations()))
+    {
+        std::abort();
     }
     state.SetItemsProcessed(static_cast<int64_t>(state.iterations()));
 }
 
-void BM_IcmpEcho_Lwip(benchmark::State& state)
+void bench_icmp_echo_lwip(benchmark::State& state)
 {
     lwip_bench_netif& ctx = shared_lwip_netif();
     const std::vector<uint8_t> req = build_icmp_echo_frame(64U);
+    const size_t tx_before = ctx.tx_frames;
+
     for (auto _ : state)
     {
         pbuf* const p = pbuf_alloc(PBUF_RAW, static_cast<u16_t>(req.size()), PBUF_POOL);
+        if (p == nullptr)
+        {
+            std::abort();
+        }
         std::memcpy(p->payload, req.data(), req.size());
         err_t err = ctx.nif.input(p, &ctx.nif);
         if (err != ERR_OK)
         {
             pbuf_free(p);
+            std::abort();
         }
         benchmark::DoNotOptimize(err);
+    }
+    if (ctx.tx_frames - tx_before != static_cast<size_t>(state.iterations()))
+    {
+        std::abort();
     }
     state.SetItemsProcessed(static_cast<int64_t>(state.iterations()));
 }
 
-BENCHMARK(BM_IcmpEcho_Charon);
-BENCHMARK(BM_IcmpEcho_Lwip);
+BENCHMARK(bench_icmp_echo_charon);
+BENCHMARK(bench_icmp_echo_lwip);
 
-// ── 4. Full-Stack UDP RX (Ethernet -> IPv4 -> UDP -> Callback) ───────────────
+// ── udp rx (ethernet -> ipv4 -> udp -> callback) ─────────────
 
-void BM_UdpRx_Charon(benchmark::State& state)
+void bench_udp_rx_charon(benchmark::State& state)
 {
     const size_t payload_len = static_cast<size_t>(state.range(0));
     charon_bench_stack stack;
@@ -503,38 +539,63 @@ void BM_UdpRx_Charon(benchmark::State& state)
     }
     const std::vector<uint8_t> frame = build_udp_frame(payload_len);
 
+    if (stack.inject_and_poll(frame) != charon::core::error::ok)
+    {
+        std::abort();
+    }
+    const size_t rx_before = obs.rx_count();
+
     for (auto _ : state)
     {
         charon::core::error err = stack.inject_and_poll(frame);
+        if (err != charon::core::error::ok)
+        {
+            std::abort();
+        }
         benchmark::DoNotOptimize(err);
+    }
+    if (obs.rx_count() - rx_before != static_cast<size_t>(state.iterations()))
+    {
+        std::abort();
     }
     state.SetItemsProcessed(static_cast<int64_t>(state.iterations()));
     state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) *
                             static_cast<int64_t>(payload_len));
 }
 
-void BM_UdpRx_Lwip(benchmark::State& state)
+void bench_udp_rx_lwip(benchmark::State& state)
 {
     const size_t payload_len = static_cast<size_t>(state.range(0));
     lwip_bench_netif& ctx = shared_lwip_netif();
     udp_pcb* const pcb = udp_new();
-    if (udp_bind(pcb, IP_ADDR_ANY, 5001U) != ERR_OK)
+    if (pcb == nullptr || udp_bind(pcb, IP_ADDR_ANY, 5001U) != ERR_OK)
     {
         std::abort();
     }
     udp_recv(pcb, lwip_udp_recv_cb, &ctx);
 
     const std::vector<uint8_t> frame = build_udp_frame(payload_len);
+    const size_t rx_before = ctx.udp_rx_count;
+
     for (auto _ : state)
     {
         pbuf* const p = pbuf_alloc(PBUF_RAW, static_cast<u16_t>(frame.size()), PBUF_POOL);
+        if (p == nullptr)
+        {
+            std::abort();
+        }
         std::memcpy(p->payload, frame.data(), frame.size());
         err_t err = ctx.nif.input(p, &ctx.nif);
         if (err != ERR_OK)
         {
             pbuf_free(p);
+            std::abort();
         }
         benchmark::DoNotOptimize(err);
+    }
+    if (ctx.udp_rx_count - rx_before != static_cast<size_t>(state.iterations()))
+    {
+        std::abort();
     }
     udp_remove(pcb);
     state.SetItemsProcessed(static_cast<int64_t>(state.iterations()));
@@ -542,12 +603,12 @@ void BM_UdpRx_Lwip(benchmark::State& state)
                             static_cast<int64_t>(payload_len));
 }
 
-BENCHMARK(BM_UdpRx_Charon)->Arg(64)->Arg(1024);
-BENCHMARK(BM_UdpRx_Lwip)->Arg(64)->Arg(1024);
+BENCHMARK(bench_udp_rx_charon)->Arg(64)->Arg(1024);
+BENCHMARK(bench_udp_rx_lwip)->Arg(64)->Arg(1024);
 
-// ── 5. Full-Stack UDP TX (UDP -> IPv4 -> ARP -> Ethernet) ────────────────────
+// ── udp tx (udp -> ipv4 -> arp -> ethernet) ──────────────────
 
-void BM_UdpTx_Charon(benchmark::State& state)
+void bench_udp_tx_charon(benchmark::State& state)
 {
     const size_t payload_len = static_cast<size_t>(state.range(0));
     charon_bench_stack stack;
@@ -556,38 +617,63 @@ void BM_UdpTx_Charon(benchmark::State& state)
     std::vector<uint8_t> payload(payload_len, 0xABU);
     const charon::udp::send_params params{5000U, peer, 5001U};
 
+    if (stack.udp.send(stack.nif, params, payload) != charon::core::error::ok)
+    {
+        std::abort();
+    }
+    const size_t tx_before = stack.drv.tx_frames();
+
     for (auto _ : state)
     {
         charon::core::error err = stack.udp.send(stack.nif, params, payload);
+        if (err != charon::core::error::ok)
+        {
+            std::abort();
+        }
         benchmark::DoNotOptimize(err);
+    }
+    if (stack.drv.tx_frames() - tx_before != static_cast<size_t>(state.iterations()))
+    {
+        std::abort();
     }
     state.SetItemsProcessed(static_cast<int64_t>(state.iterations()));
     state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) *
                             static_cast<int64_t>(payload_len));
 }
 
-void BM_UdpTx_Lwip(benchmark::State& state)
+void bench_udp_tx_lwip(benchmark::State& state)
 {
     const size_t payload_len = static_cast<size_t>(state.range(0));
     lwip_bench_netif& ctx = shared_lwip_netif();
-    size_t tx_before = ctx.tx_frames;
-    benchmark::DoNotOptimize(tx_before);
     udp_pcb* const pcb = udp_new();
-    if (udp_bind(pcb, IP_ADDR_ANY, 5000U) != ERR_OK)
+    if (pcb == nullptr || udp_bind(pcb, IP_ADDR_ANY, 5000U) != ERR_OK)
     {
         std::abort();
     }
     ip_addr_t peer{};
     IP4_ADDR(&peer, 10, 0, 0, 2);
     std::vector<uint8_t> payload(payload_len, 0xABU);
+    const size_t tx_before = ctx.tx_frames;
 
     for (auto _ : state)
     {
         pbuf* const p = pbuf_alloc(PBUF_TRANSPORT, static_cast<u16_t>(payload_len), PBUF_POOL);
+        if (p == nullptr)
+        {
+            std::abort();
+        }
         std::memcpy(p->payload, payload.data(), payload_len);
         err_t err = udp_sendto(pcb, p, &peer, 5001U);
         pbuf_free(p);
+        if (err != ERR_OK)
+        {
+            std::abort();
+        }
         benchmark::DoNotOptimize(err);
+    }
+    if (ctx.tx_frames - tx_before != static_cast<size_t>(state.iterations()))
+    {
+        std::abort();
     }
     udp_remove(pcb);
     state.SetItemsProcessed(static_cast<int64_t>(state.iterations()));
@@ -595,8 +681,8 @@ void BM_UdpTx_Lwip(benchmark::State& state)
                             static_cast<int64_t>(payload_len));
 }
 
-BENCHMARK(BM_UdpTx_Charon)->Arg(64)->Arg(1024);
-BENCHMARK(BM_UdpTx_Lwip)->Arg(64)->Arg(1024);
+BENCHMARK(bench_udp_tx_charon)->Arg(64)->Arg(1024);
+BENCHMARK(bench_udp_tx_lwip)->Arg(64)->Arg(1024);
 
 } // namespace
 

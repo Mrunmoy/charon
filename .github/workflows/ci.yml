@@ -54,6 +54,16 @@ jobs:
           cmake --build build/no-tests --target charon_verify_no_alloc
           cmake --build build/no-tests --target charon_report_footprint
 
+      - name: Build benchmarks (charon vs lwIP 2.2.0) and report instance RAM
+        run: |
+          cmake -S . -B build/bench -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCHARON_BUILD_TESTS=OFF \
+            -DCHARON_BUILD_EXAMPLES=OFF \
+            -DCHARON_BUILD_BENCHMARKS=ON
+          cmake --build build/bench --target charon_ram_report bench_charon_vs_lwip
+          ./build/bench/benchmarks/charon_ram_report
+
       - name: Cross-compile ARM Cortex-M4F, verify no-alloc and report Thumb-2 footprint
         run: |
           export PATH="$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$PATH"
