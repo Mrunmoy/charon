@@ -137,14 +137,23 @@ struct tcp_stats
     uint32_t entropy_failures{0};  ///< Entropy failures falling back to 4-tuple hash mixing.
 };
 
+/// @def CHARON_TCP_TX_BUFFER_SIZE
+/// @brief Per-connection static TCP TX ring capacity in bytes (propagated PUBLIC by CMake).
+/// @note Default 8192 B uses 64 KiB across @ref charon::tcp::tcp_layer::k_max_connections = 8 TCBs
+///       (+32 KiB vs the earlier 4096 B default); override via CMake cache for smaller MCUs.
 #ifndef CHARON_TCP_TX_BUFFER_SIZE
 #define CHARON_TCP_TX_BUFFER_SIZE 8192U
 #endif
 
+/// @def CHARON_TCP_RX_WINDOW_SIZE
+/// @brief Advertised TCP receive window per connection in bytes (propagated PUBLIC by CMake).
 #ifndef CHARON_TCP_RX_WINDOW_SIZE
 #define CHARON_TCP_RX_WINDOW_SIZE 8192U
 #endif
 
+/// @def CHARON_TCP_OOO_SLOTS
+/// @brief Per-connection out-of-order receive reassembly slot count in [0, 16] (propagated PUBLIC
+///        by CMake). Set to 0 to disable out-of-order buffering completely.
 #ifndef CHARON_TCP_OOO_SLOTS
 #define CHARON_TCP_OOO_SLOTS 4U
 #endif
@@ -167,7 +176,20 @@ public:
                   "TCP RX window must be in [1024, 65535]");
 
     /// @brief Per-connection out-of-order receive reassembly slot count (0 disables OOO buffering).
+    /// @note Across @ref k_max_connections TCBs, total held OOO leases are capped at
+    ///       @ref k_max_total_ooo_leases and never consume the last @ref k_ooo_pool_reserve
+    ///       buffers in the interface packet pool.
     static constexpr size_t k_ooo_slots = CHARON_TCP_OOO_SLOTS;
+    static_assert(k_ooo_slots <= 16U, "CHARON_TCP_OOO_SLOTS must be <= 16");
+
+    /// @brief Minimum free packet-pool leases kept in reserve so OOO buffering never starves
+    ///        outbound ACKs, retransmits, or in-order RX frames.
+    static constexpr size_t k_ooo_pool_reserve = 4U;
+
+    /// @brief Layer-wide upper bound on concurrently held out-of-order RX packet leases across all
+    ///        TCBs (prevents multiple peers from exhausting the shared packet pool).
+    static constexpr size_t k_max_total_ooo_leases =
+        (k_max_connections * k_ooo_slots < 16U) ? (k_max_connections * k_ooo_slots) : 16U;
 
     // ── construction ─────────────────────────────────────────
 
@@ -311,15 +333,24 @@ private:
         bool seg_retransmitted{false};
         core::timestamp_ms time_wait_deadline_ms{0};
 
-        // Zero-allocation out-of-order receive reassembly slots (borrows inbound packet leases).
+        /// @brief Single out-of-order receive reassembly slot borrowing an inbound packet lease.
         struct ooo_slot
         {
-            bool occupied{false};
-            bool has_fin{false};
-            uint32_t seq{0};
-            core::packet_lease payload{};
+            bool occupied{false}; ///< True when this slot holds a buffered OOO segment.
+            bool has_fin{false};  ///< True if the buffered segment carried the TCP FIN flag.
+            uint32_t seq{0};      ///< Sequence number of the first payload byte in @ref payload.
+            core::packet_lease
+                payload{}; ///< Borrowed RX pool lease; released on drain, pause, abort, or reset.
         };
         std::array<ooo_slot, k_ooo_slots> ooo{};
+    };
+
+    /// @brief Result of draining contiguous segments from a connection's OOO receive queue.
+    struct ooo_drain_result
+    {
+        bool alive{true};     ///< False if the observer closed/aborted the connection during drain.
+        bool send_ack{false}; ///< Updated pending-ACK flag after draining and any callback TX.
+        bool has_fin{false};  ///< True if a drained OOO segment carried an in-order FIN.
     };
 
     // ── helpers ──────────────────────────────────────────────
@@ -355,8 +386,8 @@ private:
                                                 core::timestamp_ms now_ms) noexcept;
     void store_ooo_segment(netif::network_interface& nif, tcb& conn, uint32_t seq, bool has_fin,
                            core::packet_lease payload) noexcept;
-    [[nodiscard]] bool drain_ooo_segments(tcb& conn, connection_handle handle, bool& send_ack,
-                                          bool& ooo_fin) noexcept;
+    [[nodiscard]] ooo_drain_result drain_ooo_segments(tcb& conn, connection_handle handle,
+                                                      bool initial_send_ack) noexcept;
     void clear_ooo_segments(tcb& conn) noexcept;
     void advance_tx_ring(tcb& conn, size_t acked_data) noexcept;
     void reset_tcb(tcb& conn) noexcept;
@@ -366,6 +397,7 @@ private:
     pal::entropy_source* m_entropy{nullptr};
     tcp_config m_config;
     std::array<tcb, k_max_connections> m_tcbs{};
+    size_t m_ooo_leases_held{0U};
     uint16_t m_next_ephemeral{49152U};
     uint32_t m_isn_secret{0x6A09E667U};
     tcp_stats m_stats{};

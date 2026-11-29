@@ -358,14 +358,14 @@ class tcp_echo_workload final : public charon::tcp::tcp_observer
 {
 public:
     static constexpr size_t k_max_conns = 8U;
+    // 3 * k_rx_window_size = 24 KiB/conn (192 KiB total across 8 slots with default 8 KiB window).
     static constexpr size_t k_pending_cap = 3U * charon::tcp::tcp_layer::k_rx_window_size;
-    static_assert(k_pending_cap >= 3U * charon::tcp::tcp_layer::k_rx_window_size,
-                  "k_pending_cap must provide at least 3x TCP receive window for hysteresis");
     static constexpr size_t k_pause_threshold =
         k_pending_cap - charon::tcp::tcp_layer::k_rx_window_size;
     static constexpr size_t k_resume_threshold = charon::tcp::tcp_layer::k_rx_window_size;
-    static_assert(k_pause_threshold > k_resume_threshold,
-                  "Pause threshold must strictly exceed resume threshold");
+    static_assert(k_pause_threshold - k_resume_threshold >=
+                      charon::tcp::tcp_layer::k_rx_window_size,
+                  "Hysteresis band must be at least one TCP receive window");
 
     tcp_echo_workload(charon::tcp::tcp_layer& tcp, charon::netif::network_interface& nif) noexcept
         : m_tcp(tcp)

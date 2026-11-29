@@ -1078,3 +1078,146 @@ TEST(tcp_engine, unacceptable_segment_while_rx_paused_does_not_poison_snd_wl1)
     ASSERT_EQ(client_obs.rx_len, reply.size());
     EXPECT_TRUE(std::equal(reply.begin(), reply.end(), client_obs.rx_buf.begin()));
 }
+
+TEST(tcp_engine, data_segment_while_rx_paused_still_advances_snd_una)
+{
+    two_peer_fixture f;
+    f.wire_up();
+
+    stream_recorder client_obs;
+    stream_recorder server_obs;
+
+    ASSERT_TRUE(f.tcp_b.listen({7006U, server_obs}).has_value());
+    const charon::core::result<charon::tcp::connection_handle> client =
+        f.tcp_a.connect(f.nif_a, {f.ip_b, 7006U, 50006U, client_obs});
+    ASSERT_TRUE(client.has_value());
+    f.pump();
+    ASSERT_TRUE(server_obs.last_handle.valid());
+
+    // Fill B's entire TX ring without delivering A's ACKs back to B yet.
+    std::array<uint8_t, charon::tcp::tcp_layer::k_tx_buffer_size> full_tx{};
+    full_tx.fill(0x42U);
+    const charon::core::result<size_t> queued =
+        f.tcp_b.send(f.nif_b, server_obs.last_handle, full_tx);
+    ASSERT_TRUE(queued.has_value());
+    EXPECT_EQ(queued.value(), full_tx.size());
+
+    // Confirm B's TX ring is completely full before any ACK arrives.
+    const std::array<uint8_t, 16U> extra{1U};
+    const charon::core::result<size_t> blocked =
+        f.tcp_b.send(f.nif_b, server_obs.last_handle, extra);
+    ASSERT_FALSE(blocked.has_value());
+    EXPECT_EQ(blocked.err(), charon::core::error::would_block);
+
+    // Deliver B's first outbound segment to A so A's rcv_nxt advances, then drop A's pure ACK.
+    charon::pal::mock::captured_frame b_seg{};
+    ASSERT_TRUE(f.drv_b.pop_tx(b_seg));
+    ASSERT_EQ(f.drv_a.inject_rx(b_seg.span()), charon::core::error::ok);
+    charon::core::result<charon::core::packet_lease> rx_a = f.nif_a.poll_rx();
+    ASSERT_TRUE(rx_a.has_value());
+    ASSERT_EQ(f.eth_a.on_rx(f.nif_a, std::move(rx_a.value())), charon::core::error::ok);
+    EXPECT_GT(client_obs.rx_len, 0U);
+    charon::pal::mock::captured_frame dropped_ack{};
+    while (f.drv_a.pop_tx(dropped_ack))
+    {
+    }
+
+    // Pause B's RX (RCV.WND == 0).
+    ASSERT_EQ(f.tcp_b.set_recv_paused(f.nif_b, server_obs.last_handle, true),
+              charon::core::error::ok);
+
+    // A sends a data segment carrying the new ACK for B's transmitted bytes.
+    const std::array<uint8_t, 64U> a_payload{0x77U};
+    ASSERT_TRUE(f.tcp_a.send(f.nif_a, client.value(), a_payload).has_value());
+    charon::pal::mock::captured_frame a_data_with_ack{};
+    ASSERT_TRUE(f.drv_a.pop_tx(a_data_with_ack));
+
+    // Deliver A's data+ACK to paused B: payload MUST be rejected, yet SND.UNA MUST advance so
+    // the acknowledged bytes leave B's TX ring (RFC 9293 Section 3.10.7.4).
+    ASSERT_EQ(f.drv_b.inject_rx(a_data_with_ack.span()), charon::core::error::ok);
+    charon::core::result<charon::core::packet_lease> rx_b = f.nif_b.poll_rx();
+    ASSERT_TRUE(rx_b.has_value());
+    ASSERT_EQ(f.eth_b.on_rx(f.nif_b, std::move(rx_b.value())), charon::core::error::ok);
+
+    EXPECT_EQ(server_obs.rx_len, 0U);
+    const charon::core::result<size_t> now_accepted =
+        f.tcp_b.send(f.nif_b, server_obs.last_handle, extra);
+    ASSERT_TRUE(now_accepted.has_value());
+    EXPECT_EQ(now_accepted.value(), extra.size());
+}
+
+TEST(tcp_engine, data_with_fin_paused_in_callback_defers_fin)
+{
+    two_peer_fixture f;
+    f.wire_up();
+
+    struct pause_on_data_observer final : charon::tcp::tcp_observer
+    {
+        charon::tcp::tcp_layer* tcp{nullptr};
+        charon::netif::network_interface* nif{nullptr};
+        charon::tcp::connection_handle handle{};
+        size_t rx_bytes{0U};
+        size_t closed_count{0U};
+
+        void on_tcp_connected(const charon::tcp::connection_handle h) noexcept override
+        {
+            handle = h;
+        }
+        void on_tcp_data(const charon::tcp::connection_handle h,
+                         const std::span<const uint8_t> data) noexcept override
+        {
+            rx_bytes += data.size();
+            if (tcp != nullptr && nif != nullptr)
+            {
+                const charon::core::error err = tcp->set_recv_paused(*nif, h, true);
+                EXPECT_EQ(err, charon::core::error::ok);
+            }
+        }
+        void on_tcp_closed(charon::tcp::connection_handle, charon::core::error) noexcept override
+        {
+            ++closed_count;
+        }
+    };
+
+    stream_recorder client_obs;
+    pause_on_data_observer server_obs;
+    server_obs.tcp = &f.tcp_b;
+    server_obs.nif = &f.nif_b;
+
+    ASSERT_TRUE(f.tcp_b.listen({7007U, server_obs}).has_value());
+    const charon::core::result<charon::tcp::connection_handle> client =
+        f.tcp_a.connect(f.nif_a, {f.ip_b, 7007U, 50007U, client_obs});
+    ASSERT_TRUE(client.has_value());
+    f.pump();
+    ASSERT_TRUE(server_obs.handle.valid());
+
+    // Pause B and send a 1-byte probe so A sees snd_wnd == 0, allowing A to coalesce data + FIN.
+    ASSERT_EQ(f.tcp_b.set_recv_paused(f.nif_b, server_obs.handle, true), charon::core::error::ok);
+    const std::array<uint8_t, 1U> b_probe{0x01U};
+    ASSERT_TRUE(f.tcp_b.send(f.nif_b, server_obs.handle, b_probe).has_value());
+    f.pump();
+
+    // Queue data + FIN on A while A sees snd_wnd == 0, then resume B so A emits a single PSH|FIN.
+    const std::array<uint8_t, 32U> msg{0x55U};
+    ASSERT_TRUE(f.tcp_a.send(f.nif_a, client.value(), msg).has_value());
+    ASSERT_EQ(f.tcp_a.close(f.nif_a, client.value()), charon::core::error::ok);
+    ASSERT_EQ(f.tcp_b.set_recv_paused(f.nif_b, server_obs.handle, false), charon::core::error::ok);
+
+    // Pump B's window-open ACK to A -> A transmits combined PSH|FIN|ACK.
+    f.pump();
+
+    // Data was delivered, callback paused RX, and FIN was deferred (still established).
+    EXPECT_EQ(server_obs.rx_bytes, msg.size());
+    EXPECT_EQ(server_obs.closed_count, 0U);
+    EXPECT_EQ(f.tcp_b.state_of(server_obs.handle), charon::tcp::tcp_state::established);
+
+    // Resume B's RX and let A's RTO retransmit the deferred FIN.
+    ASSERT_EQ(f.tcp_b.set_recv_paused(f.nif_b, server_obs.handle, false), charon::core::error::ok);
+    f.pump();
+    f.clk.advance_ms(2000U);
+    ASSERT_EQ(f.tcp_a.service(f.nif_a), charon::core::error::ok);
+    f.pump();
+
+    EXPECT_EQ(server_obs.closed_count, 1U);
+    EXPECT_EQ(f.tcp_b.state_of(server_obs.handle), charon::tcp::tcp_state::close_wait);
+}
