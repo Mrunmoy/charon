@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Mrunmoy <mrunmoy@gmail.com>
+#
+# Extended Charon NetLab CI tier (nightly schedule + manual dispatch).
+# Runs high-device-count scale testing, Charon vs lwIP 2.2.0 comparison,
+# and extended continuous soak testing with standalone HTML/JSON artifact upload,
+# keeping PR CI fast.
+
+name: NetLab Extended (Scale, Compare & Soak)
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      scale_devices:
+        description: "Device count for M5 scale suite (1..1023)"
+        required: false
+        default: "100"
+      soak_devices:
+        description: "Device count for M7 soak suite (1..1023)"
+        required: false
+        default: "20"
+      soak_duration:
+        description: "Soak duration (e.g. 60s, 10m, 1h)"
+        required: false
+        default: "60s"
+
+jobs:
+  netlab-extended:
+    runs-on: [self-hosted, linux]
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build NetLab Release (charon_device + lwip_device + Dual TLS)
+        run: |
+          cmake --preset netlab-release
+          cmake --build --preset netlab-release --target charon_device lwip_device -j
+          python3 tools/check_no_alloc.py \
+            build/netlab-release/src/tls/libcharon_tls_mbedtls.a \
+            build/netlab-release/src/tls/libcharon_tls_wolfssl.a
+
+      - name: Run NetLab M1, M2, M3, M5 Scale, M6 Compare & M7 Soak
+        env:
+          SCALE_DEVICES: ${{ inputs.scale_devices || '100' }}
+          SOAK_DEVICES: ${{ inputs.soak_devices || '20' }}
+          SOAK_DURATION: ${{ inputs.soak_duration || '60s' }}
+        run: |
+          if [ ! -r /dev/net/tun ] || [ ! -w /dev/net/tun ] || ! unshare -Unr true 2>/dev/null; then
+            echo "::error::NetLab extended workflow requires /dev/net/tun and rootless unshare -Unr."
+            exit 1
+          fi
+          mkdir -p build/netlab-extended-artifacts
+          python3 netlab/run.py --suite all \
+            --devices "${SCALE_DEVICES}" \
+            --device-bin build/netlab-release/netlab/charon_device \
+            --artifacts-dir build/netlab-extended-artifacts
+          python3 netlab/run.py --suite compare \
+            --device-bin build/netlab-release/netlab/charon_device \
+            --lwip-bin build/netlab-release/netlab/lwip_device \
+            --artifacts-dir build/netlab-extended-artifacts
+          python3 netlab/run.py --suite soak \
+            --devices "${SOAK_DEVICES}" \
+            --duration "${SOAK_DURATION}" \
+            --device-bin build/netlab-release/netlab/charon_device \
+            --artifacts-dir build/netlab-extended-artifacts
+
+      - name: Upload NetLab HTML & JSON reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: charon-netlab-extended-reports
+          path: build/netlab-extended-artifacts/
+          retention-days: 14
