@@ -43,7 +43,7 @@ jobs:
           cmake --build --preset host-debug
           ctest --preset host-debug --output-on-failure
 
-      - name: NetLab M1 & M2 — Independent Linux Kernel Interop & tc/netem Fault Suite
+      - name: NetLab M1, M2 & M5 — Independent Linux Kernel Interop, Faults & 20-Device Scale
         run: |
           if [ -r /dev/net/tun ] && [ -w /dev/net/tun ] && unshare -Unr true 2>/dev/null; then
             python3 netlab/harness/run_m1_interop.py \
@@ -52,8 +52,12 @@ jobs:
             python3 netlab/harness/run_m2_tcp_reliability.py \
               --device-bin build/host-debug/netlab/charon_device \
               --report-out build/host-debug/netlab_m2_report.json
+            python3 netlab/harness/run_m5_scale.py \
+              --device-bin build/host-debug/netlab/charon_device \
+              --devices 20 \
+              --report-out build/host-debug/netlab_m5_scale_report.json
           else
-            echo "::warning::NetLab M1/M2 skipped on this runner (/dev/net/tun or rootless unshare -Unr unavailable)."
+            echo "::warning::NetLab M1/M2/M5 skipped on this runner (/dev/net/tun or rootless unshare -Unr unavailable)."
           fi
 
       - name: Configure and test (host-sanitizers)

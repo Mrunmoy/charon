@@ -35,6 +35,19 @@ const udp_stats& udp6_layer::stats() const noexcept
     return m_stats;
 }
 
+size_t udp6_layer::bound_count() const noexcept
+{
+    size_t count = 0U;
+    for (const endpoint& ep : m_endpoints)
+    {
+        if (ep.bound)
+        {
+            ++count;
+        }
+    }
+    return count;
+}
+
 // ── endpoint management ──────────────────────────────────────
 
 core::result<uint16_t> udp6_layer::bind(const bind6_params& params) noexcept

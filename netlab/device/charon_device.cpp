@@ -34,6 +34,7 @@
 
 #include <arpa/inet.h>
 #include <poll.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -1057,7 +1058,39 @@ struct device_runtime_metrics
     size_t pool_capacity{0U};
     size_t pool_available_end{0U};
     size_t pool_min_available{0U};
+    size_t tcp_active_end{0U};
+    size_t tcp6_active_end{0U};
+    size_t udp_bound_end{0U};
+    size_t udp6_bound_end{0U};
+    size_t arp_entries_end{0U};
+    size_t arp_pending_end{0U};
+    size_t dns_cache_end{0U};
+    size_t dns_pending_end{0U};
+    size_t reassembly_active_end{0U};
+    uint64_t rss_kib{0U};
 };
+
+[[nodiscard]] uint64_t read_self_rss_kib() noexcept
+{
+    FILE* const fp = std::fopen("/proc/self/statm", "rb");
+    if (fp == nullptr)
+    {
+        return 0U;
+    }
+    unsigned long long vm_pages = 0ULL;
+    unsigned long long rss_pages = 0ULL;
+    const int matched = std::fscanf(fp, "%llu %llu", &vm_pages, &rss_pages);
+    if (std::fclose(fp) != 0 || matched != 2)
+    {
+        return 0U;
+    }
+    const long page_sz = ::sysconf(_SC_PAGESIZE);
+    if (page_sz <= 0)
+    {
+        return 0U;
+    }
+    return (static_cast<uint64_t>(rss_pages) * static_cast<uint64_t>(page_sz)) / 1024U;
+}
 
 struct device_metrics_view
 {
@@ -1302,6 +1335,18 @@ struct device_metrics_view
         "    \"verified_bytes\": %u,\n"
         "    \"mismatch_count\": %u,\n"
         "    \"close_errors\": %u\n"
+        "  },\n"
+        "  \"resources\": {\n"
+        "    \"tcp_active_end\": %zu,\n"
+        "    \"tcp6_active_end\": %zu,\n"
+        "    \"udp_bound_end\": %zu,\n"
+        "    \"udp6_bound_end\": %zu,\n"
+        "    \"arp_entries_end\": %zu,\n"
+        "    \"arp_pending_end\": %zu,\n"
+        "    \"dns_cache_end\": %zu,\n"
+        "    \"dns_pending_end\": %zu,\n"
+        "    \"reassembly_active_end\": %zu,\n"
+        "    \"rss_kib\": %llu\n"
         "  }\n"
         "}\n",
         static_cast<unsigned long long>(rt.elapsed_ms),
@@ -1370,7 +1415,10 @@ struct device_metrics_view
         cfg.has_tls_echo ? "true" : "false", mv.tls_compiled ? "true" : "false",
         mv.tls_done ? "true" : "false", mv.tls_ok ? "true" : "false",
         mv.tls_handshake ? "true" : "false", charon::core::to_string(mv.tls_err).data(),
-        mv.tls_verified_bytes, mv.tls_mismatch_count, mv.tls_close_errors);
+        mv.tls_verified_bytes, mv.tls_mismatch_count, mv.tls_close_errors, rt.tcp_active_end,
+        rt.tcp6_active_end, rt.udp_bound_end, rt.udp6_bound_end, rt.arp_entries_end,
+        rt.arp_pending_end, rt.dns_cache_end, rt.dns_pending_end, rt.reassembly_active_end,
+        static_cast<unsigned long long>(rt.rss_kib));
     const bool close_ok = (std::fclose(fp) == 0);
     if (n < 0 || !close_ok)
     {
@@ -1884,6 +1932,16 @@ int main(const int argc, char* const* const argv)
 
     rt.elapsed_ms = clk.now_ms() - start_ms;
     rt.pool_available_end = pool.available();
+    rt.tcp_active_end = tcp.active_count();
+    rt.tcp6_active_end = tcp6.active_count();
+    rt.udp_bound_end = udp.bound_count();
+    rt.udp6_bound_end = udp6.bound_count();
+    rt.arp_entries_end = arp.entry_count();
+    rt.arp_pending_end = arp.pending_count();
+    rt.dns_cache_end = dns_res.cache_count();
+    rt.dns_pending_end = dns_res.pending_count();
+    rt.reassembly_active_end = reassembler.active_slots();
+    rt.rss_kib = read_self_rss_kib();
 
     device_metrics_view mv{
         eth.stats(),

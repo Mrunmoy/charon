@@ -113,6 +113,9 @@ public:
     /// @brief Return cumulative UDP statistics.
     [[nodiscard]] const udp_stats& stats() const noexcept;
 
+    /// @brief Return the number of currently bound UDP endpoints.
+    [[nodiscard]] size_t bound_count() const noexcept;
+
     // ── endpoint management ──────────────────────────────────
 
     /// @brief Bind a UDP endpoint to receive datagrams.

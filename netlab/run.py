@@ -32,6 +32,7 @@ SUITES: dict[str, Path] = {
     "m1": HARNESS_DIR / "run_m1_interop.py",
     "m2": HARNESS_DIR / "run_m2_tcp_reliability.py",
     "m3": HARNESS_DIR / "run_m3_protocols.py",
+    "scale": HARNESS_DIR / "run_m5_scale.py",
 }
 
 
@@ -119,6 +120,8 @@ def run_in_docker(args: argparse.Namespace) -> int:
         args.suite,
         "--seed",
         str(args.seed),
+        "--devices",
+        str(args.devices),
         "--artifacts-dir",
         "/artifacts",
     ]
@@ -129,7 +132,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Charon NetLab Unified CLI")
     parser.add_argument(
         "--suite",
-        choices=["m1", "m2", "m3", "all"],
+        choices=["m1", "m2", "m3", "scale", "all"],
         default="all",
         help="NetLab suite to execute (default: all)",
     )
@@ -142,7 +145,13 @@ def main() -> int:
         "--seed",
         type=int,
         default=42,
-        help="Deterministic seed passed to suites that accept --seed (e.g. m2)",
+        help="Deterministic seed passed to suites that accept --seed (e.g. m2, scale)",
+    )
+    parser.add_argument(
+        "--devices",
+        type=int,
+        default=20,
+        help="Device population size for the M5 scale suite (default: 20)",
     )
     parser.add_argument(
         "--artifacts-dir",
@@ -217,9 +226,11 @@ def main() -> int:
             str(report_path),
         ]
         suite_seed: int | None = None
-        if name == "m2":
+        if name in ("m2", "scale"):
             suite_seed = args.seed
             cmd += ["--seed", str(args.seed)]
+        if name == "scale":
+            cmd += ["--devices", str(args.devices)]
         if args.no_unshare:
             cmd += ["--in-netns"]
 

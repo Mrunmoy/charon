@@ -181,4 +181,11 @@ TEST(udp6_layer, two_peer_ndp_resolved_udp6_echo_over_wire)
     EXPECT_EQ(client_sink.rx_count, 1U);
     ASSERT_EQ(client_sink.last_payload.size(), msg.size());
     EXPECT_TRUE(std::equal(msg.begin(), msg.end(), client_sink.last_payload.begin()));
+
+    EXPECT_EQ(server.udp6.bound_count(), 1U);
+    EXPECT_EQ(client.udp6.bound_count(), 1U);
+    EXPECT_EQ(server.udp6.unbind(7000U), charon::core::error::ok);
+    EXPECT_EQ(client.udp6.unbind(client_port.value()), charon::core::error::ok);
+    EXPECT_EQ(server.udp6.bound_count(), 0U);
+    EXPECT_EQ(client.udp6.bound_count(), 0U);
 }

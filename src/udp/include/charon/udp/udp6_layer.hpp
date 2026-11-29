@@ -95,6 +95,9 @@ public:
     /// @brief Return cumulative UDP/IPv6 statistics.
     [[nodiscard]] const udp_stats& stats() const noexcept;
 
+    /// @brief Return the number of currently bound UDP/IPv6 endpoints.
+    [[nodiscard]] size_t bound_count() const noexcept;
+
     // ── endpoint management ──────────────────────────────────
 
     /// @brief Bind a UDP/IPv6 endpoint to receive datagrams.
