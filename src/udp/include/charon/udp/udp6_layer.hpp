@@ -158,6 +158,7 @@ private:
     std::array<endpoint, k_max_endpoints> m_endpoints{};
     udp_stats m_stats{};
     uint16_t m_next_ephemeral{k_ephemeral_port_min};
+    uint8_t m_bound_count{0U};
 };
 
 } // namespace charon::udp

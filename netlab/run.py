@@ -134,7 +134,7 @@ def main() -> int:
         "--suite",
         choices=["m1", "m2", "m3", "scale", "all"],
         default="all",
-        help="NetLab suite to execute (default: all)",
+        help="NetLab suite to execute; 'all' runs m1, m2, m3, and scale (default: all)",
     )
     parser.add_argument(
         "--device-bin",

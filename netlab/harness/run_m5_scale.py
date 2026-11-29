@@ -179,6 +179,7 @@ class DeviceSpec:
     seed: int
     ready_file: Path
     metrics_file: Path
+    stderr_file: Path
     proc: subprocess.Popen[str] | None = None
     live_rss_kib: int = 0
     live_cpu_s: float = 0.0
@@ -283,7 +284,7 @@ def main() -> int:
         "--devices",
         type=int,
         default=20,
-        help="Number of independent virtual devices to launch (1..65500, default: 20)",
+        help="Number of independent virtual devices to launch (1..1023, Linux BR_MAX_PORTS limit; default: 20)",
     )
     parser.add_argument("--seed", type=int, default=42, help="Deterministic base seed")
     parser.add_argument(
@@ -308,8 +309,8 @@ def main() -> int:
     parser.add_argument("--in-netns", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
-    if args.devices < 1 or args.devices > 65500:
-        print("ERROR: --devices must be in [1, 65500]", file=sys.stderr)
+    if args.devices < 1 or args.devices > 1023:
+        print("ERROR: --devices must be in [1, 1023] (single Linux bridge BR_MAX_PORTS limit)", file=sys.stderr)
         return 2
     if args.tcp_bytes < 1 or args.udp_packets < 1 or args.concurrency < 1:
         print("ERROR: --tcp-bytes, --udp-packets, and --concurrency must be >= 1", file=sys.stderr)
@@ -340,45 +341,46 @@ def main() -> int:
                     seed=(args.seed * 1009 + i + 1) & 0xFFFFFFFF,
                     ready_file=tmp_dir / f"ready_{i}",
                     metrics_file=tmp_dir / f"metrics_{i}.json",
+                    stderr_file=tmp_dir / f"stderr_{i}.log",
                 )
             )
 
-        t_setup_start = time.monotonic()
-        setup_bridge_topology(devices)
-        setup_elapsed_s = round(time.monotonic() - t_setup_start, 3)
-
         try:
-            # Launch all N independent charon_device instances.
+            t_setup_start = time.monotonic()
+            setup_bridge_topology(devices)
+            setup_elapsed_s = round(time.monotonic() - t_setup_start, 3)
+
+            # Launch all N independent charon_device instances with file-backed stderr (no pipe buffer deadlock).
             t_launch_start = time.monotonic()
             for d in devices:
-                d.proc = subprocess.Popen(
-                    [
-                        str(device_bin),
-                        "--tap",
-                        d.tap,
-                        "--mac",
-                        d.mac,
-                        "--ipv4",
-                        d.ip,
-                        "--mask",
-                        "255.255.0.0",
-                        "--gateway",
-                        "10.78.0.1",
-                        "--udp-echo-port",
-                        "7000",
-                        "--tcp-echo-port",
-                        "7001",
-                        "--seed",
-                        str(d.seed),
-                        "--ready-file",
-                        str(d.ready_file),
-                        "--metrics-out",
-                        str(d.metrics_file),
-                    ],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
+                with d.stderr_file.open("wb") as err_fp:
+                    d.proc = subprocess.Popen(
+                        [
+                            str(device_bin),
+                            "--tap",
+                            d.tap,
+                            "--mac",
+                            d.mac,
+                            "--ipv4",
+                            d.ip,
+                            "--mask",
+                            "255.255.0.0",
+                            "--gateway",
+                            "10.78.0.1",
+                            "--udp-echo-port",
+                            "7000",
+                            "--tcp-echo-port",
+                            "7001",
+                            "--seed",
+                            str(d.seed),
+                            "--ready-file",
+                            str(d.ready_file),
+                            "--metrics-out",
+                            str(d.metrics_file),
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=err_fp,
+                    )
 
             ready_timeout_s = max(15.0, 0.25 * n_devices)
             deadline = time.monotonic() + ready_timeout_s
@@ -392,7 +394,7 @@ def main() -> int:
                     if d.ready_file.exists():
                         done_now.append(idx)
                     elif d.proc is not None and d.proc.poll() is not None:
-                        err_txt = d.proc.stderr.read().strip() if d.proc.stderr else ""
+                        err_txt = d.stderr_file.read_text(encoding="utf-8", errors="replace").strip()
                         early_exits.append(f"dev{idx}(rc={d.proc.returncode}): {err_txt}")
                         done_now.append(idx)
                 for idx in done_now:
@@ -463,6 +465,9 @@ def main() -> int:
                         if not ok_p:
                             icmp_failures.append(f"dev{idx}({devices[idx].ip})")
 
+            # Brief settle so final Linux ACKs transition passive-close TCBs from LAST_ACK -> CLOSED.
+            time.sleep(0.05)
+
             # Sample live per-device RSS & CPU while all N devices are still active.
             for d in devices:
                 if d.proc is not None and d.proc.poll() is None:
@@ -487,7 +492,7 @@ def main() -> int:
                     d.proc.kill()
                     rc = d.proc.wait(timeout=5.0)
                 if rc != 0:
-                    err_txt = d.proc.stderr.read().strip() if d.proc.stderr else ""
+                    err_txt = d.stderr_file.read_text(encoding="utf-8", errors="replace").strip()
                     exit_failures.append(f"dev{d.index}(rc={rc}): {err_txt}")
 
             # Parse all N device metrics and check strict zero-leak invariants.
@@ -495,19 +500,29 @@ def main() -> int:
             tcp_stat_issues: list[str] = []
             udp_stat_issues: list[str] = []
             rss_samples: list[float] = []
+            live_rss_total = 0
             total_dev_cpu_s = 0.0
             pool_min_worst: int | None = None
             pool_cap = 0
 
             for d in devices:
                 total_dev_cpu_s += d.live_cpu_s
+                live_rss_total += d.live_rss_kib
                 if not d.metrics_file.exists():
                     leak_issues.append(f"dev{d.index}: missing metrics file")
                     continue
-                m = json.loads(d.metrics_file.read_text(encoding="utf-8"))
+                try:
+                    m = json.loads(d.metrics_file.read_text(encoding="utf-8"))
+                except (json.JSONDecodeError, OSError, ValueError) as exc:
+                    leak_issues.append(f"dev{d.index}: invalid metrics JSON: {exc}")
+                    continue
+
                 res_m = m.get("resources", {})
-                rss_val = int(res_m.get("rss_kib", 0)) or d.live_rss_kib
-                rss_samples.append(float(rss_val))
+                rss_raw = res_m.get("rss_kib")
+                if not isinstance(rss_raw, int) or rss_raw <= 0:
+                    leak_issues.append(f"dev{d.index}: invalid device rss_kib={rss_raw!r}")
+                else:
+                    rss_samples.append(float(rss_raw))
 
                 cap = int(m.get("pool_capacity", 0))
                 avail_end = int(m.get("pool_available_end", -1))
@@ -517,11 +532,20 @@ def main() -> int:
 
                 if avail_end != cap:
                     leak_issues.append(f"dev{d.index}: pool leak {avail_end}/{cap}")
-                if int(res_m.get("arp_pending_end", 0)) != 0:
+                # Exactly 1 TCP LISTEN TCB (port 7001), 0 TCPv6, 1 UDP listener (port 7000), 0 UDPv6.
+                if int(res_m.get("tcp_active_end", -1)) != 1:
+                    leak_issues.append(f"dev{d.index}: tcp_active_end={res_m.get('tcp_active_end')} (expected 1)")
+                if int(res_m.get("tcp6_active_end", -1)) != 0:
+                    leak_issues.append(f"dev{d.index}: tcp6_active_end={res_m.get('tcp6_active_end')} (expected 0)")
+                if int(res_m.get("udp_bound_end", -1)) != 1:
+                    leak_issues.append(f"dev{d.index}: udp_bound_end={res_m.get('udp_bound_end')} (expected 1)")
+                if int(res_m.get("udp6_bound_end", -1)) != 0:
+                    leak_issues.append(f"dev{d.index}: udp6_bound_end={res_m.get('udp6_bound_end')} (expected 0)")
+                if int(res_m.get("arp_pending_end", -1)) != 0:
                     leak_issues.append(f"dev{d.index}: arp_pending_end={res_m.get('arp_pending_end')}")
-                if int(res_m.get("dns_pending_end", 0)) != 0:
+                if int(res_m.get("dns_pending_end", -1)) != 0:
                     leak_issues.append(f"dev{d.index}: dns_pending_end={res_m.get('dns_pending_end')}")
-                if int(res_m.get("reassembly_active_end", 0)) != 0:
+                if int(res_m.get("reassembly_active_end", -1)) != 0:
                     leak_issues.append(
                         f"dev{d.index}: reassembly_active_end={res_m.get('reassembly_active_end')}"
                     )
@@ -537,6 +561,7 @@ def main() -> int:
                         f"proto={m.get('proto_service_errors')}"
                     )
 
+                expected_tcp_conns = 2 if (d.index % 3 == 0 and args.tcp_bytes >= 2048) else 1
                 te = m.get("tcp_echo", {})
                 ts = m.get("tcp_stats", {})
                 if (
@@ -546,18 +571,20 @@ def main() -> int:
                     or int(te.get("pause_errors", 0)) != 0
                     or int(te.get("close_errors", 0)) != 0
                     or int(ts.get("rx_bad_checksum", 0)) != 0
-                    or int(te.get("accepted_conns", 0)) != int(te.get("closed_conns", -1))
+                    or int(te.get("accepted_conns", -1)) != expected_tcp_conns
+                    or int(te.get("closed_conns", -1)) != expected_tcp_conns
                 ):
                     tcp_stat_issues.append(
-                        f"dev{d.index}: accepted={te.get('accepted_conns')} "
-                        f"closed={te.get('closed_conns')} drops={te.get('overflow_drops')} "
-                        f"bad_cksum={ts.get('rx_bad_checksum')}"
+                        f"dev{d.index}: accepted={te.get('accepted_conns')}/{expected_tcp_conns} "
+                        f"closed={te.get('closed_conns')}/{expected_tcp_conns} "
+                        f"drops={te.get('overflow_drops')} bad_cksum={ts.get('rx_bad_checksum')}"
                     )
 
                 ue = m.get("udp_echo", {})
-                if int(ue.get("tx_errors", 0)) != 0 or int(ue.get("tx_datagrams", 0)) < args.udp_packets:
+                if int(ue.get("tx_errors", 0)) != 0 or int(ue.get("tx_datagrams", -1)) != args.udp_packets:
                     udp_stat_issues.append(
-                        f"dev{d.index}: udp tx={ue.get('tx_datagrams')} err={ue.get('tx_errors')}"
+                        f"dev{d.index}: udp tx={ue.get('tx_datagrams')}/{args.udp_packets} "
+                        f"err={ue.get('tx_errors')}"
                     )
 
             udp_ok_all = startup_ok and not udp_failures and not udp_stat_issues
@@ -611,7 +638,7 @@ def main() -> int:
                     "name": "zero_resource_leaks",
                     "passed": zero_leak_ok,
                     "detail": (
-                        f"{n_devices}/{n_devices} clean exit, 0 pool/table leaks "
+                        f"{n_devices}/{n_devices} clean exit, 0 pool/TCB/UDP/table leaks "
                         f"(worst pool min_avail={pool_min_worst}/{pool_cap}, "
                         f"dev RSS median={int(rss_pct['median'])} KiB total={int(sum(rss_samples))} KiB, "
                         f"harness RSS={harness_rss_kib} KiB)"
@@ -650,11 +677,13 @@ def main() -> int:
                     },
                     "charon_devices": {
                         "count": n_devices,
+                        "rss_source": "device_self_statm_exit",
                         "rss_kib_min": int(rss_pct["min"]),
                         "rss_kib_median": int(rss_pct["median"]),
                         "rss_kib_p95": int(rss_pct["p95"]),
                         "rss_kib_max": int(rss_pct["max"]),
                         "rss_kib_total": int(sum(rss_samples)),
+                        "live_rss_kib_total": live_rss_total,
                         "cpu_s_total": round(total_dev_cpu_s, 3),
                         "pool_min_available_worst": pool_min_worst or 0,
                         "pool_capacity": pool_cap,
