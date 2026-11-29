@@ -274,6 +274,7 @@ public:
         s->head = 0U;
         s->len = 0U;
         s->peer_closed = false;
+        s->rx_paused = false;
     }
 
     void on_tcp_data(const charon::tcp::connection_handle handle,
@@ -322,6 +323,14 @@ public:
             {
                 s->buf[(s->head + s->len) % k_pending_cap] = data[off + i];
                 ++s->len;
+            }
+        }
+
+        if (!s->rx_paused && s->len >= (k_pending_cap - charon::tcp::tcp_layer::k_rx_window_size))
+        {
+            if (m_tcp.set_recv_paused(m_nif, handle, true) == charon::core::error::ok)
+            {
+                s->rx_paused = true;
             }
         }
     }
@@ -386,6 +395,7 @@ private:
     {
         bool in_use{false};
         bool peer_closed{false};
+        bool rx_paused{false};
         charon::tcp::connection_handle handle{};
         std::array<uint8_t, k_pending_cap> buf{};
         size_t head{0U};
@@ -450,6 +460,13 @@ private:
             s.head = (s.head + sent.value()) % k_pending_cap;
             s.len -= sent.value();
             tx_bytes += sent.value();
+        }
+        if (s.in_use && s.rx_paused && s.len <= (k_pending_cap / 2U))
+        {
+            if (m_tcp.set_recv_paused(m_nif, s.handle, false) == charon::core::error::ok)
+            {
+                s.rx_paused = false;
+            }
         }
     }
 

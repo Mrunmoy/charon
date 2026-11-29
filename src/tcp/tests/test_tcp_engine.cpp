@@ -795,3 +795,45 @@ TEST(tcp_engine, piggybacked_ack_suppression_and_tx_ring_wraparound)
     // Both flush_tx and the fallback pure ACK attempted transmission (2 tx_errors).
     EXPECT_EQ(f.tcp_a.stats().tx_errors - cli_err_before, 2U);
 }
+
+TEST(tcp_engine, set_recv_paused_advertises_zero_window_and_resumes_on_update)
+{
+    two_peer_fixture f;
+    f.wire_up();
+
+    stream_recorder client_obs;
+    stream_recorder server_obs;
+
+    ASSERT_TRUE(f.tcp_b.listen({7002U, server_obs}).has_value());
+    const charon::core::result<charon::tcp::connection_handle> client =
+        f.tcp_a.connect(f.nif_a, {f.ip_b, 7002U, 50002U, client_obs});
+    ASSERT_TRUE(client.has_value());
+    f.pump();
+    ASSERT_EQ(f.tcp_a.state_of(client.value()), charon::tcp::tcp_state::established);
+    ASSERT_TRUE(server_obs.last_handle.valid());
+
+    // Invalid handle -> not_found.
+    EXPECT_EQ(f.tcp_b.set_recv_paused(f.nif_b, {}, true), charon::core::error::not_found);
+
+    // Pause RX on server B -> next ACK advertises window == 0, stalling peer A's next send.
+    ASSERT_EQ(f.tcp_b.set_recv_paused(f.nif_b, server_obs.last_handle, true),
+              charon::core::error::ok);
+    const std::array<uint8_t, 8> first = {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U};
+    ASSERT_TRUE(f.tcp_a.send(f.nif_a, client.value(), first).has_value());
+    f.pump();
+    EXPECT_EQ(server_obs.rx_len, 8U);
+
+    // Now peer A's snd_wnd is 0: sending more queues in TX buffer without transmitting immediately.
+    const uint32_t tx_before = f.tcp_a.stats().tx_segments;
+    const std::array<uint8_t, 8> second = {9U, 10U, 11U, 12U, 13U, 14U, 15U, 16U};
+    ASSERT_TRUE(f.tcp_a.send(f.nif_a, client.value(), second).has_value());
+    EXPECT_EQ(f.tcp_a.stats().tx_segments, tx_before);
+    EXPECT_EQ(server_obs.rx_len, 8U);
+
+    // Resume RX on server B -> sends immediate window-update ACK -> peer A flushes queued bytes!
+    ASSERT_EQ(f.tcp_b.set_recv_paused(f.nif_b, server_obs.last_handle, false),
+              charon::core::error::ok);
+    f.pump();
+    EXPECT_EQ(server_obs.rx_len, 16U);
+    EXPECT_TRUE(std::equal(second.begin(), second.end(), server_obs.rx_buf.begin() + 8));
+}

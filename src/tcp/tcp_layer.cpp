@@ -300,6 +300,27 @@ core::error tcp_layer::abort(netif::network_interface& nif, const connection_han
     return tx_err;
 }
 
+core::error tcp_layer::set_recv_paused(netif::network_interface& nif,
+                                       const connection_handle handle, const bool paused) noexcept
+{
+    tcb* const conn = lookup(handle);
+    if (conn == nullptr)
+    {
+        return core::error::not_found;
+    }
+    if (conn->rx_paused == paused)
+    {
+        return core::error::ok;
+    }
+    conn->rx_paused = paused;
+    if (!paused && (conn->state == tcp_state::established || conn->state == tcp_state::close_wait))
+    {
+        // Transmit an immediate window-update ACK so the remote peer resumes sending.
+        return send_segment(nif, *conn, conn->snd_nxt, conn->rcv_nxt, k_flag_ack, {}, {});
+    }
+    return core::error::ok;
+}
+
 core::error tcp_layer::service(netif::network_interface& nif) noexcept
 {
     const core::timestamp_ms now_ms = m_clock.now_ms();
@@ -1104,7 +1125,7 @@ core::error tcp_layer::send_segment_parts(netif::network_interface& nif, const t
     hdr.seq_num = seq;
     hdr.ack_num = ack;
     hdr.flags = flags;
-    hdr.window = k_rx_window_size;
+    hdr.window = conn.rx_paused ? 0U : k_rx_window_size;
     hdr.options = opts;
 
     const ipv4_endpoints ep{nif.ipv4().address, conn.remote_ip};
