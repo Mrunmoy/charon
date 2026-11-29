@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Mrunmoy <mrunmoy@gmail.com>
 
-# CMake cross-compilation toolchain file for ARM Cortex-M4F (e.g. STM32F4 / ms-os).
+# CMake cross-compilation toolchain file for ARM Cortex-M4F (e.g. STM32F4).
 set(CMAKE_SYSTEM_NAME Generic)
 set(CMAKE_SYSTEM_PROCESSOR arm)
 

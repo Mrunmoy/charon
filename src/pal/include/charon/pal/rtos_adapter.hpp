@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Mrunmoy <mrunmoy@gmail.com>
 
-/// @file msos_adapter.hpp
-/// @brief Zero-allocation PAL adapters bridging RTOS HAL callbacks (e.g. ms-os IFrameDriver,
-///        SysTick clock, and hardware TRNG) into @ref charon::pal interfaces.
+/// @file rtos_adapter.hpp
+/// @brief Zero-allocation PAL adapters bridging C-ABI RTOS/bare-metal HAL callbacks (Ethernet MAC
+///        driver, monotonic tick clock, and hardware TRNG) into @ref charon::pal interfaces.
 
 #pragma once
 
@@ -18,19 +18,18 @@
 #include <cstdint>
 #include <span>
 
-namespace charon::pal::msos
+namespace charon::pal::rtos
 {
 
 /// @brief Return code from `driver_ops::send_frame` indicating the TX ring is temporarily full.
 ///        Mapped to @ref core::error::would_block so upper layers can retry or back off.
 inline constexpr int32_t k_tx_busy = -11;
 
-/// @brief C-ABI-friendly RTOS Ethernet MAC driver operations table (matches ms-os IFrameDriver).
+/// @brief C-ABI-friendly RTOS/bare-metal Ethernet MAC driver operations table.
 ///
 /// @note Function-pointer types intentionally omit `noexcept` so plain C functions and
-/// non-`noexcept`
-///       vendor C++ thunks can be assigned directly without casts. Callbacks must never throw
-///       (charon compiles with `-fno-exceptions`).
+///       non-`noexcept` vendor C++ thunks can be assigned directly without casts. Callbacks must
+///       never throw (charon compiles with `-fno-exceptions`).
 struct driver_ops
 {
     void* ctx{nullptr}; ///< Opaque driver instance pointer passed to every callback.
@@ -159,7 +158,7 @@ private:
     driver_ops m_ops{};
 };
 
-/// @brief Adapter exposing an RTOS tick function (e.g. ms-os SysTick) as a @ref monotonic_clock.
+/// @brief Adapter exposing an RTOS/bare-metal tick callback as a @ref monotonic_clock.
 class rtos_clock final : public monotonic_clock
 {
 public:
@@ -252,10 +251,9 @@ public:
     }
 
     /// @brief Fill @p out with hardware entropy bytes using the 32-bit RTOS TRNG callback.
-    /// @warning On platforms without a hardware TRNG (e.g. ms-os Zynq-7000 where `hal::rngRead`
-    ///          returns `kNoSys`), the callback returns non-zero and `fill_bytes()` returns
-    ///          @ref core::error::io_error, causing TCP ISN, DNS TXID, and DHCP XID generation to
-    ///          fail. Supply a seeded CSPRNG adapter on such targets.
+    /// @warning On platforms without a hardware TRNG where the callback returns non-zero,
+    ///          `fill_bytes()` returns @ref core::error::io_error, causing TCP ISN, DNS TXID, and
+    ///          DHCP XID generation to fail. Supply a seeded CSPRNG adapter on such targets.
     /// @note Thread-context only (do not invoke from ISR if the TRNG peripheral blocks).
     [[nodiscard]] core::error fill_bytes(const std::span<uint8_t> out) noexcept override
     {
@@ -284,4 +282,4 @@ private:
     void* m_ctx{nullptr};
 };
 
-} // namespace charon::pal::msos
+} // namespace charon::pal::rtos

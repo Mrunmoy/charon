@@ -25,6 +25,6 @@ Changes to frozen shared contracts (`src/core/include/`, `src/pal/include/`, `sr
 | Security / Perf / Fuzzing | `fuzz/`, `bench/`, `docs/SECURITY_REVIEW.md`, `docs/PERFORMANCE_REPORT.md` | Public `charon::*` headers | M2–M8 |
 
 ## Phase Execution Status
-- **Phase A (Parallel Investigation):** Complete (`ms-os`/lwIP, `ms-runloop`/`ms-ringbuffer`/HelixDrift CMake, RFC corpus).
+- **Phase A (Parallel Investigation):** Complete (PAL/HAL boundary, lwIP baseline, CMake conventions, RFC corpus).
 - **Phase B (Common Architecture):** Complete (`v0.1.0-m0` contracts frozen in `docs/ARCHITECTURE.md`).
 - **Phase C (Milestone 1 Implementation):** Complete (`src/core/`, `src/pal/`, `src/netif/`). Milestone 2 (`eth`, `arp`, `ipv4`, `icmp`) next.

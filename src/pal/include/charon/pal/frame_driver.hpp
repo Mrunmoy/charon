@@ -18,8 +18,7 @@ namespace charon::pal
 {
 
 /// @brief Hardware/platform Ethernet frame driver contract.
-/// @note Designed to align directly with ms-os IFrameDriver (sendFrame/recvFrame/linkUp/getMac)
-///       as well as Linux TAP and in-memory mock drivers.
+/// @note Designed for bare-metal/RTOS Ethernet MAC drivers, Linux TAP, and in-memory mock drivers.
 class frame_driver
 {
 public:
