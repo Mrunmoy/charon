@@ -97,3 +97,17 @@ Keeping the clean runtime-polymorphic SOLID architecture was chosen over moving 
 - **Full-Stack ICMPv4 Echo (64 B):** `charon 123 ns (8.11 M pkt/s)` vs `lwIP 101 ns` (**1.22×**, down from 1.38× in PR #24).
 - **Full-Stack ARP Request → Reply:** `charon 104 ns (9.62 M pkt/s)` vs `lwIP 57.7 ns` (note: earlier quiet runs measured `89.4 ns` vs `58.1 ns`; host turbo scaling introduces ~10–15 ns run-to-run variance).
 - **Full-Stack TCP Echo (512 B / 1024 B):** `charon 760 / 853 ns` vs `lwIP 729 / 1009 ns` — near parity (~1.05× across repeated runs; the `1009 ns` lwIP 1024 B reading reflects host frequency-scaling noise rather than a PR #25 speedup).
+
+## Inline `network_interface::poll_rx()` & `arp::write_packet()` (PR #26)
+
+### Changes
+- **Inlined `netif::network_interface::poll_rx()`** (`src/netif/include/charon/netif/network_interface.hpp`, `src/netif/network_interface.cpp`): Mirroring `transmit()`, moved `poll_rx()` inline into the header, returned `lease` directly via NRVO instead of moving `packet_lease` out and back into a second `core::result`, and marked cold error paths `[[unlikely]]`.
+- **Inlined `arp::write_packet()`** (`src/arp/include/charon/arp/packet.hpp`, `src/arp/CMakeLists.txt`, `src/arp/README.md`): Moved `arp::write_packet()` inline alongside `arp::parse_packet()` using the shared `charon::arp::detail` offsets and deleted the now-unneeded `src/arp/packet.cpp` translation unit.
+
+### Measured Impact (same host/compilers as PR #22, single clean 5-run CPU median sweep, CV < 1.3% on RX/TX/TCP)
+- **ARM Cortex-M4F Flash:** Shrank another **232 B** from `41,002 B` (`40.0 KiB`) down to **`40,770 B` (`39.8 KiB`)** (`libcharon_netif.a` -324 B, `libcharon_arp.a` +40 B, `libcharon_acd.a` +52 B), breaking under **40 KiB** across all 16 dual-stack archives with **0 B** static RAM and **0** forbidden symbols.
+- **Full-Stack ICMPv4 Echo (64 B):** Dropped below 100 ns to **`98.6 ns` (`10.14 M pkt/s`)** vs `lwIP 85.9 ns` — within **12.7 ns (1.15×)**.
+- **Full-Stack ARP Request → Reply:** Dropped to **`82.4 ns` (`12.14 M pkt/s`)** vs `lwIP 58.1 ns` — within **24.3 ns (1.42×)**.
+- **Full-Stack UDP RX (64 B / 1024 B):** Dropped to **`71.8 ns` (`13.92 M pkt/s`) / `112 ns` (`8.52 GiB/s`)** vs `lwIP 61.3 / 100 ns` — within **10.5 ns (1.17×) / 12 ns (1.12×)**.
+- **Full-Stack UDP TX (64 B / 1024 B):** **`53.5 ns` (`18.69 M pkt/s`) / `96.0 ns` (`9.94 GiB/s`)** vs `lwIP 62.8 / 98.3 ns` — **`charon` 1.17× / 1.02× faster** on both sizes.
+- **Full-Stack TCP Echo (512 B / 1024 B, 2-peer):** **`650 ns` (`1.47 GiB/s`) / `768 ns` (`2.48 GiB/s`)** vs `lwIP 746 / 909 ns` — **`charon` 1.15× / 1.18× faster**.

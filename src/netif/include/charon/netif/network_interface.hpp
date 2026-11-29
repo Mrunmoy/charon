@@ -165,7 +165,50 @@ public:
     /// @brief Poll the driver for one received frame into a freshly leased @ref core::packet_lease.
     /// @return Owned packet lease containing the raw frame, @ref core::error::would_block if none
     ///         is pending, or an error on pool exhaustion / I/O failure.
-    [[nodiscard]] core::result<core::packet_lease> poll_rx() noexcept;
+    [[nodiscard]] core::result<core::packet_lease> poll_rx() noexcept
+    {
+        // Lease with zero headroom on RX so the full buffer is available for incoming frames.
+        core::result<core::packet_lease> lease = core::acquire_packet(m_pool, 0U);
+        if (!lease) [[unlikely]]
+        {
+            ++m_stats.rx_drops;
+            const core::error pub_err =
+                m_events.publish(core::resource_exhausted_event{lease.err(), m_id});
+            if (pub_err != core::error::ok)
+            {
+                ++m_stats.rx_drops;
+            }
+            return lease.err();
+        }
+
+        core::packet_lease& pkt = lease.value();
+        core::result<std::span<uint8_t>> tail = pkt->append(pkt->tailroom());
+        if (!tail) [[unlikely]]
+        {
+            ++m_stats.rx_drops;
+            return tail.err();
+        }
+
+        core::result<size_t> rx = m_driver.recv_frame(tail.value());
+        if (!rx) [[unlikely]]
+        {
+            if (rx.err() != core::error::would_block)
+            {
+                ++m_stats.rx_drops;
+            }
+            return rx.err();
+        }
+
+        const core::error trim_err = pkt->trim(rx.value());
+        if (trim_err != core::error::ok) [[unlikely]]
+        {
+            ++m_stats.rx_drops;
+            return trim_err;
+        }
+
+        ++m_stats.rx_frames;
+        return lease;
+    }
 
     /// @brief Transmit a frame held in @p pkt through the underlying driver.
     /// @param pkt Owned packet buffer (released when the call returns).

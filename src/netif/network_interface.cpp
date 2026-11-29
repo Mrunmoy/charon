@@ -68,49 +68,4 @@ core::result<bool> network_interface::poll_link() noexcept
     return true;
 }
 
-core::result<core::packet_lease> network_interface::poll_rx() noexcept
-{
-    // Lease with zero headroom on RX so the full buffer is available for incoming frames.
-    core::result<core::packet_lease> lease = core::acquire_packet(m_pool, 0U);
-    if (!lease)
-    {
-        ++m_stats.rx_drops;
-        const core::error pub_err =
-            m_events.publish(core::resource_exhausted_event{lease.err(), m_id});
-        if (pub_err != core::error::ok)
-        {
-            ++m_stats.rx_drops;
-        }
-        return lease.err();
-    }
-
-    core::packet_lease pkt = std::move(lease.value());
-    core::result<std::span<uint8_t>> tail = pkt->append(pkt->tailroom());
-    if (!tail)
-    {
-        ++m_stats.rx_drops;
-        return tail.err();
-    }
-
-    core::result<size_t> rx = m_driver.recv_frame(tail.value());
-    if (!rx)
-    {
-        if (rx.err() != core::error::would_block)
-        {
-            ++m_stats.rx_drops;
-        }
-        return rx.err();
-    }
-
-    const core::error trim_err = pkt->trim(rx.value());
-    if (trim_err != core::error::ok)
-    {
-        ++m_stats.rx_drops;
-        return trim_err;
-    }
-
-    ++m_stats.rx_frames;
-    return pkt;
-}
-
 } // namespace charon::netif
