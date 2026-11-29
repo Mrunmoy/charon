@@ -5,7 +5,6 @@ charon_add_module(charon_arp
     ALIAS charon::arp
     SOURCES
         arp_layer.cpp
-        packet.cpp
     PUBLIC_DEPS
         charon::core
         charon::eth

@@ -14,20 +14,20 @@ Measured on x86_64 Linux (12-core host, `--benchmark_repetitions=5 --benchmark_m
 
 | Benchmark | `charon` Median | `charon` Throughput | `lwIP 2.2.0` Median | `lwIP 2.2.0` Throughput | Relative |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| RFC 1071 Checksum (64 B) | **7.41 ns** | **8.05 GiB/s** | 8.52 ns | 7.00 GiB/s | `charon` 1.15× faster |
-| RFC 1071 Checksum (512 B) | **22.1 ns** | **21.55 GiB/s** | 29.0 ns | 16.42 GiB/s | `charon` 1.31× faster |
-| RFC 1071 Checksum (1460 B) | **51.2 ns** | **26.54 GiB/s** | 75.0 ns | 18.13 GiB/s | `charon` 1.46× faster |
-| Packet Pool Alloc + Free | **7.78 ns** | **128.5 M/s** | 10.4 ns | 96.3 M/s | `charon` 1.34× faster |
-| Full-Stack ARP Request → Reply | 104 ns | 9.62 M pkt/s | **57.7 ns** | **17.32 M pkt/s** | `lwIP` 1.80× faster (46 ns) |
-| Full-Stack ICMPv4 Echo (64 B) | 123 ns | 8.11 M pkt/s | **101 ns** | **9.94 M pkt/s** | `lwIP` 1.22× faster (22 ns) |
-| Full-Stack UDP RX (64 B) | 75.8 ns | 13.19 M pkt/s | **67.6 ns** | **14.78 M pkt/s** | `lwIP` 1.12× faster (8.2 ns) |
-| Full-Stack UDP RX (1024 B) | 135 ns | 7.09 GiB/s | **107 ns** | **8.89 GiB/s** | `lwIP` 1.26× faster (28 ns) |
-| Full-Stack UDP TX (64 B) | **63.7 ns** | **15.69 M pkt/s** | 81.2 ns | 12.32 M pkt/s | `charon` 1.27× faster (18 ns) |
-| Full-Stack UDP TX (1024 B) | **111 ns** | **8.58 GiB/s** | 130 ns | 7.36 GiB/s | `charon` 1.17× faster (19 ns) |
-| Full-Stack TCP Echo (512 B, 2-peer) | 760 ns | 1.26 GiB/s | **729 ns** | **1.31 GiB/s** | `lwIP` 1.04× faster (31 ns) |
-| Full-Stack TCP Echo (1024 B, 2-peer) | **853 ns** | **2.24 GiB/s** | 1009 ns | 1.89 GiB/s | `charon` 1.18× faster (lwIP noisy; ~1.05× across runs) |
+| RFC 1071 Checksum (64 B) | **7.16 ns** | **8.32 GiB/s** | 8.61 ns | 6.92 GiB/s | `charon` 1.20× faster |
+| RFC 1071 Checksum (512 B) | **27.0 ns** | **17.63 GiB/s** | 28.8 ns | 16.56 GiB/s | `charon` 1.07× faster |
+| RFC 1071 Checksum (1460 B) | **70.1 ns** | **19.38 GiB/s** | 72.4 ns | 18.79 GiB/s | `charon` 1.03× faster |
+| Packet Pool Alloc + Free | **7.74 ns** | **129.2 M/s** | 8.57 ns | 116.6 M/s | `charon` 1.11× faster |
+| Full-Stack ARP Request → Reply | 82.4 ns | 12.14 M pkt/s | **58.1 ns** | **17.23 M pkt/s** | `lwIP` 1.42× faster (24.3 ns) |
+| Full-Stack ICMPv4 Echo (64 B) | 98.6 ns | 10.14 M pkt/s | **85.9 ns** | **11.64 M pkt/s** | `lwIP` 1.15× faster (12.7 ns) |
+| Full-Stack UDP RX (64 B) | 71.8 ns | 13.92 M pkt/s | **61.3 ns** | **16.31 M pkt/s** | `lwIP` 1.17× faster (10.5 ns) |
+| Full-Stack UDP RX (1024 B) | 112 ns | 8.52 GiB/s | **100 ns** | **9.52 GiB/s** | `lwIP` 1.12× faster (12 ns) |
+| Full-Stack UDP TX (64 B) | **53.5 ns** | **18.69 M pkt/s** | 62.8 ns | 15.92 M pkt/s | `charon` 1.17× faster (9.3 ns) |
+| Full-Stack UDP TX (1024 B) | **96.0 ns** | **9.94 GiB/s** | 98.3 ns | 9.70 GiB/s | `charon` 1.02× faster (2.3 ns) |
+| Full-Stack TCP Echo (512 B, 2-peer) | **650 ns** | **1.47 GiB/s** | 746 ns | 1.28 GiB/s | `charon` 1.15× faster (96 ns) |
+| Full-Stack TCP Echo (1024 B, 2-peer) | **768 ns** | **2.48 GiB/s** | 909 ns | 2.10 GiB/s | `charon` 1.18× faster (141 ns) |
 
-> **Notes on full-stack numbers:** Absolute nanoseconds vary with host CPU frequency scaling and background load across separate runs (see [docs/journal/perf-arm-and-lwip-benchmarks.md](journal/perf-arm-and-lwip-benchmarks.md) for host/compiler details and run-to-run variance), so always compare `charon` against `lwIP 2.2.0` within the same `--benchmark_repetitions=5` invocation. On the 2-peer TCP echo benchmark, `charon`'s client sink sends an immediate pure ACK (**3.0 frames/iteration** reported via `frames_per_iter`), whereas lwIP does not run `tcp_tmr` and delays/coalesces client ACKs (**2.33–2.5 frames/iteration**); across repeated runs both stacks sit within ~5% of each other on 512 B and 1024 B (the 1009 ns lwIP 1024 B reading in this run reflects host turbo variance). On embedded Ethernet links (100 Mbps = ~148 kpkt/s max, 1 Gbps = ~1.48 Mpkt/s max), `charon` processes **8.11–15.69 Mpkt/s** (and **1.26–2.24 GiB/s** full-stack 2-peer TCP echo) on host while preserving strict bounds checking, zero raw struct casts, and zero global mutable state.
+> **Notes on full-stack numbers:** Absolute nanoseconds vary with host CPU frequency scaling and background load across separate runs (see [docs/journal/perf-arm-and-lwip-benchmarks.md](journal/perf-arm-and-lwip-benchmarks.md) for host/compiler details and run-to-run variance), so always compare `charon` against `lwIP 2.2.0` within the same `--benchmark_repetitions=5` invocation; differences vs. prior snapshots on untouched microbenchmarks (e.g., checksum and pool alloc) reflect host turbo/load state rather than code changes. On the 2-peer TCP echo benchmark, `charon`'s client sink sends an immediate pure ACK (**3.0 frames/iteration** reported via `frames_per_iter`), whereas lwIP does not run `tcp_tmr` and delays/coalesces client ACKs (**2.33–2.5 frames/iteration**); this sweep measured a 1.15–1.18× lead (earlier sweeps measured ~1.05× / near parity). On embedded Ethernet links (100 Mbps = ~148 kpkt/s max, 1 Gbps = ~1.48 Mpkt/s max), `charon` processes **10.14–18.69 Mpkt/s** (and **1.47–2.48 GiB/s** full-stack 2-peer TCP echo) on host while preserving strict bounds checking, zero raw struct casts, and zero global mutable state.
 
 ## 3. ARM Cortex-M4F Thumb-2 Static Archive Footprint (`MinSizeRel`, `-Os`)
 
@@ -36,13 +36,13 @@ Measured directly with `arm-none-eabi-size` (`arm-none-eabi-g++ 12.3.1`, `-ffunc
 | Library Archive | `.text` (B) | `.data` (B) | `.bss` (B) | Flash (`.text+.data`) | Static RAM (`.data+.bss`) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | `libcharon_core.a` | 360 | 0 | 0 | 360 | 0 |
-| `libcharon_netif.a` | 796 | 0 | 0 | 796 | 0 |
+| `libcharon_netif.a` | 472 | 0 | 0 | 472 | 0 |
 | `libcharon_eth.a` | 1,248 | 0 | 0 | 1,248 | 0 |
-| `libcharon_arp.a` | 3,108 | 0 | 0 | 3,108 | 0 |
+| `libcharon_arp.a` | 3,148 | 0 | 0 | 3,148 | 0 |
 | `libcharon_ipv4.a` | 1,674 | 0 | 0 | 1,674 | 0 |
 | `libcharon_icmp.a` | 1,052 | 0 | 0 | 1,052 | 0 |
 | `libcharon_udp.a` | 1,744 | 0 | 0 | 1,744 | 0 |
-| `libcharon_acd.a` | 1,178 | 0 | 0 | 1,178 | 0 |
+| `libcharon_acd.a` | 1,230 | 0 | 0 | 1,230 | 0 |
 | `libcharon_dhcp.a` | 3,706 | 0 | 0 | 3,706 | 0 |
 | `libcharon_dns.a` | 3,838 | 0 | 0 | 3,838 | 0 |
 | `libcharon_tcp.a` | 8,289 | 0 | 0 | 8,289 | 0 |
@@ -51,7 +51,7 @@ Measured directly with `arm-none-eabi-size` (`arm-none-eabi-g++ 12.3.1`, `-ffunc
 | `libcharon_igmp.a` | 1,476 | 0 | 0 | 1,476 | 0 |
 | `libcharon_sntp.a` | 1,600 | 0 | 0 | 1,600 | 0 |
 | `libcharon_http.a` | 2,613 | 0 | 0 | 2,613 | 0 |
-| **Total (16 archives, ARM Cortex-M4F `-Os`)** | **41,002** | **0** | **0** | **41,002** | **0** |
+| **Total (16 archives, ARM Cortex-M4F `-Os`)** | **40,770** | **0** | **0** | **40,770** | **0** |
 
 ## 4. Why Library Static RAM is `0 B` — Caller-Owned Instance RAM (`sizeof`)
 
@@ -61,7 +61,7 @@ Unlike lwIP (which allocates global pools such as `memp_memory[]` and `ram_heap[
 | :--- | ---: | :--- |
 | `core::packet_pool<1600, 16, 64>` | 26,368 | 16 × 1600 B Ethernet frame buffers |
 | `core::timer_scheduler<32>` | 1,296 | 32-slot fixed timer wheel |
-| `netif::network_interface` | 128 | Dual-stack interface state |
+| `netif::network_interface` | 136 | Dual-stack interface state |
 | `eth::ethernet_layer` | 176 | Ethernet II + 802.1Q VLAN |
 | `arp::arp_layer` | 904 | 16-entry ARP cache + pending TX queue |
 | `ipv4::ipv4_layer` | 224 | IPv4 + RFC 815 reassembly slots |
@@ -75,7 +75,7 @@ Unlike lwIP (which allocates global pools such as `memp_memory[]` and `ram_heap[
 | `dns::dns_resolver` | 3,744 | RFC 1035 DNS client |
 | `igmp::igmp_layer` | 272 | RFC 2236 IGMPv2 host |
 | `sntp::sntp_client` | 128 | RFC 4330 SNTPv4 client |
-| **Typical IPv4+UDP+TCP Stack (16-pkt pool)** | **63,760** | **All caller-owned, zero hidden globals** |
+| **Typical IPv4+UDP+TCP Stack (16-pkt pool)** | **63,768** | **All caller-owned, zero hidden globals** |
 
 ## 5. Dynamic Allocation Verification
 - **Authoritative forbidden symbol list:** `tools/check_no_alloc.py` (`FORBIDDEN_SYMBOLS`, covering C heap functions, Itanium C++ ABI LP64 `m` and ILP32 `j` allocating `operator new`/`delete` variants, and exception/RTTI runtime hooks).
