@@ -14,20 +14,20 @@ Measured on x86_64 Linux (12-core host, `--benchmark_repetitions=5 --benchmark_m
 
 | Benchmark | `charon` Median | `charon` Throughput | `lwIP 2.2.0` Median | `lwIP 2.2.0` Throughput | Relative |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| RFC 1071 Checksum (64 B) | **7.56 ns** | **7.88 GiB/s** | 8.75 ns | 6.81 GiB/s | `charon` 1.16× faster |
-| RFC 1071 Checksum (512 B) | **20.8 ns** | **22.91 GiB/s** | 29.4 ns | 16.22 GiB/s | `charon` 1.41× faster |
-| RFC 1071 Checksum (1460 B) | **48.8 ns** | **27.87 GiB/s** | 73.7 ns | 18.45 GiB/s | `charon` 1.51× faster |
-| Packet Pool Alloc + Free | **7.73 ns** | **129.3 M/s** | 9.71 ns | 103.0 M/s | `charon` 1.26× faster |
-| Full-Stack ARP Request → Reply | 89.4 ns | 11.19 M pkt/s | **58.1 ns** | **17.21 M pkt/s** | `lwIP` 1.54× faster (31 ns) |
-| Full-Stack ICMPv4 Echo (64 B) | 117 ns | 8.54 M pkt/s | **99.8 ns** | **10.02 M pkt/s** | `lwIP` 1.17× faster (17 ns) |
-| Full-Stack UDP RX (64 B) | 86.4 ns | 11.58 M pkt/s | **66.4 ns** | **15.06 M pkt/s** | `lwIP` 1.30× faster (20 ns) |
-| Full-Stack UDP RX (1024 B) | 131 ns | 7.27 GiB/s | **106 ns** | **9.03 GiB/s** | `lwIP` 1.24× faster (25 ns) |
-| Full-Stack UDP TX (64 B) | **56.1 ns** | **17.84 M pkt/s** | 69.8 ns | 14.32 M pkt/s | `charon` 1.24× faster (14 ns) |
-| Full-Stack UDP TX (1024 B) | 110 ns | 8.63 GiB/s | **105 ns** | **9.10 GiB/s** | `lwIP` 1.05× faster (5.0 ns) |
-| Full-Stack TCP Echo (512 B, 2-peer) | **731 ns** | **1.31 GiB/s** | 1006 ns | 971 MiB/s | `charon` 1.38× faster (275 ns) |
-| Full-Stack TCP Echo (1024 B, 2-peer) | **830 ns** | **2.30 GiB/s** | 897 ns | 2.13 GiB/s | `charon` 1.08× faster (67 ns) |
+| RFC 1071 Checksum (64 B) | **7.41 ns** | **8.05 GiB/s** | 8.52 ns | 7.00 GiB/s | `charon` 1.15× faster |
+| RFC 1071 Checksum (512 B) | **22.1 ns** | **21.55 GiB/s** | 29.0 ns | 16.42 GiB/s | `charon` 1.31× faster |
+| RFC 1071 Checksum (1460 B) | **51.2 ns** | **26.54 GiB/s** | 75.0 ns | 18.13 GiB/s | `charon` 1.46× faster |
+| Packet Pool Alloc + Free | **7.78 ns** | **128.5 M/s** | 10.4 ns | 96.3 M/s | `charon` 1.34× faster |
+| Full-Stack ARP Request → Reply | 104 ns | 9.62 M pkt/s | **57.7 ns** | **17.32 M pkt/s** | `lwIP` 1.80× faster (46 ns) |
+| Full-Stack ICMPv4 Echo (64 B) | 123 ns | 8.11 M pkt/s | **101 ns** | **9.94 M pkt/s** | `lwIP` 1.22× faster (22 ns) |
+| Full-Stack UDP RX (64 B) | 75.8 ns | 13.19 M pkt/s | **67.6 ns** | **14.78 M pkt/s** | `lwIP` 1.12× faster (8.2 ns) |
+| Full-Stack UDP RX (1024 B) | 135 ns | 7.09 GiB/s | **107 ns** | **8.89 GiB/s** | `lwIP` 1.26× faster (28 ns) |
+| Full-Stack UDP TX (64 B) | **63.7 ns** | **15.69 M pkt/s** | 81.2 ns | 12.32 M pkt/s | `charon` 1.27× faster (18 ns) |
+| Full-Stack UDP TX (1024 B) | **111 ns** | **8.58 GiB/s** | 130 ns | 7.36 GiB/s | `charon` 1.17× faster (19 ns) |
+| Full-Stack TCP Echo (512 B, 2-peer) | 760 ns | 1.26 GiB/s | **729 ns** | **1.31 GiB/s** | `lwIP` 1.04× faster (31 ns) |
+| Full-Stack TCP Echo (1024 B, 2-peer) | **853 ns** | **2.24 GiB/s** | 1009 ns | 1.89 GiB/s | `charon` 1.18× faster (lwIP noisy; ~1.05× across runs) |
 
-> **Notes on full-stack numbers:** Absolute nanoseconds vary with host CPU frequency scaling and background load across separate runs (see [docs/journal/perf-arm-and-lwip-benchmarks.md](journal/perf-arm-and-lwip-benchmarks.md) for host/compiler details and run-to-run variance), so always compare `charon` against `lwIP 2.2.0` within the same `--benchmark_repetitions=5` invocation. On the 2-peer TCP echo benchmark, `charon`'s client sink sends an immediate pure ACK (**3.0 frames/iteration** reported via `frames_per_iter`), whereas lwIP does not run `tcp_tmr` and delays/coalesces client ACKs (**2.33–2.5 frames/iteration**), making `charon`'s TCP lead conservative. On embedded Ethernet links (100 Mbps = ~148 kpkt/s max, 1 Gbps = ~1.48 Mpkt/s max), `charon` processes **8.54–17.84 Mpkt/s** (and **1.31–2.30 GiB/s** full-stack 2-peer TCP echo) on host while preserving strict bounds checking, zero raw struct casts, and zero global mutable state.
+> **Notes on full-stack numbers:** Absolute nanoseconds vary with host CPU frequency scaling and background load across separate runs (see [docs/journal/perf-arm-and-lwip-benchmarks.md](journal/perf-arm-and-lwip-benchmarks.md) for host/compiler details and run-to-run variance), so always compare `charon` against `lwIP 2.2.0` within the same `--benchmark_repetitions=5` invocation. On the 2-peer TCP echo benchmark, `charon`'s client sink sends an immediate pure ACK (**3.0 frames/iteration** reported via `frames_per_iter`), whereas lwIP does not run `tcp_tmr` and delays/coalesces client ACKs (**2.33–2.5 frames/iteration**); across repeated runs both stacks sit within ~5% of each other on 512 B and 1024 B (the 1009 ns lwIP 1024 B reading in this run reflects host turbo variance). On embedded Ethernet links (100 Mbps = ~148 kpkt/s max, 1 Gbps = ~1.48 Mpkt/s max), `charon` processes **8.11–15.69 Mpkt/s** (and **1.26–2.24 GiB/s** full-stack 2-peer TCP echo) on host while preserving strict bounds checking, zero raw struct casts, and zero global mutable state.
 
 ## 3. ARM Cortex-M4F Thumb-2 Static Archive Footprint (`MinSizeRel`, `-Os`)
 

@@ -73,6 +73,19 @@ struct frame_header
     vlan_tag vlan{};          ///< Decoded 802.1Q TCI fields when @ref has_vlan is true.
 };
 
+// ── detail ───────────────────────────────────────────────────
+
+namespace detail
+{
+
+inline constexpr size_t k_mac_len = sizeof(netif::mac_address::octets); ///< MAC length in octets.
+inline constexpr size_t k_src_mac_offset = k_mac_len;                   ///< Source MAC offset.
+inline constexpr size_t k_ethertype_offset = k_mac_len * 2U;            ///< Outer EtherType offset.
+inline constexpr size_t k_tci_offset = k_ethertype_offset + 2U;         ///< 802.1Q TCI offset.
+inline constexpr size_t k_inner_type_offset = k_tci_offset + 2U;        ///< Inner EtherType offset.
+
+} // namespace detail
+
 // ── codec ────────────────────────────────────────────────────
 
 /// @brief Parse an Ethernet II header (and optional single 802.1Q tag) from raw frame bytes.
@@ -83,12 +96,6 @@ struct frame_header
 [[nodiscard]] inline core::result<frame_header>
 parse_header(const std::span<const uint8_t> frame) noexcept
 {
-    constexpr size_t k_mac_len = sizeof(netif::mac_address::octets);
-    constexpr size_t k_src_mac_offset = k_mac_len;
-    constexpr size_t k_ethertype_offset = k_mac_len * 2U;
-    constexpr size_t k_tci_offset = k_ethertype_offset + 2U;
-    constexpr size_t k_inner_type_offset = k_tci_offset + 2U;
-
     if (frame.size() < k_header_size)
     {
         return core::error::invalid_length;
@@ -96,7 +103,7 @@ parse_header(const std::span<const uint8_t> frame) noexcept
 
     frame_header hdr{};
     const std::span<const uint8_t, k_header_size> base = frame.first<k_header_size>();
-    const uint16_t eth_type = core::load_be16(base.subspan<k_ethertype_offset, 2U>());
+    const uint16_t eth_type = core::load_be16(base.subspan<detail::k_ethertype_offset, 2U>());
 
     if (eth_type == static_cast<uint16_t>(ethertype::vlan))
     {
@@ -106,8 +113,9 @@ parse_header(const std::span<const uint8_t> frame) noexcept
         }
         const std::span<const uint8_t, k_vlan_header_size> vbase =
             frame.first<k_vlan_header_size>();
-        const uint16_t tci = core::load_be16(vbase.subspan<k_tci_offset, 2U>());
-        const uint16_t inner_type = core::load_be16(vbase.subspan<k_inner_type_offset, 2U>());
+        const uint16_t tci = core::load_be16(vbase.subspan<detail::k_tci_offset, 2U>());
+        const uint16_t inner_type =
+            core::load_be16(vbase.subspan<detail::k_inner_type_offset, 2U>());
         const uint16_t vid = static_cast<uint16_t>(tci & 0x0FFFU);
         if (vid > k_max_vlan_id)
         {
@@ -135,9 +143,10 @@ parse_header(const std::span<const uint8_t> frame) noexcept
         hdr.type = eth_type;
     }
 
-    const std::span<const uint8_t, k_mac_len> dst_span = base.subspan<0U, k_mac_len>();
-    const std::span<const uint8_t, k_mac_len> src_span =
-        base.subspan<k_src_mac_offset, k_mac_len>();
+    const std::span<const uint8_t, detail::k_mac_len> dst_span =
+        base.subspan<0U, detail::k_mac_len>();
+    const std::span<const uint8_t, detail::k_mac_len> src_span =
+        base.subspan<detail::k_src_mac_offset, detail::k_mac_len>();
     std::copy(dst_span.begin(), dst_span.end(), hdr.dst.octets.begin());
     std::copy(src_span.begin(), src_span.end(), hdr.src.octets.begin());
     return hdr;
@@ -152,12 +161,6 @@ parse_header(const std::span<const uint8_t> frame) noexcept
 [[nodiscard]] inline core::error write_header(const frame_header& header,
                                               const std::span<uint8_t> out) noexcept
 {
-    constexpr size_t k_mac_len = sizeof(netif::mac_address::octets);
-    constexpr size_t k_src_mac_offset = k_mac_len;
-    constexpr size_t k_ethertype_offset = k_mac_len * 2U;
-    constexpr size_t k_tci_offset = k_ethertype_offset + 2U;
-    constexpr size_t k_inner_type_offset = k_tci_offset + 2U;
-
     if (header.type < k_min_ethertype)
     {
         return core::error::invalid_argument;
@@ -174,25 +177,26 @@ parse_header(const std::span<const uint8_t> frame) noexcept
     }
 
     const std::span<uint8_t, k_header_size> base = out.first<k_header_size>();
-    const std::span<uint8_t, k_mac_len> dst_span = base.subspan<0U, k_mac_len>();
-    const std::span<uint8_t, k_mac_len> src_span = base.subspan<k_src_mac_offset, k_mac_len>();
+    const std::span<uint8_t, detail::k_mac_len> dst_span = base.subspan<0U, detail::k_mac_len>();
+    const std::span<uint8_t, detail::k_mac_len> src_span =
+        base.subspan<detail::k_src_mac_offset, detail::k_mac_len>();
     std::copy(header.dst.octets.begin(), header.dst.octets.end(), dst_span.begin());
     std::copy(header.src.octets.begin(), header.src.octets.end(), src_span.begin());
 
     if (header.has_vlan)
     {
         const std::span<uint8_t, k_vlan_header_size> vout = out.first<k_vlan_header_size>();
-        core::store_be16(vout.subspan<k_ethertype_offset, 2U>(),
+        core::store_be16(vout.subspan<detail::k_ethertype_offset, 2U>(),
                          static_cast<uint16_t>(ethertype::vlan));
         const uint16_t tci =
             static_cast<uint16_t>((static_cast<uint16_t>(header.vlan.pcp) << 13U) |
                                   (header.vlan.dei ? 0x1000U : 0U) | (header.vlan.vid & 0x0FFFU));
-        core::store_be16(vout.subspan<k_tci_offset, 2U>(), tci);
-        core::store_be16(vout.subspan<k_inner_type_offset, 2U>(), header.type);
+        core::store_be16(vout.subspan<detail::k_tci_offset, 2U>(), tci);
+        core::store_be16(vout.subspan<detail::k_inner_type_offset, 2U>(), header.type);
     }
     else
     {
-        core::store_be16(base.subspan<k_ethertype_offset, 2U>(), header.type);
+        core::store_be16(base.subspan<detail::k_ethertype_offset, 2U>(), header.type);
     }
     return core::error::ok;
 }

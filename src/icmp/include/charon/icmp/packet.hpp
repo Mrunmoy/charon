@@ -47,6 +47,17 @@ struct header
     uint16_t seq{0};      ///< Sequence number (Echo) or lower 16 bits of rest-of-header.
 };
 
+// ── detail ───────────────────────────────────────────────────
+
+namespace detail
+{
+
+inline constexpr size_t k_checksum_offset = 2U; ///< ICMP checksum field byte offset.
+inline constexpr size_t k_id_offset = 4U;       ///< ICMP identifier field byte offset.
+inline constexpr size_t k_seq_offset = 6U;      ///< ICMP sequence number field byte offset.
+
+} // namespace detail
+
 // ── codec ────────────────────────────────────────────────────
 
 /// @brief Parse and verify an ICMPv4 message header and RFC 1071 checksum.
@@ -56,10 +67,6 @@ struct header
 [[nodiscard]] inline core::result<header>
 parse_header(const std::span<const uint8_t> message) noexcept
 {
-    constexpr size_t k_checksum_offset = 2U;
-    constexpr size_t k_id_offset = 4U;
-    constexpr size_t k_seq_offset = 6U;
-
     if (message.size() < k_header_size)
     {
         return core::error::invalid_length;
@@ -74,9 +81,9 @@ parse_header(const std::span<const uint8_t> message) noexcept
     header hdr{};
     hdr.type = hdr_bytes[0];
     hdr.code = hdr_bytes[1];
-    hdr.checksum = core::load_be16(hdr_bytes.subspan<k_checksum_offset, 2U>());
-    hdr.id = core::load_be16(hdr_bytes.subspan<k_id_offset, 2U>());
-    hdr.seq = core::load_be16(hdr_bytes.subspan<k_seq_offset, 2U>());
+    hdr.checksum = core::load_be16(hdr_bytes.subspan<detail::k_checksum_offset, 2U>());
+    hdr.id = core::load_be16(hdr_bytes.subspan<detail::k_id_offset, 2U>());
+    hdr.seq = core::load_be16(hdr_bytes.subspan<detail::k_seq_offset, 2U>());
     return hdr;
 }
 

@@ -209,15 +209,7 @@ bool ethernet_layer::accept_destination(const netif::network_interface& nif,
 
 ethertype_handler** ethernet_layer::cached_slot(const uint16_t type) noexcept
 {
-    if (type == static_cast<uint16_t>(ethertype::ipv4))
-    {
-        return &m_ipv4_handler;
-    }
-    if (type == static_cast<uint16_t>(ethertype::arp))
-    {
-        return &m_arp_handler;
-    }
-    return nullptr;
+    return const_cast<ethertype_handler**>(std::as_const(*this).cached_slot(type));
 }
 
 ethertype_handler* const* ethernet_layer::cached_slot(const uint16_t type) const noexcept
