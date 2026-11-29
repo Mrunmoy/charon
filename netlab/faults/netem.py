@@ -2,7 +2,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Mrunmoy <mrunmoy@gmail.com>
 
-"""Reproducible Linux tc/netem & link-state fault injection controller for Charon NetLab."""
+"""Linux tc/netem & link-state fault injection controller for Charon NetLab.
+
+Note: Linux tc netem draws per-packet loss/reorder/duplication decisions from the
+kernel PRNG (iproute2 < 5.14 does not expose a netem seed parameter). The recorded
+seed governs deterministic payload generation and fault-schedule orchestration.
+"""
 
 from __future__ import annotations
 

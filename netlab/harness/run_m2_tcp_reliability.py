@@ -246,6 +246,7 @@ def test_transient_blackhole_recovery(faults: FaultController) -> dict[str, Any]
     expected_sha = hashlib.sha256(payload).hexdigest()
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.settimeout(20.0)
+    send_exc: list[BaseException] = []
     try:
         sock.connect((CHARON_IP, TCP_ECHO_PORT))
         # Send first half cleanly, then inject a 1.2s silent blackhole before second half.
@@ -260,16 +261,20 @@ def test_transient_blackhole_recovery(faults: FaultController) -> dict[str, Any]
 
         faults.apply_netem("tap0", loss_pct=100.0)
         faults.apply_netem("veth0", loss_pct=100.0)
+        try:
+            def send_second_half() -> None:
+                try:
+                    sock.sendall(payload[half:])
+                    sock.shutdown(socket.SHUT_WR)
+                except BaseException as exc:  # noqa: BLE001
+                    send_exc.append(exc)
 
-        def send_second_half() -> None:
-            sock.sendall(payload[half:])
-            sock.shutdown(socket.SHUT_WR)
-
-        th = threading.Thread(target=send_second_half, daemon=True)
-        th.start()
-        time.sleep(1.2)
-        faults.clear_netem("tap0")
-        faults.clear_netem("veth0")
+            th = threading.Thread(target=send_second_half, daemon=True)
+            th.start()
+            time.sleep(1.2)
+        finally:
+            faults.clear_netem("tap0")
+            faults.clear_netem("veth0")
 
         while len(rx_buf) < len(payload):
             chunk = sock.recv(4096)
@@ -278,11 +283,18 @@ def test_transient_blackhole_recovery(faults: FaultController) -> dict[str, Any]
             rx_buf.extend(chunk)
         th.join(timeout=10.0)
 
-        ok = len(rx_buf) == len(payload) and hashlib.sha256(rx_buf).hexdigest() == expected_sha
-        detail = f"16384 B recovered after 1.2s 100% blackhole" if ok else f"Got {len(rx_buf)}/{len(payload)} B"
+        ok = (
+            not send_exc
+            and len(rx_buf) == len(payload)
+            and hashlib.sha256(rx_buf).hexdigest() == expected_sha
+        )
+        if send_exc:
+            detail = f"Sender thread error: {send_exc[0]}"
+        elif ok:
+            detail = "16384 B recovered after 1.2s 100% blackhole"
+        else:
+            detail = f"Got {len(rx_buf)}/{len(payload)} B"
     except OSError as exc:
-        faults.clear_netem("tap0")
-        faults.clear_netem("veth0")
         ok = False
         detail = f"Socket error: {exc}"
     finally:
@@ -298,21 +310,72 @@ def test_transient_blackhole_recovery(faults: FaultController) -> dict[str, Any]
 
 def test_link_flap_and_reconnect(faults: FaultController) -> dict[str, Any]:
     t0 = time.monotonic()
-    faults.set_link_state("veth0", False)
-    time.sleep(0.2)
-    faults.set_link_state("veth0", True)
-    ok, msg = tcp_echo_verified(0x4800, 16384, timeout_s=10.0)
+    payload = deterministic_bytes(0x4800, 16384)
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(15.0)
+    send_exc: list[BaseException] = []
+    live_ok = False
+    live_msg = ""
+    try:
+        sock.connect((CHARON_IP, TCP_ECHO_PORT))
+        half = len(payload) // 2
+        sock.sendall(payload[:half])
+        rx_buf = bytearray()
+        while len(rx_buf) < half:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            rx_buf.extend(chunk)
+
+        # Flap veth0 mid-transfer on an active TCP connection.
+        faults.set_link_state("veth0", False)
+        try:
+            def send_rest() -> None:
+                try:
+                    sock.sendall(payload[half:])
+                    sock.shutdown(socket.SHUT_WR)
+                except BaseException as exc:  # noqa: BLE001
+                    send_exc.append(exc)
+
+            th = threading.Thread(target=send_rest, daemon=True)
+            th.start()
+            time.sleep(0.2)
+        finally:
+            faults.set_link_state("veth0", True)
+
+        while len(rx_buf) < len(payload):
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            rx_buf.extend(chunk)
+        th.join(timeout=10.0)
+        live_ok = (
+            not send_exc
+            and len(rx_buf) == len(payload)
+            and hashlib.sha256(rx_buf).hexdigest() == expected_sha
+        )
+        live_msg = f"live={len(rx_buf)}/{len(payload)} B"
+        if send_exc:
+            live_msg += f" (send_err={send_exc[0]})"
+    except OSError as exc:
+        live_msg = f"live socket error: {exc}"
+    finally:
+        sock.close()
+
+    reconn_ok, reconn_msg = tcp_echo_verified(0x4801, 16384, timeout_s=10.0)
     return {
         "name": "tcp_link_flap_200ms_and_reconnect",
-        "passed": ok,
+        "passed": live_ok and reconn_ok,
         "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
-        "detail": msg,
+        "detail": f"{live_msg}; reconnect: {reconn_msg}",
     }
 
 
 def test_connection_pool_exhaustion_recovery() -> dict[str, Any]:
     t0 = time.monotonic()
-    # Open 10 simultaneous sockets against charon_device (8-TCB capacity), then close all.
+    # Open 10 simultaneous sockets against charon_device (8-TCB capacity: 1 listener + 7 active),
+    # verify all 7 accept slots saturate and excess connections are rejected, then close all.
     sockets: list[socket.socket] = []
     connected = 0
     for _ in range(10):
@@ -332,9 +395,9 @@ def test_connection_pool_exhaustion_recovery() -> dict[str, Any]:
     ok, msg = tcp_echo_verified(0x4900, 8192, timeout_s=5.0)
     return {
         "name": "tcp_connection_pool_exhaustion_recovery",
-        "passed": ok and connected >= 6,
+        "passed": ok and connected == 7,
         "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
-        "detail": f"peak_connected={connected}/10, post-recovery: {msg}",
+        "detail": f"peak_connected={connected}/10 (expected 7), post-recovery: {msg}",
     }
 
 
@@ -351,58 +414,66 @@ def run_suite_in_netns(args: argparse.Namespace) -> int:
         tmp_dir = Path(td)
         ready_file = tmp_dir / "ready"
         metrics_file = tmp_dir / "metrics.json"
+        device_log_file = tmp_dir / "charon_device.log"
 
-        dev_proc = subprocess.Popen(
-            [
-                str(device_bin),
-                "--tap", "tap0",
-                "--mac", CHARON_MAC,
-                "--ipv4", CHARON_IP,
-                "--mask", "255.255.255.0",
-                "--gateway", LINUX_IP,
-                "--udp-echo-port", "0",
-                "--tcp-echo-port", str(TCP_ECHO_PORT),
-                "--ready-file", str(ready_file),
-                "--metrics-out", str(metrics_file),
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        with device_log_file.open("w+", encoding="utf-8") as dev_log_fp:
+            dev_proc = subprocess.Popen(
+                [
+                    str(device_bin),
+                    "--tap", "tap0",
+                    "--mac", CHARON_MAC,
+                    "--ipv4", CHARON_IP,
+                    "--mask", "255.255.255.0",
+                    "--gateway", LINUX_IP,
+                    "--udp-echo-port", "0",
+                    "--tcp-echo-port", str(TCP_ECHO_PORT),
+                    "--ready-file", str(ready_file),
+                    "--metrics-out", str(metrics_file),
+                ],
+                stdout=dev_log_fp,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
 
-        results: list[dict[str, Any]] = []
-        metrics: dict[str, Any] = {}
-        try:
-            if not wait_for_file(ready_file, timeout_s=5.0):
-                raise RuntimeError("charon_device did not become ready within 5s")
-
-            # Warm up ARP once so tests focus on TCP reliability.
-            run_cmd(["ping", "-c", "1", "-W", "1", CHARON_IP], timeout=5.0)
-
-            results.append(test_rapid_short_lived_cycles())
-            results.append(test_large_bidirectional_transfer())
-            results.append(test_small_window_and_rx_stall())
-            results.append(test_half_close_and_rst_recovery())
-            results.append(test_loss_reorder_duplicate_recovery(faults))
-            results.append(test_asymmetric_bandwidth_and_jitter(faults))
-            results.append(test_transient_blackhole_recovery(faults))
-            results.append(test_link_flap_and_reconnect(faults))
-            results.append(test_connection_pool_exhaustion_recovery())
-        finally:
-            dev_proc.send_signal(signal.SIGTERM)
+            results: list[dict[str, Any]] = []
+            metrics: dict[str, Any] = {}
             try:
-                dev_proc.wait(timeout=5.0)
-            except subprocess.TimeoutExpired:
-                dev_proc.kill()
-                dev_proc.wait()
+                if not wait_for_file(ready_file, timeout_s=5.0):
+                    raise RuntimeError("charon_device did not become ready within 5s")
+
+                # Warm up ARP once so tests focus on TCP reliability.
+                warmup = run_cmd(["ping", "-c", "1", "-W", "1", CHARON_IP], timeout=5.0)
+                if warmup.returncode != 0:
+                    raise RuntimeError(
+                        f"ARP warm-up ping failed (rc={warmup.returncode}): {warmup.stderr.strip()}"
+                    )
+
+                results.append(test_rapid_short_lived_cycles())
+                results.append(test_large_bidirectional_transfer())
+                results.append(test_small_window_and_rx_stall())
+                results.append(test_half_close_and_rst_recovery())
+                results.append(test_loss_reorder_duplicate_recovery(faults))
+                results.append(test_asymmetric_bandwidth_and_jitter(faults))
+                results.append(test_transient_blackhole_recovery(faults))
+                results.append(test_link_flap_and_reconnect(faults))
+                results.append(test_connection_pool_exhaustion_recovery())
+            finally:
+                dev_proc.send_signal(signal.SIGTERM)
+                try:
+                    dev_proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    dev_proc.kill()
+                    dev_proc.wait()
 
         if metrics_file.exists():
             metrics = json.loads(metrics_file.read_text())
 
         retrans = metrics.get("tcp_stats", {}).get("tx_retransmits", 0)
+        pause_errors = metrics.get("tcp_echo", {}).get("pause_errors", 1)
         pool_ok = (
             metrics.get("pool_available_end") == metrics.get("pool_capacity")
             and metrics.get("tcp_echo", {}).get("overflow_drops", 1) == 0
+            and pause_errors == 0
             and metrics.get("tcp_stats", {}).get("rx_bad_checksum", 1) == 0
             and retrans > 0
         )
@@ -413,12 +484,13 @@ def run_suite_in_netns(args: argparse.Namespace) -> int:
                 f"tx_retransmits={retrans} "
                 f"pool={metrics.get('pool_available_end')}/{metrics.get('pool_capacity')} "
                 f"min_free={metrics.get('pool_min_available')} "
+                f"pause_errors={pause_errors} "
                 f"bad_cksum={metrics.get('tcp_stats', {}).get('rx_bad_checksum')}"
             ),
         })
 
         all_passed = all(r["passed"] for r in results)
-        report = {
+        report: dict[str, Any] = {
             "suite": "charon_netlab_m2_tcp_reliability_and_faults",
             "seed": args.seed,
             "passed": all_passed,
@@ -426,6 +498,8 @@ def run_suite_in_netns(args: argparse.Namespace) -> int:
             "fault_timeline": faults.timeline(),
             "device_metrics": metrics,
         }
+        if not all_passed and device_log_file.exists():
+            report["device_log"] = device_log_file.read_text(encoding="utf-8", errors="replace")
         if args.report_out:
             Path(args.report_out).write_text(json.dumps(report, indent=2) + "\n")
 
@@ -434,6 +508,9 @@ def run_suite_in_netns(args: argparse.Namespace) -> int:
             status = "PASS" if r["passed"] else "FAIL"
             ms = f" ({r['elapsed_ms']} ms)" if "elapsed_ms" in r else ""
             print(f"  [{status}] {r['name']}{ms}: {r.get('detail', '')}")
+        if not all_passed and "device_log" in report:
+            print("--- charon_device log ---")
+            print(report["device_log"])
         print(f"Overall: {'PASS' if all_passed else 'FAIL'} ({sum(r['passed'] for r in results)}/{len(results)})")
         return 0 if all_passed else 1
 

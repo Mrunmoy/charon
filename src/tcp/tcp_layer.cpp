@@ -312,12 +312,19 @@ core::error tcp_layer::set_recv_paused(netif::network_interface& nif,
     {
         return core::error::ok;
     }
-    conn->rx_paused = paused;
     if (!paused && (conn->state == tcp_state::established || conn->state == tcp_state::close_wait))
     {
-        // Transmit an immediate window-update ACK so the remote peer resumes sending.
-        return send_segment(nif, *conn, conn->snd_nxt, conn->rcv_nxt, k_flag_ack, {}, {});
+        conn->rx_paused = false;
+        const core::error err =
+            send_segment(nif, *conn, conn->snd_nxt, conn->rcv_nxt, k_flag_ack, {}, {});
+        if (err != core::error::ok)
+        {
+            // Keep rx_paused=true so the caller's retry actually re-emits the window update.
+            conn->rx_paused = true;
+        }
+        return err;
     }
+    conn->rx_paused = paused;
     return core::error::ok;
 }
 
@@ -642,8 +649,10 @@ core::error tcp_layer::on_ipv4_payload(netif::network_interface& nif, const ipv4
     }
 
     // ── Synchronized states ──────────────────────────────────
+    const uint16_t rx_wnd = conn->rx_paused ? 0U : k_rx_window_size;
     const bool in_window =
-        seq_in_half_open(hdr.seq_num, conn->rcv_nxt, conn->rcv_nxt + k_rx_window_size);
+        (rx_wnd == 0U) ? (hdr.seq_num == conn->rcv_nxt)
+                       : seq_in_half_open(hdr.seq_num, conn->rcv_nxt, conn->rcv_nxt + rx_wnd);
 
     // RFC 5961 Section 3.2: Blind RST mitigation.
     if (has_rst)
@@ -835,7 +844,12 @@ core::error tcp_layer::on_ipv4_payload(netif::network_interface& nif, const ipv4
     bool notify_fin = false;
     if (!seg_data.empty())
     {
-        if (hdr.seq_num == conn->rcv_nxt)
+        if (conn->rx_paused)
+        {
+            // RFC 9293 Section 3.10.7.4: when RCV.WND == 0, do not accept payload; re-ACK window=0.
+            send_ack = true;
+        }
+        else if (hdr.seq_num == conn->rcv_nxt)
         {
             conn->rcv_nxt += static_cast<uint32_t>(seg_data.size());
             send_ack = true;

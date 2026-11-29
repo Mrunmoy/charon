@@ -808,6 +808,13 @@ TEST(tcp_engine, set_recv_paused_advertises_zero_window_and_resumes_on_update)
     const charon::core::result<charon::tcp::connection_handle> client =
         f.tcp_a.connect(f.nif_a, {f.ip_b, 7002U, 50002U, client_obs});
     ASSERT_TRUE(client.has_value());
+
+    // Pause/resume outside ESTABLISHED (SYN-SENT): returns ok and emits no spurious ACK.
+    const uint32_t syn_tx_before = f.tcp_a.stats().tx_segments;
+    EXPECT_EQ(f.tcp_a.set_recv_paused(f.nif_a, client.value(), true), charon::core::error::ok);
+    EXPECT_EQ(f.tcp_a.set_recv_paused(f.nif_a, client.value(), false), charon::core::error::ok);
+    EXPECT_EQ(f.tcp_a.stats().tx_segments, syn_tx_before);
+
     f.pump();
     ASSERT_EQ(f.tcp_a.state_of(client.value()), charon::tcp::tcp_state::established);
     ASSERT_TRUE(server_obs.last_handle.valid());
@@ -815,25 +822,69 @@ TEST(tcp_engine, set_recv_paused_advertises_zero_window_and_resumes_on_update)
     // Invalid handle -> not_found.
     EXPECT_EQ(f.tcp_b.set_recv_paused(f.nif_b, {}, true), charon::core::error::not_found);
 
-    // Pause RX on server B -> next ACK advertises window == 0, stalling peer A's next send.
+    // Pause RX on server B -> payload sent by A while paused is NOT delivered (RFC 9293 §3.10.7.4),
+    // and B's ACK carries wire window == 0.
     ASSERT_EQ(f.tcp_b.set_recv_paused(f.nif_b, server_obs.last_handle, true),
               charon::core::error::ok);
     const std::array<uint8_t, 8> first = {1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U};
     ASSERT_TRUE(f.tcp_a.send(f.nif_a, client.value(), first).has_value());
-    f.pump();
-    EXPECT_EQ(server_obs.rx_len, 8U);
 
-    // Now peer A's snd_wnd is 0: sending more queues in TX buffer without transmitting immediately.
-    const uint32_t tx_before = f.tcp_a.stats().tx_segments;
-    const std::array<uint8_t, 8> second = {9U, 10U, 11U, 12U, 13U, 14U, 15U, 16U};
-    ASSERT_TRUE(f.tcp_a.send(f.nif_a, client.value(), second).has_value());
-    EXPECT_EQ(f.tcp_a.stats().tx_segments, tx_before);
-    EXPECT_EQ(server_obs.rx_len, 8U);
+    // Deliver A's segment to B and inspect B's wire ACK header directly.
+    charon::pal::mock::captured_frame seg_a{};
+    ASSERT_TRUE(f.drv_a.pop_tx(seg_a));
+    ASSERT_EQ(f.drv_b.inject_rx(seg_a.span()), charon::core::error::ok);
+    charon::core::result<charon::core::packet_lease> rx_b = f.nif_b.poll_rx();
+    ASSERT_TRUE(rx_b.has_value());
+    ASSERT_EQ(f.eth_b.on_rx(f.nif_b, std::move(rx_b.value())), charon::core::error::ok);
+    EXPECT_EQ(server_obs.rx_len, 0U);
 
-    // Resume RX on server B -> sends immediate window-update ACK -> peer A flushes queued bytes!
+    charon::pal::mock::captured_frame ack_b{};
+    ASSERT_TRUE(f.drv_b.pop_tx(ack_b));
+    const std::span<const uint8_t> ip_bytes = ack_b.span().subspan(charon::eth::k_header_size);
+    const charon::core::result<charon::ipv4::header> parsed_ip =
+        charon::ipv4::parse_header(ip_bytes);
+    ASSERT_TRUE(parsed_ip.has_value());
+    const size_t ip_hdr_len = parsed_ip.value().ihl_bytes;
+    const std::span<const uint8_t> tcp_bytes =
+        ip_bytes.subspan(ip_hdr_len, parsed_ip.value().total_length - ip_hdr_len);
+    const charon::core::result<charon::tcp::header> parsed_ack =
+        charon::tcp::parse_header(charon::tcp::ipv4_endpoints{f.ip_b, f.ip_a}, tcp_bytes);
+    ASSERT_TRUE(parsed_ack.has_value());
+    EXPECT_EQ(parsed_ack.value().window, 0U);
+
+    // Deliver B's window=0 ACK to A.
+    ASSERT_EQ(f.drv_a.inject_rx(ack_b.span()), charon::core::error::ok);
+    charon::core::result<charon::core::packet_lease> rx_a = f.nif_a.poll_rx();
+    ASSERT_TRUE(rx_a.has_value());
+    ASSERT_EQ(f.eth_a.on_rx(f.nif_a, std::move(rx_a.value())), charon::core::error::ok);
+
+    // Drain B's packet pool so resume fails with no_buffer and keeps rx_paused=true for retry.
+    std::array<charon::core::packet_lease, 16> held{};
+    size_t held_count = 0U;
+    while (held_count < held.size())
+    {
+        charon::core::result<charon::core::packet_lease> l = f.pool_b.acquire(0U);
+        if (!l)
+        {
+            break;
+        }
+        held[held_count++] = std::move(l.value());
+    }
+    EXPECT_EQ(f.tcp_b.set_recv_paused(f.nif_b, server_obs.last_handle, false),
+              charon::core::error::no_buffer);
+
+    // Release pool and retry resume -> now transmits window-update ACK (window > 0) and A delivers!
+    for (size_t i = 0U; i < held_count; ++i)
+    {
+        held[i].reset();
+    }
     ASSERT_EQ(f.tcp_b.set_recv_paused(f.nif_b, server_obs.last_handle, false),
               charon::core::error::ok);
     f.pump();
-    EXPECT_EQ(server_obs.rx_len, 16U);
-    EXPECT_TRUE(std::equal(second.begin(), second.end(), server_obs.rx_buf.begin() + 8));
+    // Advance clock past RTO so A retransmits the previously dropped unacked segment.
+    f.clk.advance_ms(1200U);
+    ASSERT_EQ(f.tcp_a.service(f.nif_a), charon::core::error::ok);
+    f.pump();
+    ASSERT_EQ(server_obs.rx_len, 8U);
+    EXPECT_TRUE(std::equal(first.begin(), first.end(), server_obs.rx_buf.begin()));
 }

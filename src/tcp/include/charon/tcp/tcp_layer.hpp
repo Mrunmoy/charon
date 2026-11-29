@@ -220,8 +220,15 @@ public:
     /// @brief Pause or resume inbound receive window advertisement for flow-control backpressure.
     /// @param nif Network interface used to transmit an immediate window-update ACK on resume.
     /// @param handle Connection handle to pause or resume.
-    /// @param paused When true, advertises a zero receive window (RFC 9293 flow control); when
-    ///               false, restores the receive window and transmits a window-update ACK.
+    /// @param paused When true, advertises a zero receive window (RFC 9293 §3.10.7.4: inbound
+    ///               payload segments are not delivered and elicit a window=0 ACK); when false,
+    ///               restores the receive window and transmits a window-update ACK.
+    /// @note Pausing snaps RCV.WND to 0 immediately rather than letting an in-flight window drain;
+    ///       any already-in-flight segments from the peer are dropped without delivery and cleanly
+    ///       retransmitted by the peer once resumed. Calling resume outside @c established or
+    ///       @c close_wait clears the flag without emitting an ACK. If transmitting the resume ACK
+    ///       fails, @c rx_paused remains true so the caller can retry. The flag resets when the
+    ///       TCB is recycled.
     /// @return @ref core::error::ok, @ref core::error::not_found, or a transmission error.
     [[nodiscard]] core::error set_recv_paused(netif::network_interface& nif,
                                               connection_handle handle, bool paused) noexcept;
