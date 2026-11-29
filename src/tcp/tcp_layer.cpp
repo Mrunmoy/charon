@@ -325,6 +325,10 @@ core::error tcp_layer::set_recv_paused(netif::network_interface& nif,
         return err;
     }
     conn->rx_paused = paused;
+    if (paused)
+    {
+        clear_ooo_segments(*conn);
+    }
     return core::error::ok;
 }
 
@@ -649,10 +653,21 @@ core::error tcp_layer::on_ipv4_payload(netif::network_interface& nif, const ipv4
     }
 
     // ── Synchronized states ──────────────────────────────────
+    // RFC 9293 Section 3.10.7.4 (Table 5): Sequence number acceptability test.
     const uint16_t rx_wnd = conn->rx_paused ? 0U : k_rx_window_size;
-    const bool in_window =
-        (rx_wnd == 0U) ? (hdr.seq_num == conn->rcv_nxt)
-                       : seq_in_half_open(hdr.seq_num, conn->rcv_nxt, conn->rcv_nxt + rx_wnd);
+    bool in_window = false;
+    if (seg_len == 0U)
+    {
+        in_window = (rx_wnd == 0U)
+                        ? (hdr.seq_num == conn->rcv_nxt)
+                        : seq_in_half_open(hdr.seq_num, conn->rcv_nxt, conn->rcv_nxt + rx_wnd);
+    }
+    else if (rx_wnd > 0U)
+    {
+        const uint32_t seg_last = hdr.seq_num + seg_len - 1U;
+        in_window = seq_in_half_open(hdr.seq_num, conn->rcv_nxt, conn->rcv_nxt + rx_wnd) ||
+                    seq_in_half_open(seg_last, conn->rcv_nxt, conn->rcv_nxt + rx_wnd);
+    }
 
     // RFC 5961 Section 3.2: Blind RST mitigation.
     if (has_rst)
@@ -680,6 +695,16 @@ core::error tcp_layer::on_ipv4_payload(netif::network_interface& nif, const ipv4
     if (has_syn)
     {
         ++m_stats.rx_challenge_acks;
+        return send_segment(nif, *conn, conn->snd_nxt, conn->rcv_nxt, k_flag_ack, {}, {});
+    }
+
+    // RFC 9293 Section 3.10.7.4: Open-window unacceptable segments (including keepalive probes at
+    // rcv_nxt - 1 and segments beyond RCV.WND) elicit an immediate ACK and are dropped without
+    // processing ACK/SND.WL1. When RCV.WND == 0, RFC 9293 §3.10.7.4 makes a special allowance to
+    // still accept valid ACKs (advancing SND.UNA / draining TX) while skipping SND.WL1/SND.WND
+    // updates and rejecting payload.
+    if (rx_wnd > 0U && !in_window)
+    {
         return send_segment(nif, *conn, conn->snd_nxt, conn->rcv_nxt, k_flag_ack, {}, {});
     }
 
@@ -723,10 +748,12 @@ core::error tcp_layer::on_ipv4_payload(netif::network_interface& nif, const ipv4
             return send_segment(nif, *conn, conn->snd_nxt, conn->rcv_nxt, k_flag_ack, {}, {});
         }
 
-        // RFC 9293 Section 3.10.7.4: Update snd_wnd only when SND.WL1/WL2 advance.
+        // RFC 9293 Section 3.10.7.4: Update snd_wnd/SND.WL1/SND.WL2 only on acceptable segments
+        // when SND.WL1/WL2 advance (prevents out-of-window segments while rx_paused from poisoning
+        // SND.WL1 and blocking subsequent valid window updates).
         const bool wnd_update =
-            seq_lt(conn->snd_wl1, hdr.seq_num) ||
-            (conn->snd_wl1 == hdr.seq_num && seq_le(conn->snd_wl2, hdr.ack_num));
+            in_window && (seq_lt(conn->snd_wl1, hdr.seq_num) ||
+                          (conn->snd_wl1 == hdr.seq_num && seq_le(conn->snd_wl2, hdr.ack_num)));
 
         if (seq_gt(hdr.ack_num, conn->snd_una))
         {
@@ -839,11 +866,12 @@ core::error tcp_layer::on_ipv4_payload(netif::network_interface& nif, const ipv4
         }
     }
 
-    // RFC 9293 Section 3.10.7.4: Unacceptable sequence numbers (including 0-byte zero-window
-    // persist probes and keepalive probes at seq == rcv_nxt - 1) MUST elicit an immediate ACK
-    // carrying current rcv_nxt and advertised window.
+    // Unacceptable zero-window segments (e.g. persist probes or in-flight data while rx_paused)
+    // still elicit an immediate ACK carrying current rcv_nxt and window=0.
     bool send_ack = !in_window;
     bool notify_fin = false;
+    bool ooo_fin = false;
+    const uint32_t seg_end = hdr.seq_num + static_cast<uint32_t>(seg_data.size());
     if (!seg_data.empty())
     {
         if (conn->rx_paused)
@@ -851,14 +879,16 @@ core::error tcp_layer::on_ipv4_payload(netif::network_interface& nif, const ipv4
             // RFC 9293 Section 3.10.7.4: when RCV.WND == 0, do not accept payload; re-ACK window=0.
             send_ack = true;
         }
-        else if (hdr.seq_num == conn->rcv_nxt)
+        else if (seq_le(hdr.seq_num, conn->rcv_nxt) && seq_gt(seg_end, conn->rcv_nxt))
         {
-            conn->rcv_nxt += static_cast<uint32_t>(seg_data.size());
+            const uint32_t overlap = conn->rcv_nxt - hdr.seq_num;
+            const std::span<const uint8_t> fresh = seg_data.subspan(overlap);
+            conn->rcv_nxt += static_cast<uint32_t>(fresh.size());
             send_ack = true;
             if (conn->observer != nullptr)
             {
                 const uint32_t snd_nxt_before = conn->snd_nxt;
-                conn->observer->on_tcp_data(handle, seg_data);
+                conn->observer->on_tcp_data(handle, fresh);
                 if (conn->state == tcp_state::closed || conn->generation != handle.generation)
                 {
                     return core::error::ok;
@@ -870,15 +900,33 @@ core::error tcp_layer::on_ipv4_payload(netif::network_interface& nif, const ipv4
                     send_ack = false;
                 }
             }
+            const ooo_drain_result drained = drain_ooo_segments(*conn, handle, send_ack);
+            if (!drained.alive)
+            {
+                return core::error::ok;
+            }
+            send_ack = drained.send_ack;
+            ooo_fin = drained.has_fin;
+        }
+        else if (seq_gt(hdr.seq_num, conn->rcv_nxt) && in_window)
+        {
+            // Out-of-order segment within RCV.WND: buffer in zero-alloc OOO queue and send
+            // immediate duplicate ACK for rcv_nxt (RFC 9293 Section 3.10.7.4).
+            store_ooo_segment(nif, *conn, hdr.seq_num, has_fin, std::move(payload));
+            send_ack = true;
         }
         else
         {
-            // Out-of-order or duplicate segment: send immediate duplicate ACK for rcv_nxt.
+            // Duplicate segment completely before rcv_nxt: re-ACK current rcv_nxt.
             send_ack = true;
         }
     }
 
-    if (has_fin && (hdr.seq_num + static_cast<uint32_t>(seg_data.size())) == conn->rcv_nxt)
+    // Do not consume FIN while rx_paused (including when on_tcp_data paused RX during a data+FIN
+    // segment): the data is delivered and ACKed with window=0, and the peer will retransmit the
+    // unacknowledged FIN once the receive window re-opens.
+    const bool fin_ready = (!conn->rx_paused) && ((has_fin && seg_end == conn->rcv_nxt) || ooo_fin);
+    if (fin_ready)
     {
         ++conn->rcv_nxt;
         send_ack = true;
@@ -1354,6 +1402,176 @@ core::error tcp_layer::retransmit_oldest(netif::network_interface& nif, tcb& con
     return core::error::ok;
 }
 
+void tcp_layer::store_ooo_segment(netif::network_interface& nif, tcb& conn, const uint32_t seq,
+                                  const bool has_fin, core::packet_lease payload) noexcept
+{
+    if constexpr (k_ooo_slots == 0U)
+    {
+        return;
+    }
+    else
+    {
+        if (!payload || payload->data().empty() ||
+            nif.allocator().available() <= k_ooo_pool_reserve)
+        {
+            return;
+        }
+
+        // Enforce the advertised right window edge so OOO buffering never accepts bytes past
+        // RCV.NXT + RCV.WND.
+        const uint32_t wnd_right = conn.rcv_nxt + k_rx_window_size;
+        const uint32_t seg_end = seq + static_cast<uint32_t>(payload->data().size());
+        if (seq_gt(seg_end, wnd_right))
+        {
+            return;
+        }
+        const bool fin_in_wnd = has_fin && seq_le(seg_end + 1U, wnd_right);
+
+        // Check for duplicate or longer replacement at the exact same sequence number.
+        size_t free_idx = k_ooo_slots;
+        size_t max_seq_idx = k_ooo_slots;
+        for (size_t i = 0U; i < k_ooo_slots; ++i)
+        {
+            const tcb::ooo_slot& s = conn.ooo[i];
+            if (!s.occupied)
+            {
+                if (free_idx == k_ooo_slots)
+                {
+                    free_idx = i;
+                }
+                continue;
+            }
+            if (s.seq == seq)
+            {
+                if (payload->data().size() > s.payload->data().size() || (fin_in_wnd && !s.has_fin))
+                {
+                    conn.ooo[i].payload = std::move(payload);
+                    conn.ooo[i].has_fin = conn.ooo[i].has_fin || fin_in_wnd;
+                }
+                return;
+            }
+            if (max_seq_idx == k_ooo_slots || seq_gt(s.seq, conn.ooo[max_seq_idx].seq))
+            {
+                max_seq_idx = i;
+            }
+        }
+
+        size_t target_idx = k_ooo_slots;
+        bool adding_lease = false;
+        if (free_idx != k_ooo_slots && m_ooo_leases_held < k_max_total_ooo_leases)
+        {
+            target_idx = free_idx;
+            adding_lease = true;
+        }
+        else if (max_seq_idx != k_ooo_slots && seq_lt(seq, conn.ooo[max_seq_idx].seq))
+        {
+            // Slots or layer-wide lease budget full: keep the segments closest to rcv_nxt.
+            target_idx = max_seq_idx;
+        }
+        else
+        {
+            return;
+        }
+
+        conn.ooo[target_idx].occupied = true;
+        conn.ooo[target_idx].has_fin = fin_in_wnd;
+        conn.ooo[target_idx].seq = seq;
+        conn.ooo[target_idx].payload = std::move(payload);
+        if (adding_lease)
+        {
+            ++m_ooo_leases_held;
+        }
+    }
+}
+
+tcp_layer::ooo_drain_result tcp_layer::drain_ooo_segments(tcb& conn, const connection_handle handle,
+                                                          const bool initial_send_ack) noexcept
+{
+    ooo_drain_result res{};
+    res.send_ack = initial_send_ack;
+    if constexpr (k_ooo_slots == 0U)
+    {
+        return res;
+    }
+    else
+    {
+        while (!conn.rx_paused)
+        {
+            size_t best_idx = k_ooo_slots;
+            for (size_t i = 0U; i < k_ooo_slots; ++i)
+            {
+                const tcb::ooo_slot& s = conn.ooo[i];
+                if (!s.occupied || !seq_le(s.seq, conn.rcv_nxt))
+                {
+                    continue;
+                }
+                if (best_idx == k_ooo_slots || seq_lt(s.seq, conn.ooo[best_idx].seq))
+                {
+                    best_idx = i;
+                }
+            }
+            if (best_idx == k_ooo_slots)
+            {
+                break;
+            }
+
+            // Detach slot before invoking observer so re-entrant close()/abort() leaks nothing.
+            tcb::ooo_slot cur = std::move(conn.ooo[best_idx]);
+            conn.ooo[best_idx].occupied = false;
+            conn.ooo[best_idx].has_fin = false;
+            conn.ooo[best_idx].seq = 0U;
+            if (m_ooo_leases_held > 0U)
+            {
+                --m_ooo_leases_held;
+            }
+
+            const size_t seg_len = cur.payload ? cur.payload->data().size() : 0U;
+            const uint32_t seg_end = cur.seq + static_cast<uint32_t>(seg_len);
+            if (cur.payload && seq_gt(seg_end, conn.rcv_nxt))
+            {
+                const uint32_t overlap = conn.rcv_nxt - cur.seq;
+                const std::span<const uint8_t> fresh = cur.payload->data().subspan(overlap);
+                conn.rcv_nxt += static_cast<uint32_t>(fresh.size());
+                res.send_ack = true;
+                if (conn.observer != nullptr)
+                {
+                    const uint32_t snd_nxt_before = conn.snd_nxt;
+                    conn.observer->on_tcp_data(handle, fresh);
+                    if (conn.state == tcp_state::closed || conn.generation != handle.generation)
+                    {
+                        res.alive = false;
+                        return res;
+                    }
+                    if (conn.snd_nxt != snd_nxt_before)
+                    {
+                        res.send_ack = false;
+                    }
+                }
+            }
+            if (cur.has_fin && seg_end == conn.rcv_nxt)
+            {
+                res.has_fin = true;
+            }
+        }
+        return res;
+    }
+}
+
+void tcp_layer::clear_ooo_segments(tcb& conn) noexcept
+{
+    for (tcb::ooo_slot& s : conn.ooo)
+    {
+        if (s.occupied && m_ooo_leases_held > 0U)
+        {
+            --m_ooo_leases_held;
+        }
+        s.occupied = false;
+        s.has_fin = false;
+        s.seq = 0U;
+        s.payload.reset();
+    }
+}
+
 void tcp_layer::advance_tx_ring(tcb& conn, const size_t acked_data) noexcept
 {
     conn.tx_head = (conn.tx_head + acked_data) % k_tx_buffer_size;
@@ -1362,6 +1580,7 @@ void tcp_layer::advance_tx_ring(tcb& conn, const size_t acked_data) noexcept
 
 void tcp_layer::reset_tcb(tcb& conn) noexcept
 {
+    clear_ooo_segments(conn);
     const uint16_t next_gen = static_cast<uint16_t>(conn.generation + 1U);
     conn = tcb{};
     conn.generation = (next_gen == 0U) ? 1U : next_gen;
