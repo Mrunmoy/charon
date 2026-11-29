@@ -26,7 +26,7 @@ Full measured tables (all 16 ARM Cortex-M4F archives, caller-owned instance `siz
 | **ARM Cortex-M4F Library Static RAM** (`.data + .bss`) | **0 B** *(caller-owned)* | Global pools in `.bss` | Host x86_64 PIE adds 480 B `.data` |
 | **Packet Pool Alloc + Free** | **7.74 ns (129.2 M/s)** | 8.57 ns (116.6 M/s) | `charon` 1.11× faster |
 | **RFC 1071 Checksum (512 B / 1460 B)** | **27.0 / 70.1 ns** | 28.8 / 72.4 ns | `charon` 1.07× / 1.03× faster |
-| **Full-Stack TCP Echo (512 B / 1024 B)** | **650 / 768 ns** | 746 / 909 ns | `charon` 1.15× / 1.18× faster |
+| **Full-Stack TCP Echo (512 B / 1024 B)** | **650 / 768 ns** | 746 / 909 ns | `charon` 1.15× / 1.18× faster *(this run; ~1.05–1.18× across runs)* |
 | **UDP TX (64 B / 1024 B)** | **53.5 / 96.0 ns** | 62.8 / 98.3 ns | `charon` 1.17× / 1.02× faster |
 | **UDP RX (64 B / 1024 B)** | 71.8 / 112 ns | **61.3 / 100 ns** | `lwIP` 1.17× (10.5 ns) / 1.12× (12 ns) |
 | **ICMPv4 Echo 64 B (full stack)** | 98.6 ns (10.14 M pkt/s) | **85.9 ns (11.64 M pkt/s)** | `lwIP` 1.15× faster (12.7 ns) |

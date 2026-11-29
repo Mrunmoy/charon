@@ -47,11 +47,12 @@ struct ipv6_config
 /// @brief Per-interface traffic and error counters.
 struct interface_stats
 {
-    uint32_t rx_frames{0};    ///< Frames successfully polled from driver.
-    uint32_t tx_frames{0};    ///< Frames successfully handed to driver.
-    uint32_t rx_drops{0};     ///< RX frames dropped due to pool/length errors.
-    uint32_t tx_errors{0};    ///< TX attempts rejected by driver.
-    uint32_t link_changes{0}; ///< Observed link state transitions.
+    uint32_t rx_frames{0};              ///< Frames successfully polled from driver.
+    uint32_t tx_frames{0};              ///< Frames successfully handed to driver.
+    uint32_t rx_drops{0};               ///< RX frames dropped due to pool/length errors.
+    uint32_t tx_errors{0};              ///< TX attempts rejected by driver.
+    uint32_t link_changes{0};           ///< Observed link state transitions.
+    uint32_t event_publish_failures{0}; ///< Event bus publications rejected (e.g. queue full).
 };
 
 /// @brief Injected dependencies required to construct a @ref network_interface.
@@ -174,9 +175,9 @@ public:
             ++m_stats.rx_drops;
             const core::error pub_err =
                 m_events.publish(core::resource_exhausted_event{lease.err(), m_id});
-            if (pub_err != core::error::ok)
+            if (pub_err != core::error::ok) [[unlikely]]
             {
-                ++m_stats.rx_drops;
+                ++m_stats.event_publish_failures;
             }
             return lease.err();
         }
@@ -207,6 +208,7 @@ public:
         }
 
         ++m_stats.rx_frames;
+        // Return lease directly without moving out so NRVO avoids a double packet_lease move.
         return lease;
     }
 

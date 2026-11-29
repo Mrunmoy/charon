@@ -27,7 +27,7 @@ Measured on x86_64 Linux (12-core host, `--benchmark_repetitions=5 --benchmark_m
 | Full-Stack TCP Echo (512 B, 2-peer) | **650 ns** | **1.47 GiB/s** | 746 ns | 1.28 GiB/s | `charon` 1.15× faster (96 ns) |
 | Full-Stack TCP Echo (1024 B, 2-peer) | **768 ns** | **2.48 GiB/s** | 909 ns | 2.10 GiB/s | `charon` 1.18× faster (141 ns) |
 
-> **Notes on full-stack numbers:** Absolute nanoseconds vary with host CPU frequency scaling and background load across separate runs (see [docs/journal/perf-arm-and-lwip-benchmarks.md](journal/perf-arm-and-lwip-benchmarks.md) for host/compiler details and run-to-run variance), so always compare `charon` against `lwIP 2.2.0` within the same `--benchmark_repetitions=5` invocation. On the 2-peer TCP echo benchmark, `charon`'s client sink sends an immediate pure ACK (**3.0 frames/iteration** reported via `frames_per_iter`), whereas lwIP does not run `tcp_tmr` and delays/coalesces client ACKs (**2.33–2.5 frames/iteration**), making `charon`'s 1.15–1.18× TCP lead conservative. On embedded Ethernet links (100 Mbps = ~148 kpkt/s max, 1 Gbps = ~1.48 Mpkt/s max), `charon` processes **10.14–18.69 Mpkt/s** (and **1.47–2.48 GiB/s** full-stack 2-peer TCP echo) on host while preserving strict bounds checking, zero raw struct casts, and zero global mutable state.
+> **Notes on full-stack numbers:** Absolute nanoseconds vary with host CPU frequency scaling and background load across separate runs (see [docs/journal/perf-arm-and-lwip-benchmarks.md](journal/perf-arm-and-lwip-benchmarks.md) for host/compiler details and run-to-run variance), so always compare `charon` against `lwIP 2.2.0` within the same `--benchmark_repetitions=5` invocation; differences vs. prior snapshots on untouched microbenchmarks (e.g., checksum and pool alloc) reflect host turbo/load state rather than code changes. On the 2-peer TCP echo benchmark, `charon`'s client sink sends an immediate pure ACK (**3.0 frames/iteration** reported via `frames_per_iter`), whereas lwIP does not run `tcp_tmr` and delays/coalesces client ACKs (**2.33–2.5 frames/iteration**); this sweep measured a 1.15–1.18× lead (earlier sweeps measured ~1.05× / near parity). On embedded Ethernet links (100 Mbps = ~148 kpkt/s max, 1 Gbps = ~1.48 Mpkt/s max), `charon` processes **10.14–18.69 Mpkt/s** (and **1.47–2.48 GiB/s** full-stack 2-peer TCP echo) on host while preserving strict bounds checking, zero raw struct casts, and zero global mutable state.
 
 ## 3. ARM Cortex-M4F Thumb-2 Static Archive Footprint (`MinSizeRel`, `-Os`)
 
@@ -61,7 +61,7 @@ Unlike lwIP (which allocates global pools such as `memp_memory[]` and `ram_heap[
 | :--- | ---: | :--- |
 | `core::packet_pool<1600, 16, 64>` | 26,368 | 16 × 1600 B Ethernet frame buffers |
 | `core::timer_scheduler<32>` | 1,296 | 32-slot fixed timer wheel |
-| `netif::network_interface` | 128 | Dual-stack interface state |
+| `netif::network_interface` | 136 | Dual-stack interface state |
 | `eth::ethernet_layer` | 176 | Ethernet II + 802.1Q VLAN |
 | `arp::arp_layer` | 904 | 16-entry ARP cache + pending TX queue |
 | `ipv4::ipv4_layer` | 224 | IPv4 + RFC 815 reassembly slots |
@@ -75,7 +75,7 @@ Unlike lwIP (which allocates global pools such as `memp_memory[]` and `ram_heap[
 | `dns::dns_resolver` | 3,744 | RFC 1035 DNS client |
 | `igmp::igmp_layer` | 272 | RFC 2236 IGMPv2 host |
 | `sntp::sntp_client` | 128 | RFC 4330 SNTPv4 client |
-| **Typical IPv4+UDP+TCP Stack (16-pkt pool)** | **63,760** | **All caller-owned, zero hidden globals** |
+| **Typical IPv4+UDP+TCP Stack (16-pkt pool)** | **63,768** | **All caller-owned, zero hidden globals** |
 
 ## 5. Dynamic Allocation Verification
 - **Authoritative forbidden symbol list:** `tools/check_no_alloc.py` (`FORBIDDEN_SYMBOLS`, covering C heap functions, Itanium C++ ABI LP64 `m` and ILP32 `j` allocating `operator new`/`delete` variants, and exception/RTTI runtime hooks).
