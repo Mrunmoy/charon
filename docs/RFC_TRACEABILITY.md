@@ -45,6 +45,11 @@ Normative keywords follow RFC 2119 and RFC 8174 (`MUST`, `MUST NOT`, `SHOULD`, `
 | `ETH-003` | IEEE 802.1Q | 9.3 | MUST | Decode/encode 4-byte 0x8100 TCI (PCP, DEI, VID 0..4094), reject reserved VID 4095, and dispatch inner EtherType | `src/eth/frame.cpp`, `src/eth/ethernet_layer.cpp` | `src/eth/tests/test_eth.cpp` (`eth_layer.vlan_8021q_tagging_round_trip_and_validation`) | Implemented & Tested |
 | `IGMP-001` | RFC 2236 | 2, 3 | MUST | Validate IGMPv2 checksum & IP dst, send TTL=1 Join/Leave reports, suppress duplicate reports, and track last-reporter (Router Alert & v1-router-present timer deferred) | `src/igmp/igmp_layer.cpp` | `src/igmp/tests/test_igmp.cpp` | Partial (Core Tested) |
 | `SNTP-001` | RFC 4330 | 4, 5 | MUST | Validate server mode, originate timestamp nonce, stratum (Kiss-o'-Death), and leap indicator on SNTPv4 replies | `src/sntp/sntp_client.cpp` | `src/sntp/tests/test_sntp.cpp` | Implemented & Tested |
-| `HTTP-001` | RFC 9110, 9112 | 5.1, 6.3 | MUST | Reject CR/LF header injection, whitespace before colon, conflicting Content-Length, and CL+TE smuggling | `src/http/codec.cpp` | `src/http/tests/test_http.cpp` | Implemented & Tested |
+| `HTTP-001` | RFC 9110, 9112 | 5.1, 6.3 | MUST | Reject CR/LF header injection, whitespace before colon, conflicting Content-Length, and CL+TE smuggling | `src/http/codec.cpp` | `src/http/tests/test_http.cpp`, `tests/conformance/test_conformance_ipv6_app.cpp` | Implemented & Tested |
+
+## End-to-End RFC Conformance Suite (`tests/conformance/`)
+- **`test_conformance_l2_l3.cpp`:** RFC 894, IEEE 802.3, IEEE 802.1Q, RFC 826 (ARP), RFC 791 / RFC 1122 (IPv4 options, checksum, broadcast/multicast source drops, pad trimming), RFC 792 / RFC 1122 §3.2.2.6 / RFC 6633 / RFC 6918 (ICMPv4), RFC 768 (UDP checksum 0x0000 RX & 0xFFFF TX).
+- **`test_conformance_tcp.cpp`:** Packet-drill RFC 9293 (closed-port RST & no RST-to-RST, 32-bit sequence wraparound across `0xFFFFFFF0 -> 0x00000012`, out-of-order dup-ACK & duplicate suppression) and RFC 5961 (in-window blind RST & SYN challenge ACKs, exact-sequence RST).
+- **`test_conformance_ipv6_app.cpp`:** RFC 8200 / 4291 / 5095 / 6946 (IPv6 loopback/multicast-src guards, RH0 drop, atomic fragment pass-through), RFC 4861 (NDP Hop Limit 255 & zero-length option guards), RFC 2131 (DHCPv4 magic cookie), RFC 1035 / 4343 (DNS loop guard & case-insensitive QNAME), RFC 4330 (SNTPv4), RFC 9110 / 9112 (HTTP/1.1 smuggling & injection guards).
 
 *This matrix is expanded with full section-level requirements at the start of each protocol milestone.*

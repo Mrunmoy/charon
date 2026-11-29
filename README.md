@@ -14,7 +14,7 @@ Native modern C++20 embedded networking stack designed for bare-metal microcontr
 - **Zero dynamic allocation:** No heap usage anywhere in library code, verified automatically in CI for both x86_64 and 32-bit ARM via symbol table inspection ([`tools/check_no_alloc.py`](tools/check_no_alloc.py)).
 - **Freestanding-ready C++20:** Compiles cleanly with `-fno-exceptions`, `-fno-rtti`, and `-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Werror`.
 - **SOLID & Event-Driven:** Dependency injection, non-blocking single-owner state machines, bounded caller-owned static pools (zero hidden globals), and explicit error propagation.
-- **Hardware-Free TDD & Fuzzing:** 106 unit, integration, and fuzz tests running under Debug + ASan/UBSan with deterministic mock clocks, entropy, and virtual-wire impairment drivers.
+- **Hardware-Free TDD, Conformance & Fuzzing:** 118 unit, integration, RFC conformance, and fuzz tests running under Debug + ASan/UBSan with deterministic mock clocks, entropy, and virtual-wire impairment drivers.
 
 ## Performance & Footprint Snapshot
 
