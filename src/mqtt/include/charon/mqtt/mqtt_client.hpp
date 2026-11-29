@@ -30,7 +30,7 @@ enum class client_state : uint8_t
     tcp_connecting,    ///< Waiting for TCP 3-way handshake completion.
     mqtt_connecting,   ///< MQTT CONNECT sent; awaiting CONNACK.
     connected,         ///< MQTT session established; publish/subscribe active.
-    disconnecting,     ///< MQTT DISCONNECT sent; closing TCP connection.
+    disconnecting,     ///< MQTT DISCONNECT queued/sent; draining TX and closing TCP.
 };
 
 /// @brief Non-owning observer notified of MQTT session lifecycle and inbound messages.
@@ -111,6 +111,12 @@ public:
     /// @brief Maximum stored password length in bytes.
     static constexpr size_t k_max_password_len = 64U;
 
+    /// @brief Maximum stored Last Will topic length in bytes.
+    static constexpr size_t k_max_will_topic_len = 64U;
+
+    /// @brief Maximum stored Last Will payload length in bytes.
+    static constexpr size_t k_max_will_payload_len = 128U;
+
     // ── construction ─────────────────────────────────────────
 
     /// @brief Construct an MQTT client with injected TCP layer, clock, and observer.
@@ -140,48 +146,43 @@ public:
     /// @param nif Outbound network interface (must outlive the active session).
     /// @param broker_ip Broker IPv4 address.
     /// @param broker_port Broker TCP port (typically @ref k_default_port = 1883).
-    /// @param opts MQTT CONNECT parameters (client_id/username/password are copied into static
-    ///             storage; Will fields are not persisted beyond CONNECT serialization).
+    /// @param opts MQTT CONNECT parameters (client_id, username, password, and optional Last Will
+    ///             are copied into static storage until the session ends).
     /// @return @ref core::error::ok or an error code.
     [[nodiscard]] core::error connect(netif::network_interface& nif, netif::ipv4_address broker_ip,
                                       uint16_t broker_port, const connect_options& opts) noexcept;
 
     /// @brief Publish an application message on @p topic.
-    /// @param nif Outbound network interface.
     /// @param topic Non-empty UTF-8 topic name (no wildcards).
     /// @param payload Message payload bytes.
     /// @param level QoS level (QoS 0 or QoS 1).
     /// @param retain Retain flag.
     /// @return Assigned Packet Identifier (0 for QoS 0, non-zero for QoS 1) or an error code.
-    [[nodiscard]] core::result<uint16_t>
-    publish(netif::network_interface& nif, std::string_view topic, std::span<const uint8_t> payload,
-            qos level = qos::at_most_once, bool retain = false) noexcept;
+    [[nodiscard]] core::result<uint16_t> publish(std::string_view topic,
+                                                 std::span<const uint8_t> payload,
+                                                 qos level = qos::at_most_once,
+                                                 bool retain = false) noexcept;
 
     /// @brief Subscribe to a single topic filter.
-    /// @param nif Outbound network interface.
     /// @param topic_filter Non-empty UTF-8 topic filter (wildcards allowed).
     /// @param max_qos Requested maximum QoS level (QoS 0 or QoS 1).
     /// @return Assigned non-zero Packet Identifier or an error code.
-    [[nodiscard]] core::result<uint16_t> subscribe(netif::network_interface& nif,
-                                                   std::string_view topic_filter,
+    [[nodiscard]] core::result<uint16_t> subscribe(std::string_view topic_filter,
                                                    qos max_qos = qos::at_most_once) noexcept;
 
     /// @brief Unsubscribe from a single topic filter.
-    /// @param nif Outbound network interface.
     /// @param topic_filter Non-empty UTF-8 topic filter.
     /// @return Assigned non-zero Packet Identifier or an error code.
-    [[nodiscard]] core::result<uint16_t> unsubscribe(netif::network_interface& nif,
-                                                     std::string_view topic_filter) noexcept;
+    [[nodiscard]] core::result<uint16_t> unsubscribe(std::string_view topic_filter) noexcept;
 
-    /// @brief Send MQTT DISCONNECT and initiate graceful TCP close.
-    /// @param nif Outbound network interface.
+    /// @brief Send MQTT DISCONNECT and initiate graceful TCP close once TX drains.
     /// @return @ref core::error::ok or an error code.
-    [[nodiscard]] core::error disconnect(netif::network_interface& nif) noexcept;
+    [[nodiscard]] core::error disconnect() noexcept;
 
-    /// @brief Service pending TX flushes, connect timeout, and keep-alive PINGREQ/PINGRESP timers.
-    /// @param nif Outbound network interface.
+    /// @brief Service pending TX flushes, graceful disconnect drain, connect timeout, and
+    ///        keep-alive PINGREQ/PINGRESP timers.
     /// @return @ref core::error::ok or a transmission error.
-    [[nodiscard]] core::error service(netif::network_interface& nif) noexcept;
+    [[nodiscard]] core::error service() noexcept;
 
     // ── tcp::tcp_observer interface ──────────────────────────
 
@@ -201,11 +202,18 @@ public:
     void on_tcp_closed(tcp::connection_handle handle, core::error reason) noexcept override;
 
 private:
-    [[nodiscard]] uint16_t next_packet_id() noexcept;
-    [[nodiscard]] core::error queue_tx(netif::network_interface& nif,
-                                       std::span<const uint8_t> packet) noexcept;
-    [[nodiscard]] core::error flush_tx(netif::network_interface& nif) noexcept;
+    [[nodiscard]] uint16_t peek_next_packet_id() const noexcept;
+    void advance_packet_id() noexcept;
+    [[nodiscard]] core::error queue_tx(std::span<const uint8_t> packet) noexcept;
+    [[nodiscard]] core::error flush_tx() noexcept;
     void process_rx_buffer() noexcept;
+    [[nodiscard]] core::error handle_connack(std::span<const uint8_t> body,
+                                             size_t total_pkt_len) noexcept;
+    [[nodiscard]] core::error handle_publish(const fixed_header& fh,
+                                             std::span<const uint8_t> body) noexcept;
+    [[nodiscard]] core::error handle_control_packet(const fixed_header& fh,
+                                                    std::span<const uint8_t> body) noexcept;
+    void consume_rx(size_t total_pkt_len) noexcept;
     void fail_session(core::error reason) noexcept;
     void reset_session() noexcept;
 
@@ -217,23 +225,31 @@ private:
     tcp::connection_handle m_conn{};
     netif::network_interface* m_nif{nullptr};
     connect_return_code m_last_connack{connect_return_code::accepted};
+    bool m_tcp_close_sent{false};
 
-    // Stored CONNECT options (for transmission once TCP establishes).
+    // Stored CONNECT options (cleared when session resets).
     std::array<char, k_max_client_id_len> m_client_id{};
     size_t m_client_id_len{0U};
     std::array<char, k_max_username_len> m_username{};
     size_t m_username_len{0U};
     std::array<char, k_max_password_len> m_password{};
     size_t m_password_len{0U};
+    std::array<char, k_max_will_topic_len> m_will_topic{};
+    size_t m_will_topic_len{0U};
+    std::array<uint8_t, k_max_will_payload_len> m_will_payload{};
+    size_t m_will_payload_len{0U};
+    qos m_will_qos{qos::at_most_once};
+    bool m_will_retain{false};
     bool m_clean_session{true};
     uint16_t m_keep_alive_sec{60U};
 
-    // Static RX / TX framing buffers.
+    // Static RX, TX staging, and TX encode scratch buffers (no large stack allocations).
     std::array<uint8_t, k_rx_buffer_size> m_rx_buf{};
     size_t m_rx_len{0U};
     std::array<uint8_t, k_tx_buffer_size> m_tx_buf{};
     size_t m_tx_head{0U};
     size_t m_tx_len{0U};
+    std::array<uint8_t, k_tx_buffer_size> m_tx_scratch{};
 
     uint16_t m_next_pkt_id{1U};
     core::timestamp_ms m_state_entered_ms{0U};

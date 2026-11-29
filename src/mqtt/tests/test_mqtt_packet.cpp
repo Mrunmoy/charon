@@ -90,6 +90,51 @@ TEST(mqtt_packet, fixed_header_reserved_flag_and_type_validation)
               charon::core::error::malformed_packet);
 }
 
+TEST(mqtt_packet, utf8_and_topic_filter_wildcard_validation)
+{
+    std::array<uint8_t, 128U> buf{};
+
+    // MQTT 3.1.1 Section 1.5.3: Reject UTF-16 surrogate (ED A0 80), overlong (C0 AF), and NUL.
+    const std::array<char, 3U> surrogate = {'\xED', '\xA0', '\x80'};
+    const std::string_view surrogate_sv(surrogate.data(), surrogate.size());
+    EXPECT_EQ(
+        charon::mqtt::write_subscribe(1U, surrogate_sv, charon::mqtt::qos::at_most_once, buf).err(),
+        charon::core::error::invalid_argument);
+
+    const std::array<char, 2U> overlong_utf8 = {'\xC0', '\xAF'};
+    const std::string_view overlong_sv(overlong_utf8.data(), overlong_utf8.size());
+    EXPECT_EQ(
+        charon::mqtt::write_subscribe(1U, overlong_sv, charon::mqtt::qos::at_most_once, buf).err(),
+        charon::core::error::invalid_argument);
+
+    // Valid multi-byte UTF-8 (e.g. "temp/°C") must succeed.
+    EXPECT_TRUE(charon::mqtt::write_subscribe(1U,
+                                              "temp/\xC2\xB0"
+                                              "C",
+                                              charon::mqtt::qos::at_most_once, buf)
+                    .has_value());
+
+    // MQTT 3.1.1 Section 4.7.1: Invalid wildcard placements must be rejected.
+    EXPECT_EQ(charon::mqtt::write_subscribe(1U, "a#", charon::mqtt::qos::at_most_once, buf).err(),
+              charon::core::error::invalid_argument);
+    EXPECT_EQ(
+        charon::mqtt::write_subscribe(1U, "sport/#/x", charon::mqtt::qos::at_most_once, buf).err(),
+        charon::core::error::invalid_argument);
+    EXPECT_EQ(charon::mqtt::write_subscribe(1U, "a+b", charon::mqtt::qos::at_most_once, buf).err(),
+              charon::core::error::invalid_argument);
+    EXPECT_EQ(charon::mqtt::write_unsubscribe(1U, "sport/#/x", buf).err(),
+              charon::core::error::invalid_argument);
+
+    // Valid wildcard filters (#, +, /+, sensors/+/temp/#) must succeed.
+    EXPECT_TRUE(
+        charon::mqtt::write_subscribe(1U, "#", charon::mqtt::qos::at_most_once, buf).has_value());
+    EXPECT_TRUE(
+        charon::mqtt::write_subscribe(2U, "+", charon::mqtt::qos::at_most_once, buf).has_value());
+    EXPECT_TRUE(
+        charon::mqtt::write_subscribe(3U, "sensors/+/temp/#", charon::mqtt::qos::at_most_once, buf)
+            .has_value());
+}
+
 TEST(mqtt_packet, connect_connack_publish_subscribe_unsubscribe_round_trip)
 {
     // 1. CONNECT with credentials and Will.

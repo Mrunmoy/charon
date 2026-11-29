@@ -110,8 +110,10 @@ public:
     node& broker_node;
     charon::tcp::connection_handle active_conn{};
     std::vector<uint8_t> rx_stream{};
+    std::vector<uint8_t> last_connect_body{};
     uint8_t connack_rc{0U};
     bool auto_reply{true};
+    bool send_connack{true};
     uint32_t connect_count{0U};
     uint32_t publish_count{0U};
     uint32_t puback_count{0U};
@@ -143,9 +145,12 @@ public:
         process_packets();
     }
 
-    void on_tcp_closed(const charon::tcp::connection_handle /*handle*/,
+    void on_tcp_closed(const charon::tcp::connection_handle handle,
                        const charon::core::error /*reason*/) noexcept override
     {
+        // Complete TCP passive close when client sends FIN.
+        const charon::core::error err = broker_node.tcp.close(broker_node.nif, handle);
+        (void)err;
     }
 
     void send_raw(const std::span<const uint8_t> bytes)
@@ -182,8 +187,12 @@ private:
                 case charon::mqtt::packet_type::connect:
                 {
                     ++connect_count;
-                    const std::array<uint8_t, 4U> connack = {0x20U, 0x02U, 0x00U, connack_rc};
-                    send_raw(connack);
+                    last_connect_body.assign(body.begin(), body.end());
+                    if (send_connack)
+                    {
+                        const std::array<uint8_t, 4U> connack = {0x20U, 0x02U, 0x00U, connack_rc};
+                        send_raw(connack);
+                    }
                     break;
                 }
                 case charon::mqtt::packet_type::subscribe:
@@ -312,8 +321,17 @@ TEST(mqtt_client, full_session_lifecycle_qos1_streaming_and_keep_alive_over_wire
     client_sink sink;
     charon::mqtt::mqtt_client client({wire.client.tcp, wire.clk, sink});
 
+    const std::array<uint8_t, 7U> will_payload = {'o', 'f', 'f', 'l', 'i', 'n', 'e'};
     const charon::mqtt::connect_options opts{
-        "charon-test-1", "user", "pass", {}, {}, charon::mqtt::qos::at_most_once, false, true, 10U,
+        "charon-test-1",
+        "user",
+        "pass",
+        "devices/test-1/lwt",
+        will_payload,
+        charon::mqtt::qos::at_least_once,
+        true,
+        true,
+        10U,
     };
     ASSERT_EQ(client.connect(wire.client.nif, wire.broker_ip, charon::mqtt::k_default_port, opts),
               charon::core::error::ok);
@@ -323,9 +341,14 @@ TEST(mqtt_client, full_session_lifecycle_qos1_streaming_and_keep_alive_over_wire
     EXPECT_EQ(broker.connect_count, 1U);
     EXPECT_EQ(sink.connected_count, 1U);
 
+    // Verify Last Will flags (Will Flag=0x04, Will QoS 1=0x08, Will Retain=0x20) were serialized.
+    ASSERT_GE(broker.last_connect_body.size(), 10U);
+    const uint8_t connect_flags = broker.last_connect_body[7];
+    EXPECT_EQ(connect_flags & 0x2CU, 0x2CU);
+
     // 1. SUBSCRIBE -> SUBACK.
     const charon::core::result<uint16_t> sub_id =
-        client.subscribe(wire.client.nif, "sensors/+/temp", charon::mqtt::qos::at_least_once);
+        client.subscribe("sensors/+/temp", charon::mqtt::qos::at_least_once);
     ASSERT_TRUE(sub_id.has_value());
     wire.pump();
     EXPECT_EQ(broker.subscribe_count, 1U);
@@ -334,8 +357,8 @@ TEST(mqtt_client, full_session_lifecycle_qos1_streaming_and_keep_alive_over_wire
 
     // 2. Outbound QoS 1 PUBLISH -> PUBACK.
     const std::array<uint8_t, 5U> temp = {'2', '3', '.', '5', 'C'};
-    const charon::core::result<uint16_t> pub_id = client.publish(
-        wire.client.nif, "sensors/1/temp", temp, charon::mqtt::qos::at_least_once, true);
+    const charon::core::result<uint16_t> pub_id =
+        client.publish("sensors/1/temp", temp, charon::mqtt::qos::at_least_once, true);
     ASSERT_TRUE(pub_id.has_value());
     wire.pump();
     EXPECT_EQ(broker.publish_count, 1U);
@@ -364,8 +387,7 @@ TEST(mqtt_client, full_session_lifecycle_qos1_streaming_and_keep_alive_over_wire
     EXPECT_EQ(broker.last_puback_id, 77U);
 
     // 4. UNSUBSCRIBE -> UNSUBACK.
-    const charon::core::result<uint16_t> unsub_id =
-        client.unsubscribe(wire.client.nif, "sensors/+/temp");
+    const charon::core::result<uint16_t> unsub_id = client.unsubscribe("sensors/+/temp");
     ASSERT_TRUE(unsub_id.has_value());
     wire.pump();
     EXPECT_EQ(broker.unsubscribe_count, 1U);
@@ -373,14 +395,14 @@ TEST(mqtt_client, full_session_lifecycle_qos1_streaming_and_keep_alive_over_wire
 
     // 5. Keep-alive PINGREQ -> PINGRESP.
     wire.clk.advance_ms(10000U);
-    EXPECT_EQ(client.service(wire.client.nif), charon::core::error::ok);
+    EXPECT_EQ(client.service(), charon::core::error::ok);
     wire.pump();
     EXPECT_EQ(broker.pingreq_count, 1U);
     EXPECT_EQ(client.stats().pings_sent, 1U);
     EXPECT_EQ(client.stats().pings_received, 1U);
 
     // 6. Clean DISCONNECT.
-    EXPECT_EQ(client.disconnect(wire.client.nif), charon::core::error::ok);
+    EXPECT_EQ(client.disconnect(), charon::core::error::ok);
     wire.pump();
     EXPECT_EQ(client.state(), charon::mqtt::client_state::disconnected);
     EXPECT_EQ(broker.disconnect_count, 1U);
@@ -388,60 +410,100 @@ TEST(mqtt_client, full_session_lifecycle_qos1_streaming_and_keep_alive_over_wire
     EXPECT_EQ(sink.last_disconnect_reason, charon::core::error::ok);
 }
 
-TEST(mqtt_client, connack_rejection_ping_timeout_and_malformed_packet_abort)
+TEST(mqtt_client, connack_rejection_notifies_disconnect)
 {
-    // 1. CONNACK not_authorized (5).
+    two_peer_wire wire;
+    mock_broker broker(wire.broker);
+    broker.connack_rc = static_cast<uint8_t>(charon::mqtt::connect_return_code::not_authorized);
+    ASSERT_TRUE(wire.broker.tcp.listen({charon::mqtt::k_default_port, broker}).has_value());
+
+    client_sink sink;
+    charon::mqtt::mqtt_client client({wire.client.tcp, wire.clk, sink});
+    const charon::mqtt::connect_options opts{"c1"};
+    ASSERT_EQ(client.connect(wire.client.nif, wire.broker_ip, charon::mqtt::k_default_port, opts),
+              charon::core::error::ok);
+    wire.pump();
+
+    EXPECT_EQ(client.state(), charon::mqtt::client_state::disconnected);
+    EXPECT_EQ(client.last_connack_code(), charon::mqtt::connect_return_code::not_authorized);
+    EXPECT_EQ(sink.connected_count, 0U);
+    EXPECT_EQ(sink.disconnected_count, 1U);
+    EXPECT_EQ(sink.last_disconnect_reason, charon::core::error::not_connected);
+}
+
+TEST(mqtt_client, connect_timeouts_in_tcp_connecting_and_mqtt_connecting)
+{
+    // 1. Timeout in tcp_connecting (no broker listening / packets not pumped).
     {
         two_peer_wire wire;
-        mock_broker broker(wire.broker);
-        broker.connack_rc = static_cast<uint8_t>(charon::mqtt::connect_return_code::not_authorized);
-        ASSERT_TRUE(wire.broker.tcp.listen({charon::mqtt::k_default_port, broker}).has_value());
-
         client_sink sink;
-        charon::mqtt::mqtt_client client({wire.client.tcp, wire.clk, sink});
-        const charon::mqtt::connect_options opts{"c1"};
+        charon::mqtt::mqtt_client client({wire.client.tcp, wire.clk, sink}, {3000U, 2000U});
+        const charon::mqtt::connect_options opts{"t1"};
         ASSERT_EQ(
             client.connect(wire.client.nif, wire.broker_ip, charon::mqtt::k_default_port, opts),
             charon::core::error::ok);
-        wire.pump();
+        EXPECT_EQ(client.state(), charon::mqtt::client_state::tcp_connecting);
 
-        EXPECT_EQ(client.state(), charon::mqtt::client_state::disconnected);
-        EXPECT_EQ(client.last_connack_code(), charon::mqtt::connect_return_code::not_authorized);
-        EXPECT_EQ(sink.connected_count, 0U);
-        EXPECT_EQ(sink.disconnected_count, 1U);
-        EXPECT_EQ(sink.last_disconnect_reason, charon::core::error::not_connected);
-    }
-
-    // 2. Keep-alive PINGRESP timeout.
-    {
-        two_peer_wire wire;
-        mock_broker broker(wire.broker);
-        ASSERT_TRUE(wire.broker.tcp.listen({charon::mqtt::k_default_port, broker}).has_value());
-
-        client_sink sink;
-        charon::mqtt::mqtt_client client({wire.client.tcp, wire.clk, sink}, {10000U, 2000U});
-        charon::mqtt::connect_options opts{"c2"};
-        opts.keep_alive_sec = 5U;
-        ASSERT_EQ(
-            client.connect(wire.client.nif, wire.broker_ip, charon::mqtt::k_default_port, opts),
-            charon::core::error::ok);
-        wire.pump();
-        ASSERT_EQ(client.state(), charon::mqtt::client_state::connected);
-
-        // Stop broker replies and trigger PINGREQ + PINGRESP timeout.
-        broker.auto_reply = false;
-        wire.clk.advance_ms(5000U);
-        EXPECT_EQ(client.service(wire.client.nif), charon::core::error::ok);
-        wire.pump();
-        EXPECT_EQ(client.stats().pings_sent, 1U);
-
-        wire.clk.advance_ms(2000U);
-        EXPECT_EQ(client.service(wire.client.nif), charon::core::error::ok);
+        wire.clk.advance_ms(3000U);
+        EXPECT_EQ(client.service(), charon::core::error::ok);
         EXPECT_EQ(client.state(), charon::mqtt::client_state::disconnected);
         EXPECT_EQ(sink.last_disconnect_reason, charon::core::error::timeout);
     }
 
-    // 3. Broker sends malformed packet (PUBLISH with QoS 3) -> session aborted cleanly.
+    // 2. Timeout in mqtt_connecting (TCP establishes, broker never sends CONNACK).
+    {
+        two_peer_wire wire;
+        mock_broker broker(wire.broker);
+        broker.send_connack = false;
+        ASSERT_TRUE(wire.broker.tcp.listen({charon::mqtt::k_default_port, broker}).has_value());
+
+        client_sink sink;
+        charon::mqtt::mqtt_client client({wire.client.tcp, wire.clk, sink}, {4000U, 2000U});
+        const charon::mqtt::connect_options opts{"t2"};
+        ASSERT_EQ(
+            client.connect(wire.client.nif, wire.broker_ip, charon::mqtt::k_default_port, opts),
+            charon::core::error::ok);
+        wire.pump();
+        ASSERT_EQ(client.state(), charon::mqtt::client_state::mqtt_connecting);
+        ASSERT_EQ(broker.connect_count, 1U);
+
+        wire.clk.advance_ms(4000U);
+        EXPECT_EQ(client.service(), charon::core::error::ok);
+        EXPECT_EQ(client.state(), charon::mqtt::client_state::disconnected);
+        EXPECT_EQ(sink.last_disconnect_reason, charon::core::error::timeout);
+    }
+}
+
+TEST(mqtt_client, keep_alive_pingresp_timeout_aborts_session)
+{
+    two_peer_wire wire;
+    mock_broker broker(wire.broker);
+    ASSERT_TRUE(wire.broker.tcp.listen({charon::mqtt::k_default_port, broker}).has_value());
+
+    client_sink sink;
+    charon::mqtt::mqtt_client client({wire.client.tcp, wire.clk, sink}, {10000U, 2000U});
+    charon::mqtt::connect_options opts{"c2"};
+    opts.keep_alive_sec = 5U;
+    ASSERT_EQ(client.connect(wire.client.nif, wire.broker_ip, charon::mqtt::k_default_port, opts),
+              charon::core::error::ok);
+    wire.pump();
+    ASSERT_EQ(client.state(), charon::mqtt::client_state::connected);
+
+    broker.auto_reply = false;
+    wire.clk.advance_ms(5000U);
+    EXPECT_EQ(client.service(), charon::core::error::ok);
+    wire.pump();
+    EXPECT_EQ(client.stats().pings_sent, 1U);
+
+    wire.clk.advance_ms(2000U);
+    EXPECT_EQ(client.service(), charon::core::error::ok);
+    EXPECT_EQ(client.state(), charon::mqtt::client_state::disconnected);
+    EXPECT_EQ(sink.last_disconnect_reason, charon::core::error::timeout);
+}
+
+TEST(mqtt_client, malformed_and_oversized_inbound_packets_abort_session)
+{
+    // 1. Malformed PUBLISH with QoS 3.
     {
         two_peer_wire wire;
         mock_broker broker(wire.broker);
@@ -463,4 +525,72 @@ TEST(mqtt_client, connack_rejection_ping_timeout_and_malformed_packet_abort)
         EXPECT_EQ(client.stats().rx_malformed, 1U);
         EXPECT_EQ(sink.last_disconnect_reason, charon::core::error::malformed_packet);
     }
+
+    // 2. Oversized PUBLISH whose total length exceeds k_rx_buffer_size -> no_buffer.
+    {
+        two_peer_wire wire;
+        mock_broker broker(wire.broker);
+        ASSERT_TRUE(wire.broker.tcp.listen({charon::mqtt::k_default_port, broker}).has_value());
+
+        client_sink sink;
+        charon::mqtt::mqtt_client client({wire.client.tcp, wire.clk, sink});
+        const charon::mqtt::connect_options opts{"c4"};
+        ASSERT_EQ(
+            client.connect(wire.client.nif, wire.broker_ip, charon::mqtt::k_default_port, opts),
+            charon::core::error::ok);
+        wire.pump();
+        ASSERT_EQ(client.state(), charon::mqtt::client_state::connected);
+
+        // Fixed header claiming PUBLISH with remaining_length = 2048 (> k_rx_buffer_size = 1024).
+        const std::array<uint8_t, 3U> oversized_hdr = {0x30U, 0x80U, 0x10U};
+        broker.send_raw(oversized_hdr);
+        wire.pump();
+        EXPECT_EQ(client.state(), charon::mqtt::client_state::disconnected);
+        EXPECT_EQ(client.stats().rx_malformed, 1U);
+        EXPECT_EQ(sink.last_disconnect_reason, charon::core::error::no_buffer);
+    }
+}
+
+TEST(mqtt_client, tx_backpressure_buffering_service_flush_and_graceful_disconnect)
+{
+    two_peer_wire wire;
+    mock_broker broker(wire.broker);
+    ASSERT_TRUE(wire.broker.tcp.listen({charon::mqtt::k_default_port, broker}).has_value());
+
+    client_sink sink;
+    charon::mqtt::mqtt_client client({wire.client.tcp, wire.clk, sink});
+    const charon::mqtt::connect_options opts{"bp-client"};
+    ASSERT_EQ(client.connect(wire.client.nif, wire.broker_ip, charon::mqtt::k_default_port, opts),
+              charon::core::error::ok);
+    wire.pump();
+    ASSERT_EQ(client.state(), charon::mqtt::client_state::connected);
+
+    // Saturate TCP's 4096 B TX ring without pumping ACKs so MQTT buffers overflow in m_tx_buf.
+    std::array<uint8_t, 500U> big_payload{};
+    big_payload.fill('X');
+    size_t queued_count = 0U;
+    for (size_t i = 0U; i < 9U; ++i)
+    {
+        const charon::core::result<uint16_t> res = client.publish("bulk/data", big_payload);
+        ASSERT_TRUE(res.has_value());
+        ++queued_count;
+    }
+
+    // Call disconnect() while m_tx_buf holds buffered bytes: must stay disconnecting until drained.
+    ASSERT_EQ(client.disconnect(), charon::core::error::ok);
+    EXPECT_EQ(client.state(), charon::mqtt::client_state::disconnecting);
+
+    // Pump ACKs and service() until the staged PUBLISH tail + DISCONNECT + TCP FIN all complete.
+    for (size_t step = 0U; step < 16U; ++step)
+    {
+        wire.pump();
+        EXPECT_EQ(client.service(), charon::core::error::ok);
+    }
+    wire.pump();
+
+    EXPECT_EQ(client.state(), charon::mqtt::client_state::disconnected);
+    EXPECT_EQ(broker.publish_count, queued_count);
+    EXPECT_EQ(broker.disconnect_count, 1U);
+    EXPECT_EQ(sink.disconnected_count, 1U);
+    EXPECT_EQ(sink.last_disconnect_reason, charon::core::error::ok);
 }

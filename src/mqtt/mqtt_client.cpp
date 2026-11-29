@@ -9,11 +9,15 @@
 namespace charon::mqtt
 {
 
+// ── construction ─────────────────────────────────────────────
+
 mqtt_client::mqtt_client(const mqtt_deps deps, const mqtt_config cfg) noexcept
     : m_deps(deps)
     , m_cfg(cfg)
 {
 }
+
+// ── observers ────────────────────────────────────────────────
 
 client_state mqtt_client::state() const noexcept
 {
@@ -30,6 +34,8 @@ connect_return_code mqtt_client::last_connack_code() const noexcept
     return m_last_connack;
 }
 
+// ── session API ──────────────────────────────────────────────
+
 core::error mqtt_client::connect(netif::network_interface& nif, const netif::ipv4_address broker_ip,
                                  const uint16_t broker_port, const connect_options& opts) noexcept
 {
@@ -38,26 +44,19 @@ core::error mqtt_client::connect(netif::network_interface& nif, const netif::ipv
         return core::error::invalid_state;
     }
     if (broker_port == 0U || opts.client_id.size() > k_max_client_id_len ||
-        opts.username.size() > k_max_username_len || opts.password.size() > k_max_password_len)
+        opts.username.size() > k_max_username_len || opts.password.size() > k_max_password_len ||
+        opts.will_topic.size() > k_max_will_topic_len ||
+        opts.will_payload.size() > k_max_will_payload_len)
     {
         return core::error::invalid_argument;
     }
-    if (opts.client_id.empty() && !opts.clean_session)
-    {
-        return core::error::invalid_argument;
-    }
-    if (!opts.password.empty() && opts.username.empty())
+    if (opts.will_topic.empty() && !opts.will_payload.empty())
     {
         return core::error::invalid_argument;
     }
 
-    // Validate encoding up front against a temporary buffer before opening TCP.
-    std::array<uint8_t, k_tx_buffer_size> probe{};
-    const connect_options stored_opts{
-        opts.client_id, opts.username,      opts.password,       {}, {}, qos::at_most_once,
-        false,          opts.clean_session, opts.keep_alive_sec,
-    };
-    const core::result<size_t> encoded = write_connect(stored_opts, probe);
+    // Validate full CONNECT encoding into reusable member scratch buffer before opening TCP.
+    const core::result<size_t> encoded = write_connect(opts, m_tx_scratch);
     if (!encoded.has_value())
     {
         return encoded.err();
@@ -71,6 +70,12 @@ core::error mqtt_client::connect(netif::network_interface& nif, const netif::ipv
     m_username_len = opts.username.size();
     std::copy(opts.password.begin(), opts.password.end(), m_password.begin());
     m_password_len = opts.password.size();
+    std::copy(opts.will_topic.begin(), opts.will_topic.end(), m_will_topic.begin());
+    m_will_topic_len = opts.will_topic.size();
+    std::copy(opts.will_payload.begin(), opts.will_payload.end(), m_will_payload.begin());
+    m_will_payload_len = opts.will_payload.size();
+    m_will_qos = opts.will_qos;
+    m_will_retain = opts.will_retain;
     m_clean_session = opts.clean_session;
     m_keep_alive_sec = opts.keep_alive_sec;
 
@@ -78,6 +83,7 @@ core::error mqtt_client::connect(netif::network_interface& nif, const netif::ipv
         m_deps.tcp.connect(nif, {broker_ip, broker_port, 0U, *this});
     if (!conn.has_value())
     {
+        reset_session();
         return conn.err();
     }
 
@@ -88,12 +94,11 @@ core::error mqtt_client::connect(netif::network_interface& nif, const netif::ipv
     return core::error::ok;
 }
 
-core::result<uint16_t> mqtt_client::publish(netif::network_interface& nif,
-                                            const std::string_view topic,
+core::result<uint16_t> mqtt_client::publish(const std::string_view topic,
                                             const std::span<const uint8_t> payload, const qos level,
                                             const bool retain) noexcept
 {
-    if (m_state != client_state::connected)
+    if (m_state != client_state::connected || m_nif == nullptr)
     {
         return core::error::not_connected;
     }
@@ -102,28 +107,30 @@ core::result<uint16_t> mqtt_client::publish(netif::network_interface& nif,
         return core::error::unsupported_protocol;
     }
 
-    const uint16_t pkt_id = (level == qos::at_least_once) ? next_packet_id() : 0U;
-    std::array<uint8_t, k_tx_buffer_size> frame{};
+    const uint16_t pkt_id = (level == qos::at_least_once) ? peek_next_packet_id() : 0U;
     const publish_packet pkt{topic, payload, pkt_id, level, false, retain};
-    const core::result<size_t> len = write_publish(pkt, frame);
+    const core::result<size_t> len = write_publish(pkt, m_tx_scratch);
     if (!len.has_value())
     {
         return len.err();
     }
 
-    const core::error tx_err = queue_tx(nif, std::span<const uint8_t>(frame.data(), len.value()));
+    const core::error tx_err = queue_tx(std::span<const uint8_t>(m_tx_scratch.data(), len.value()));
     if (tx_err != core::error::ok)
     {
         return tx_err;
     }
+    if (level == qos::at_least_once)
+    {
+        advance_packet_id();
+    }
     return pkt_id;
 }
 
-core::result<uint16_t> mqtt_client::subscribe(netif::network_interface& nif,
-                                              const std::string_view topic_filter,
+core::result<uint16_t> mqtt_client::subscribe(const std::string_view topic_filter,
                                               const qos max_qos) noexcept
 {
-    if (m_state != client_state::connected)
+    if (m_state != client_state::connected || m_nif == nullptr)
     {
         return core::error::not_connected;
     }
@@ -132,90 +139,127 @@ core::result<uint16_t> mqtt_client::subscribe(netif::network_interface& nif,
         return core::error::unsupported_protocol;
     }
 
-    const uint16_t pkt_id = next_packet_id();
-    std::array<uint8_t, k_tx_buffer_size> frame{};
-    const core::result<size_t> len = write_subscribe(pkt_id, topic_filter, max_qos, frame);
+    const uint16_t pkt_id = peek_next_packet_id();
+    const core::result<size_t> len = write_subscribe(pkt_id, topic_filter, max_qos, m_tx_scratch);
     if (!len.has_value())
     {
         return len.err();
     }
 
-    const core::error tx_err = queue_tx(nif, std::span<const uint8_t>(frame.data(), len.value()));
+    const core::error tx_err = queue_tx(std::span<const uint8_t>(m_tx_scratch.data(), len.value()));
     if (tx_err != core::error::ok)
     {
         return tx_err;
     }
+    advance_packet_id();
     return pkt_id;
 }
 
-core::result<uint16_t> mqtt_client::unsubscribe(netif::network_interface& nif,
-                                                const std::string_view topic_filter) noexcept
+core::result<uint16_t> mqtt_client::unsubscribe(const std::string_view topic_filter) noexcept
 {
-    if (m_state != client_state::connected)
+    if (m_state != client_state::connected || m_nif == nullptr)
     {
         return core::error::not_connected;
     }
 
-    const uint16_t pkt_id = next_packet_id();
-    std::array<uint8_t, k_tx_buffer_size> frame{};
-    const core::result<size_t> len = write_unsubscribe(pkt_id, topic_filter, frame);
+    const uint16_t pkt_id = peek_next_packet_id();
+    const core::result<size_t> len = write_unsubscribe(pkt_id, topic_filter, m_tx_scratch);
     if (!len.has_value())
     {
         return len.err();
     }
 
-    const core::error tx_err = queue_tx(nif, std::span<const uint8_t>(frame.data(), len.value()));
+    const core::error tx_err = queue_tx(std::span<const uint8_t>(m_tx_scratch.data(), len.value()));
     if (tx_err != core::error::ok)
     {
         return tx_err;
     }
+    advance_packet_id();
     return pkt_id;
 }
 
-core::error mqtt_client::disconnect(netif::network_interface& nif) noexcept
+core::error mqtt_client::disconnect() noexcept
 {
-    if (m_state == client_state::disconnected)
+    if (m_state == client_state::disconnected || m_nif == nullptr)
     {
         return core::error::not_connected;
+    }
+    if (m_state == client_state::disconnecting)
+    {
+        return core::error::invalid_state;
     }
 
     if (m_state == client_state::connected)
     {
         std::array<uint8_t, 2U> frame{};
         const core::result<size_t> len = write_disconnect(frame);
-        if (len.has_value())
+        if (!len.has_value())
         {
-            const core::error tx_err =
-                queue_tx(nif, std::span<const uint8_t>(frame.data(), len.value()));
-            if (tx_err != core::error::ok)
-            {
-                ++m_stats.tx_errors;
-            }
+            return len.err();
+        }
+        const core::error tx_err = queue_tx(std::span<const uint8_t>(frame.data(), len.value()));
+        if (tx_err != core::error::ok)
+        {
+            return tx_err;
         }
     }
 
-    const tcp::connection_handle conn = m_conn;
     m_state = client_state::disconnecting;
-    const core::error close_err = m_deps.tcp.close(nif, conn);
-    reset_session();
-    m_deps.observer.on_mqtt_disconnected(core::error::ok);
+
+    // If pending TX bytes remain (TCP backpressure), defer tcp::close until service() drains them.
+    if (m_tx_len > 0U)
+    {
+        return core::error::ok;
+    }
+
+    const tcp::connection_handle conn = m_conn;
+    netif::network_interface* const nif = m_nif;
+    m_tcp_close_sent = true;
+    const core::error close_err = m_deps.tcp.close(*nif, conn);
+    if (close_err == core::error::not_found || m_deps.tcp.state_of(conn) == tcp::tcp_state::closed)
+    {
+        reset_session();
+        m_deps.observer.on_mqtt_disconnected(core::error::ok);
+        return (close_err == core::error::not_found) ? core::error::ok : close_err;
+    }
     return close_err;
 }
 
-core::error mqtt_client::service(netif::network_interface& nif) noexcept
+core::error mqtt_client::service() noexcept
 {
-    if (m_state == client_state::disconnected)
+    if (m_state == client_state::disconnected || m_nif == nullptr)
     {
         return core::error::ok;
     }
 
     if (m_tx_len > 0U)
     {
-        const core::error flush_err = flush_tx(nif);
+        const core::error flush_err = flush_tx();
         if (flush_err != core::error::ok && flush_err != core::error::would_block)
         {
+            fail_session(flush_err);
             return flush_err;
         }
+    }
+
+    if (m_state == client_state::disconnecting)
+    {
+        if (m_tx_len == 0U && !m_tcp_close_sent)
+        {
+            const tcp::connection_handle conn = m_conn;
+            netif::network_interface* const nif = m_nif;
+            m_tcp_close_sent = true;
+            const core::error close_err = m_deps.tcp.close(*nif, conn);
+            if (close_err == core::error::not_found ||
+                m_deps.tcp.state_of(conn) == tcp::tcp_state::closed)
+            {
+                reset_session();
+                m_deps.observer.on_mqtt_disconnected(core::error::ok);
+                return (close_err == core::error::not_found) ? core::error::ok : close_err;
+            }
+            return close_err;
+        }
+        return core::error::ok;
     }
 
     const core::timestamp_ms now_ms = m_deps.clock.now_ms();
@@ -247,24 +291,27 @@ core::error mqtt_client::service(netif::network_interface& nif) noexcept
             {
                 std::array<uint8_t, 2U> ping{};
                 const core::result<size_t> len = write_pingreq(ping);
-                if (len.has_value())
+                if (!len.has_value())
                 {
-                    const core::error tx_err =
-                        queue_tx(nif, std::span<const uint8_t>(ping.data(), len.value()));
-                    if (tx_err != core::error::ok)
-                    {
-                        return tx_err;
-                    }
-                    m_ping_outstanding = true;
-                    m_ping_sent_ms = now_ms;
-                    ++m_stats.pings_sent;
+                    return len.err();
                 }
+                const core::error tx_err =
+                    queue_tx(std::span<const uint8_t>(ping.data(), len.value()));
+                if (tx_err != core::error::ok)
+                {
+                    return tx_err;
+                }
+                m_ping_outstanding = true;
+                m_ping_sent_ms = now_ms;
+                ++m_stats.pings_sent;
             }
         }
     }
 
     return core::error::ok;
 }
+
+// ── tcp::tcp_observer interface ──────────────────────────────
 
 void mqtt_client::on_tcp_connected(const tcp::connection_handle handle) noexcept
 {
@@ -277,16 +324,15 @@ void mqtt_client::on_tcp_connected(const tcp::connection_handle handle) noexcept
         std::string_view(m_client_id.data(), m_client_id_len),
         std::string_view(m_username.data(), m_username_len),
         std::string_view(m_password.data(), m_password_len),
-        {},
-        {},
-        qos::at_most_once,
-        false,
+        std::string_view(m_will_topic.data(), m_will_topic_len),
+        std::span<const uint8_t>(m_will_payload.data(), m_will_payload_len),
+        m_will_qos,
+        m_will_retain,
         m_clean_session,
         m_keep_alive_sec,
     };
 
-    std::array<uint8_t, k_tx_buffer_size> frame{};
-    const core::result<size_t> len = write_connect(opts, frame);
+    const core::result<size_t> len = write_connect(opts, m_tx_scratch);
     if (!len.has_value())
     {
         fail_session(len.err());
@@ -294,8 +340,7 @@ void mqtt_client::on_tcp_connected(const tcp::connection_handle handle) noexcept
     }
 
     m_state = client_state::mqtt_connecting;
-    const core::error tx_err =
-        queue_tx(*m_nif, std::span<const uint8_t>(frame.data(), len.value()));
+    const core::error tx_err = queue_tx(std::span<const uint8_t>(m_tx_scratch.data(), len.value()));
     if (tx_err != core::error::ok)
     {
         fail_session(tx_err);
@@ -350,33 +395,44 @@ void mqtt_client::on_tcp_closed(const tcp::connection_handle handle,
     m_deps.observer.on_mqtt_disconnected(notify_reason);
 }
 
-uint16_t mqtt_client::next_packet_id() noexcept
+// ── internal helpers ─────────────────────────────────────────
+
+uint16_t mqtt_client::peek_next_packet_id() const noexcept
 {
-    const uint16_t id = m_next_pkt_id;
-    m_next_pkt_id = (m_next_pkt_id == 0xFFFFU) ? 1U : static_cast<uint16_t>(m_next_pkt_id + 1U);
-    return id;
+    return m_next_pkt_id;
 }
 
-core::error mqtt_client::queue_tx(netif::network_interface& nif,
-                                  const std::span<const uint8_t> packet) noexcept
+void mqtt_client::advance_packet_id() noexcept
 {
+    m_next_pkt_id = (m_next_pkt_id == 0xFFFFU) ? 1U : static_cast<uint16_t>(m_next_pkt_id + 1U);
+}
+
+core::error mqtt_client::queue_tx(const std::span<const uint8_t> packet) noexcept
+{
+    if (m_nif == nullptr)
+    {
+        return core::error::not_connected;
+    }
+
     if (m_tx_len > 0U)
     {
-        const core::error flush_err = flush_tx(nif);
+        const core::error flush_err = flush_tx();
         if (flush_err != core::error::ok && flush_err != core::error::would_block)
         {
+            fail_session(flush_err);
             return flush_err;
         }
     }
 
     if (m_tx_len == 0U)
     {
-        const core::result<size_t> sent = m_deps.tcp.send(nif, m_conn, packet);
+        const core::result<size_t> sent = m_deps.tcp.send(*m_nif, m_conn, packet);
         if (!sent.has_value())
         {
             if (sent.err() != core::error::would_block)
             {
                 ++m_stats.tx_errors;
+                fail_session(sent.err());
                 return sent.err();
             }
             if (packet.size() > k_tx_buffer_size)
@@ -422,15 +478,15 @@ core::error mqtt_client::queue_tx(netif::network_interface& nif,
     return core::error::ok;
 }
 
-core::error mqtt_client::flush_tx(netif::network_interface& nif) noexcept
+core::error mqtt_client::flush_tx() noexcept
 {
-    if (m_tx_len == 0U)
+    if (m_tx_len == 0U || m_nif == nullptr)
     {
         return core::error::ok;
     }
 
     const std::span<const uint8_t> pending(m_tx_buf.data() + m_tx_head, m_tx_len);
-    const core::result<size_t> sent = m_deps.tcp.send(nif, m_conn, pending);
+    const core::result<size_t> sent = m_deps.tcp.send(*m_nif, m_conn, pending);
     if (!sent.has_value())
     {
         if (sent.err() != core::error::would_block)
@@ -481,14 +537,12 @@ void mqtt_client::process_rx_buffer() noexcept
         }
         if (m_rx_len < total_pkt_len)
         {
-            // Wait for remaining TCP stream bytes.
             return;
         }
 
         const std::span<const uint8_t> body =
             view.subspan(fh.header_bytes, static_cast<size_t>(fh.remaining_length));
 
-        // MQTT 3.1.1 Section 3.2: First packet sent from server MUST be CONNACK.
         if (m_state == client_state::mqtt_connecting)
         {
             if (fh.type != packet_type::connack)
@@ -497,168 +551,174 @@ void mqtt_client::process_rx_buffer() noexcept
                 fail_session(core::error::malformed_packet);
                 return;
             }
-            const core::result<connack_packet> connack = parse_connack(body);
-            if (!connack.has_value())
+            const core::error err = handle_connack(body, total_pkt_len);
+            if (err != core::error::ok)
             {
-                ++m_stats.rx_malformed;
-                fail_session(connack.err());
+                fail_session(err);
                 return;
             }
-
-            ++m_stats.rx_packets;
-            m_last_connack = connack.value().return_code;
-
-            // Consume packet before invoking observer callback.
-            const size_t leftover = m_rx_len - total_pkt_len;
-            if (leftover > 0U)
-            {
-                std::memmove(m_rx_buf.data(), m_rx_buf.data() + total_pkt_len, leftover);
-            }
-            m_rx_len = leftover;
-
-            if (connack.value().return_code != connect_return_code::accepted)
-            {
-                fail_session(core::error::not_connected);
-                return;
-            }
-
-            m_state = client_state::connected;
-            m_last_tx_ms = m_deps.clock.now_ms();
-            m_ping_outstanding = false;
-            m_deps.observer.on_mqtt_connected(connack.value().session_present);
             continue;
         }
 
-        // State == connected: dispatch valid broker-to-client control packets.
-        switch (fh.type)
+        const core::error err = (fh.type == packet_type::publish) ? handle_publish(fh, body)
+                                                                  : handle_control_packet(fh, body);
+        if (err != core::error::ok)
         {
-            case packet_type::publish:
-            {
-                const core::result<publish_packet> pub = parse_publish(fh.flags, body);
-                if (!pub.has_value())
-                {
-                    ++m_stats.rx_malformed;
-                    fail_session(pub.err());
-                    return;
-                }
-                ++m_stats.rx_packets;
-                const publish_packet msg = pub.value();
-
-                // Auto-send PUBACK for QoS 1 before delivering callback.
-                if (msg.level == qos::at_least_once && m_nif != nullptr)
-                {
-                    std::array<uint8_t, 4U> ack{};
-                    const core::result<size_t> ack_len = write_puback(msg.packet_id, ack);
-                    if (ack_len.has_value())
-                    {
-                        const core::error tx_err =
-                            queue_tx(*m_nif, std::span<const uint8_t>(ack.data(), ack_len.value()));
-                        if (tx_err != core::error::ok)
-                        {
-                            ++m_stats.tx_errors;
-                        }
-                    }
-                }
-
-                // Deliver callback while msg views into m_rx_buf are valid, then compact.
-                m_deps.observer.on_mqtt_message(msg);
-                if (m_state != client_state::connected)
-                {
-                    return;
-                }
-                break;
-            }
-            case packet_type::puback:
-            {
-                const core::result<uint16_t> pid = parse_puback(body);
-                if (!pid.has_value())
-                {
-                    ++m_stats.rx_malformed;
-                    fail_session(pid.err());
-                    return;
-                }
-                ++m_stats.rx_packets;
-                m_deps.observer.on_mqtt_puback(pid.value());
-                if (m_state != client_state::connected)
-                {
-                    return;
-                }
-                break;
-            }
-            case packet_type::suback:
-            {
-                uint16_t pid = 0U;
-                uint8_t rc = 0U;
-                const core::error err = parse_suback(body, pid, rc);
-                if (err != core::error::ok)
-                {
-                    ++m_stats.rx_malformed;
-                    fail_session(err);
-                    return;
-                }
-                ++m_stats.rx_packets;
-                m_deps.observer.on_mqtt_suback(pid, rc);
-                if (m_state != client_state::connected)
-                {
-                    return;
-                }
-                break;
-            }
-            case packet_type::unsuback:
-            {
-                const core::result<uint16_t> pid = parse_unsuback(body);
-                if (!pid.has_value())
-                {
-                    ++m_stats.rx_malformed;
-                    fail_session(pid.err());
-                    return;
-                }
-                ++m_stats.rx_packets;
-                m_deps.observer.on_mqtt_unsuback(pid.value());
-                if (m_state != client_state::connected)
-                {
-                    return;
-                }
-                break;
-            }
-            case packet_type::pingresp:
-            {
-                if (fh.remaining_length != 0U)
-                {
-                    ++m_stats.rx_malformed;
-                    fail_session(core::error::malformed_packet);
-                    return;
-                }
-                ++m_stats.rx_packets;
-                ++m_stats.pings_received;
-                m_ping_outstanding = false;
-                break;
-            }
-            case packet_type::connect:
-            case packet_type::connack:
-            case packet_type::pubrec:
-            case packet_type::pubrel:
-            case packet_type::pubcomp:
-            case packet_type::subscribe:
-            case packet_type::unsubscribe:
-            case packet_type::pingreq:
-            case packet_type::disconnect:
-                ++m_stats.rx_malformed;
-                fail_session(core::error::malformed_packet);
-                return;
+            fail_session(err);
+            return;
         }
-
-        const size_t leftover = m_rx_len - total_pkt_len;
-        if (leftover > 0U)
+        if (m_state != client_state::connected)
         {
-            std::memmove(m_rx_buf.data(), m_rx_buf.data() + total_pkt_len, leftover);
+            return;
         }
-        m_rx_len = leftover;
+        consume_rx(total_pkt_len);
     }
+}
+
+core::error mqtt_client::handle_connack(const std::span<const uint8_t> body,
+                                        const size_t total_pkt_len) noexcept
+{
+    const core::result<connack_packet> connack = parse_connack(body);
+    if (!connack.has_value())
+    {
+        ++m_stats.rx_malformed;
+        return connack.err();
+    }
+
+    ++m_stats.rx_packets;
+    m_last_connack = connack.value().return_code;
+    consume_rx(total_pkt_len);
+
+    if (connack.value().return_code != connect_return_code::accepted)
+    {
+        return core::error::not_connected;
+    }
+
+    m_state = client_state::connected;
+    m_last_tx_ms = m_deps.clock.now_ms();
+    m_ping_outstanding = false;
+    m_deps.observer.on_mqtt_connected(connack.value().session_present);
+    return core::error::ok;
+}
+
+core::error mqtt_client::handle_publish(const fixed_header& fh,
+                                        const std::span<const uint8_t> body) noexcept
+{
+    const core::result<publish_packet> pub = parse_publish(fh.flags, body);
+    if (!pub.has_value())
+    {
+        ++m_stats.rx_malformed;
+        return pub.err();
+    }
+    ++m_stats.rx_packets;
+    const publish_packet msg = pub.value();
+
+    // Auto-send PUBACK for QoS 1 before delivering callback; fail session if PUBACK cannot queue.
+    if (msg.level == qos::at_least_once)
+    {
+        std::array<uint8_t, 4U> ack{};
+        const core::result<size_t> ack_len = write_puback(msg.packet_id, ack);
+        if (!ack_len.has_value())
+        {
+            return ack_len.err();
+        }
+        const core::error tx_err = queue_tx(std::span<const uint8_t>(ack.data(), ack_len.value()));
+        if (tx_err != core::error::ok)
+        {
+            return tx_err;
+        }
+    }
+
+    m_deps.observer.on_mqtt_message(msg);
+    return core::error::ok;
+}
+
+core::error mqtt_client::handle_control_packet(const fixed_header& fh,
+                                               const std::span<const uint8_t> body) noexcept
+{
+    switch (fh.type)
+    {
+        case packet_type::puback:
+        {
+            const core::result<uint16_t> pid = parse_puback(body);
+            if (!pid.has_value())
+            {
+                ++m_stats.rx_malformed;
+                return pid.err();
+            }
+            ++m_stats.rx_packets;
+            m_deps.observer.on_mqtt_puback(pid.value());
+            return core::error::ok;
+        }
+        case packet_type::suback:
+        {
+            uint16_t pid = 0U;
+            uint8_t rc = 0U;
+            const core::error err = parse_suback(body, pid, rc);
+            if (err != core::error::ok)
+            {
+                ++m_stats.rx_malformed;
+                return err;
+            }
+            ++m_stats.rx_packets;
+            m_deps.observer.on_mqtt_suback(pid, rc);
+            return core::error::ok;
+        }
+        case packet_type::unsuback:
+        {
+            const core::result<uint16_t> pid = parse_unsuback(body);
+            if (!pid.has_value())
+            {
+                ++m_stats.rx_malformed;
+                return pid.err();
+            }
+            ++m_stats.rx_packets;
+            m_deps.observer.on_mqtt_unsuback(pid.value());
+            return core::error::ok;
+        }
+        case packet_type::pingresp:
+        {
+            if (fh.remaining_length != 0U)
+            {
+                ++m_stats.rx_malformed;
+                return core::error::malformed_packet;
+            }
+            ++m_stats.rx_packets;
+            ++m_stats.pings_received;
+            m_ping_outstanding = false;
+            return core::error::ok;
+        }
+        case packet_type::connect:
+        case packet_type::connack:
+        case packet_type::publish:
+        case packet_type::pubrec:
+        case packet_type::pubrel:
+        case packet_type::pubcomp:
+        case packet_type::subscribe:
+        case packet_type::unsubscribe:
+        case packet_type::pingreq:
+        case packet_type::disconnect: ++m_stats.rx_malformed; return core::error::malformed_packet;
+    }
+    ++m_stats.rx_malformed;
+    return core::error::malformed_packet;
+}
+
+void mqtt_client::consume_rx(const size_t total_pkt_len) noexcept
+{
+    const size_t leftover = m_rx_len - total_pkt_len;
+    if (leftover > 0U)
+    {
+        std::memmove(m_rx_buf.data(), m_rx_buf.data() + total_pkt_len, leftover);
+    }
+    m_rx_len = leftover;
 }
 
 void mqtt_client::fail_session(const core::error reason) noexcept
 {
+    if (m_state == client_state::disconnected)
+    {
+        return;
+    }
     netif::network_interface* const nif = m_nif;
     const tcp::connection_handle conn = m_conn;
     reset_session();
@@ -678,10 +738,25 @@ void mqtt_client::reset_session() noexcept
     m_state = client_state::disconnected;
     m_conn = {};
     m_nif = nullptr;
+    m_tcp_close_sent = false;
     m_rx_len = 0U;
     m_tx_head = 0U;
     m_tx_len = 0U;
     m_ping_outstanding = false;
+
+    // Zero stored credentials and Will buffers so secrets do not linger in RAM.
+    m_client_id.fill('\0');
+    m_client_id_len = 0U;
+    m_username.fill('\0');
+    m_username_len = 0U;
+    m_password.fill('\0');
+    m_password_len = 0U;
+    m_will_topic.fill('\0');
+    m_will_topic_len = 0U;
+    m_will_payload.fill(0U);
+    m_will_payload_len = 0U;
+    m_will_qos = qos::at_most_once;
+    m_will_retain = false;
 }
 
 } // namespace charon::mqtt

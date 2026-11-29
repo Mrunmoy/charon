@@ -18,18 +18,83 @@ namespace
 constexpr uint16_t k_max_utf8_len = std::numeric_limits<uint16_t>::max();
 constexpr std::array<uint8_t, 6U> k_protocol_name_field = {0x00U, 0x04U, 'M', 'Q', 'T', 'T'};
 
-[[nodiscard]] bool has_valid_utf8_no_nul(const std::string_view text) noexcept
+// MQTT v3.1.1 Section 1.5.3: Well-formed UTF-8 without U+0000 or UTF-16 surrogates (D800..DFFF).
+[[nodiscard]] bool is_valid_mqtt_utf8(const std::string_view text) noexcept
 {
     if (text.size() > k_max_utf8_len)
     {
         return false;
     }
-    for (const char ch : text)
+
+    size_t i = 0U;
+    while (i < text.size())
     {
-        if (ch == '\0')
+        const uint8_t b0 = static_cast<uint8_t>(text[i]);
+        if (b0 == 0x00U)
         {
             return false;
         }
+        if (b0 <= 0x7FU)
+        {
+            ++i;
+            continue;
+        }
+        if (b0 >= 0xC2U && b0 <= 0xDFU)
+        {
+            if (i + 1U >= text.size())
+            {
+                return false;
+            }
+            const uint8_t b1 = static_cast<uint8_t>(text[i + 1U]);
+            if ((b1 & 0xC0U) != 0x80U)
+            {
+                return false;
+            }
+            i += 2U;
+            continue;
+        }
+        if (b0 >= 0xE0U && b0 <= 0xEFU)
+        {
+            if (i + 2U >= text.size())
+            {
+                return false;
+            }
+            const uint8_t b1 = static_cast<uint8_t>(text[i + 1U]);
+            const uint8_t b2 = static_cast<uint8_t>(text[i + 2U]);
+            if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U)
+            {
+                return false;
+            }
+            // Reject overlong (E0 80..9F) and UTF-16 surrogates (ED A0..BF).
+            if ((b0 == 0xE0U && b1 < 0xA0U) || (b0 == 0xEDU && b1 >= 0xA0U))
+            {
+                return false;
+            }
+            i += 3U;
+            continue;
+        }
+        if (b0 >= 0xF0U && b0 <= 0xF4U)
+        {
+            if (i + 3U >= text.size())
+            {
+                return false;
+            }
+            const uint8_t b1 = static_cast<uint8_t>(text[i + 1U]);
+            const uint8_t b2 = static_cast<uint8_t>(text[i + 2U]);
+            const uint8_t b3 = static_cast<uint8_t>(text[i + 3U]);
+            if ((b1 & 0xC0U) != 0x80U || (b2 & 0xC0U) != 0x80U || (b3 & 0xC0U) != 0x80U)
+            {
+                return false;
+            }
+            // Reject overlong (F0 80..8F) and > U+10FFFF (F4 90..BF).
+            if ((b0 == 0xF0U && b1 < 0x90U) || (b0 == 0xF4U && b1 >= 0x90U))
+            {
+                return false;
+            }
+            i += 4U;
+            continue;
+        }
+        return false;
     }
     return true;
 }
@@ -46,6 +111,44 @@ constexpr std::array<uint8_t, 6U> k_protocol_name_field = {0x00U, 0x04U, 'M', 'Q
     return false;
 }
 
+// MQTT v3.1.1 Section 4.7.1: Validate '#' and '+' placement in Topic Filters.
+[[nodiscard]] bool is_valid_topic_filter(const std::string_view filter) noexcept
+{
+    if (filter.empty() || !is_valid_mqtt_utf8(filter))
+    {
+        return false;
+    }
+    for (size_t i = 0U; i < filter.size(); ++i)
+    {
+        const char ch = filter[i];
+        if (ch == '#')
+        {
+            // '#' MUST be the last character and either alone or preceded by '/'.
+            if (i + 1U != filter.size())
+            {
+                return false;
+            }
+            if (i > 0U && filter[i - 1U] != '/')
+            {
+                return false;
+            }
+        }
+        else if (ch == '+')
+        {
+            // '+' MUST occupy an entire level.
+            if (i > 0U && filter[i - 1U] != '/')
+            {
+                return false;
+            }
+            if (i + 1U < filter.size() && filter[i + 1U] != '/')
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 [[nodiscard]] bool is_valid_qos(const qos level) noexcept
 {
     return static_cast<uint8_t>(level) <= static_cast<uint8_t>(qos::exactly_once);
@@ -54,7 +157,7 @@ constexpr std::array<uint8_t, 6U> k_protocol_name_field = {0x00U, 0x04U, 'M', 'Q
 [[nodiscard]] core::result<size_t> write_utf8_string(const std::string_view text,
                                                      const std::span<uint8_t> out) noexcept
 {
-    if (!has_valid_utf8_no_nul(text))
+    if (!is_valid_mqtt_utf8(text))
     {
         return core::error::invalid_argument;
     }
@@ -103,6 +206,8 @@ constexpr std::array<uint8_t, 6U> k_protocol_name_field = {0x00U, 0x04U, 'M', 'Q
 }
 
 } // namespace
+
+// ── fixed header & remaining length ──────────────────────────
 
 core::result<size_t> encode_remaining_length(uint32_t len, const std::span<uint8_t> out) noexcept
 {
@@ -232,6 +337,8 @@ core::result<fixed_header> parse_fixed_header(const std::span<const uint8_t> buf
     return fixed_header{type, flags, rem_len, 1U + rem_bytes.value()};
 }
 
+// ── connect / connack ────────────────────────────────────────
+
 core::result<size_t> write_connect(const connect_options& opts,
                                    const std::span<uint8_t> out) noexcept
 {
@@ -249,8 +356,8 @@ core::result<size_t> write_connect(const connect_options& opts,
     {
         return core::error::invalid_argument;
     }
-    if (!has_valid_utf8_no_nul(opts.client_id) || !has_valid_utf8_no_nul(opts.username) ||
-        !has_valid_utf8_no_nul(opts.password) || !has_valid_utf8_no_nul(opts.will_topic))
+    if (!is_valid_mqtt_utf8(opts.client_id) || !is_valid_mqtt_utf8(opts.username) ||
+        !is_valid_mqtt_utf8(opts.password) || !is_valid_mqtt_utf8(opts.will_topic))
     {
         return core::error::invalid_argument;
     }
@@ -404,9 +511,11 @@ core::result<connack_packet> parse_connack(const std::span<const uint8_t> body) 
     return connack_packet{session_present, rc};
 }
 
+// ── publish / puback ─────────────────────────────────────────
+
 core::result<size_t> write_publish(const publish_packet& pkt, const std::span<uint8_t> out) noexcept
 {
-    if (pkt.topic.empty() || !has_valid_utf8_no_nul(pkt.topic) || has_topic_wildcard(pkt.topic))
+    if (pkt.topic.empty() || !is_valid_mqtt_utf8(pkt.topic) || has_topic_wildcard(pkt.topic))
     {
         return core::error::invalid_argument;
     }
@@ -500,7 +609,7 @@ core::result<publish_packet> parse_publish(const uint8_t fixed_flags,
     }
 
     const std::string_view topic(reinterpret_cast<const char*>(body.data() + 2U), topic_len);
-    if (!has_valid_utf8_no_nul(topic) || has_topic_wildcard(topic))
+    if (!is_valid_mqtt_utf8(topic) || has_topic_wildcard(topic))
     {
         return core::error::malformed_packet;
     }
@@ -554,11 +663,12 @@ core::result<uint16_t> parse_puback(const std::span<const uint8_t> body) noexcep
     return packet_id;
 }
 
+// ── subscribe / unsubscribe ──────────────────────────────────
+
 core::result<size_t> write_subscribe(const uint16_t packet_id, const std::string_view topic_filter,
                                      const qos max_qos, const std::span<uint8_t> out) noexcept
 {
-    if (packet_id == 0U || topic_filter.empty() || !has_valid_utf8_no_nul(topic_filter) ||
-        !is_valid_qos(max_qos))
+    if (packet_id == 0U || !is_valid_topic_filter(topic_filter) || !is_valid_qos(max_qos))
     {
         return core::error::invalid_argument;
     }
@@ -627,7 +737,7 @@ core::result<size_t> write_unsubscribe(const uint16_t packet_id,
                                        const std::string_view topic_filter,
                                        const std::span<uint8_t> out) noexcept
 {
-    if (packet_id == 0U || topic_filter.empty() || !has_valid_utf8_no_nul(topic_filter))
+    if (packet_id == 0U || !is_valid_topic_filter(topic_filter))
     {
         return core::error::invalid_argument;
     }
@@ -677,6 +787,8 @@ core::result<uint16_t> parse_unsuback(const std::span<const uint8_t> body) noexc
     }
     return packet_id;
 }
+
+// ── ping / disconnect ────────────────────────────────────────
 
 core::result<size_t> write_pingreq(const std::span<uint8_t> out) noexcept
 {
