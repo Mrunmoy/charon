@@ -47,6 +47,7 @@
                 "CHARON_BUILD_EXAMPLES": "OFF",
                 "CHARON_BUILD_BENCHMARKS": "OFF",
                 "CHARON_BUILD_NETLAB": "ON",
+                "CHARON_ENABLE_LINUX_ADAPTER": "ON",
                 "CHARON_NETLAB_ENABLE_LWIP": "ON",
                 "CHARON_ENABLE_MBEDTLS": "ON",
                 "CHARON_ENABLE_WOLFSSL": "ON"

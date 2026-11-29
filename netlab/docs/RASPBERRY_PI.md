@@ -1,6 +1,6 @@
-# Charon NetLab on Raspberry Pi (ARM Linux)
+# Charon NetLab on Raspberry Pi (ARM64 Linux)
 
-Charon NetLab runs natively on 64-bit Raspberry Pi OS / Ubuntu Server (`aarch64`) and 32-bit ARM Linux (`armv7l`), enabling dedicated low-power 24/7 continuous soak testing on real ARM hardware without touching physical Ethernet or Wi-Fi interfaces.
+Charon NetLab runs natively on 64-bit Raspberry Pi OS / Ubuntu Server (`aarch64`), enabling dedicated low-power 24/7 continuous soak testing on real ARM64 hardware without touching physical Ethernet or Wi-Fi interfaces.
 
 ## 1. Kernel & Package Prerequisites
 
@@ -42,8 +42,9 @@ cmake -S . -B build/rpi-arm64 -G Ninja \
   -DCHARON_BUILD_EXAMPLES=OFF \
   -DCHARON_BUILD_BENCHMARKS=OFF \
   -DCHARON_BUILD_NETLAB=ON \
-  -DCHARON_ENABLE_LINUX_ADAPTER=ON
-cmake --build build/rpi-arm64 --target charon_device -j
+  -DCHARON_ENABLE_LINUX_ADAPTER=ON \
+  -DCHARON_NETLAB_ENABLE_LWIP=ON
+cmake --build build/rpi-arm64 --target charon_device lwip_device -j
 ```
 
 ## 4. Device Population Sizing Guide

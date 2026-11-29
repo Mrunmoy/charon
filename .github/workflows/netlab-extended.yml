@@ -8,6 +8,13 @@
 
 name: NetLab Extended (Scale, Compare & Soak)
 
+permissions:
+  contents: read
+
+concurrency:
+  group: netlab-extended
+  cancel-in-progress: false
+
 on:
   schedule:
     - cron: "0 2 * * *"
@@ -22,7 +29,7 @@ on:
         required: false
         default: "20"
       soak_duration:
-        description: "Soak duration (e.g. 60s, 10m, 1h)"
+        description: "Soak duration (e.g. 60s, 10m, 1h; max 60m; '0' rejected)"
         required: false
         default: "60s"
 
@@ -30,47 +37,85 @@ jobs:
   netlab-extended:
     runs-on: [self-hosted, linux]
     timeout-minutes: 90
+    env:
+      SCALE_DEVICES: ${{ inputs.scale_devices || '100' }}
+      SOAK_DEVICES: ${{ inputs.soak_devices || '20' }}
+      SOAK_DURATION: ${{ inputs.soak_duration || '60s' }}
+      ARTIFACTS_DIR: build/netlab-extended-artifacts
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Build NetLab Release (charon_device + lwip_device + Dual TLS)
-        run: |
-          cmake --preset netlab-release
-          cmake --build --preset netlab-release --target charon_device lwip_device -j
-          python3 tools/check_no_alloc.py \
-            build/netlab-release/src/tls/libcharon_tls_mbedtls.a \
-            build/netlab-release/src/tls/libcharon_tls_wolfssl.a
-
-      - name: Run NetLab M1, M2, M3, M5 Scale, M6 Compare & M7 Soak
-        env:
-          SCALE_DEVICES: ${{ inputs.scale_devices || '100' }}
-          SOAK_DEVICES: ${{ inputs.soak_devices || '20' }}
-          SOAK_DURATION: ${{ inputs.soak_duration || '60s' }}
+      - name: Validate inputs and runner isolation prerequisites
         run: |
           if [ ! -r /dev/net/tun ] || [ ! -w /dev/net/tun ] || ! unshare -Unr true 2>/dev/null; then
             echo "::error::NetLab extended workflow requires /dev/net/tun and rootless unshare -Unr."
             exit 1
           fi
-          mkdir -p build/netlab-extended-artifacts
+          python3 - <<'PY'
+          import os, re, sys
+          for var in ("SCALE_DEVICES", "SOAK_DEVICES"):
+              raw = os.environ[var]
+              if not raw.isdigit() or not (1 <= int(raw) <= 1023):
+                  print(f"ERROR: {var}={raw!r} must be an integer in 1..1023", file=sys.stderr)
+                  sys.exit(1)
+          dur = os.environ["SOAK_DURATION"].strip().lower()
+          m = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*(s|m|h)?", dur)
+          if not m or dur == "0":
+              print(f"ERROR: SOAK_DURATION={dur!r} must be finite and non-zero (e.g. 60s, 10m, 1h)", file=sys.stderr)
+              sys.exit(1)
+          mult = {"s": 1.0, "m": 60.0, "h": 3600.0}[m.group(2) or "s"]
+          sec = float(m.group(1)) * mult
+          if sec <= 0.0 or sec > 3600.0:
+              print(f"ERROR: SOAK_DURATION={dur!r} ({sec}s) exceeds 3600s job cap", file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Build NetLab Release (charon_device + lwip_device + Dual TLS) and verify no-alloc
+        id: build
+        run: |
+          cmake --preset netlab-release
+          cmake --build --preset netlab-release --target charon_device lwip_device charon_verify_no_alloc -j
+          python3 tools/check_no_alloc.py \
+            build/netlab-release/src/tls/libcharon_tls_mbedtls.a \
+            build/netlab-release/src/tls/libcharon_tls_wolfssl.a
+          rm -rf "${ARTIFACTS_DIR}"
+          mkdir -p "${ARTIFACTS_DIR}"
+
+      - name: Run NetLab M1, M2, M3 & M5 Scale
+        run: |
           python3 netlab/run.py --suite all \
             --devices "${SCALE_DEVICES}" \
             --device-bin build/netlab-release/netlab/charon_device \
-            --artifacts-dir build/netlab-extended-artifacts
+            --artifacts-dir "${ARTIFACTS_DIR}"
+
+      - name: Run NetLab M6 Charon vs lwIP 2.2.0 Comparison
+        if: steps.build.outcome == 'success' && (success() || failure())
+        run: |
           python3 netlab/run.py --suite compare \
             --device-bin build/netlab-release/netlab/charon_device \
             --lwip-bin build/netlab-release/netlab/lwip_device \
-            --artifacts-dir build/netlab-extended-artifacts
+            --artifacts-dir "${ARTIFACTS_DIR}"
+
+      - name: Run NetLab M7 Continuous Soak & Watchdog
+        if: steps.build.outcome == 'success' && (success() || failure())
+        run: |
           python3 netlab/run.py --suite soak \
             --devices "${SOAK_DEVICES}" \
             --duration "${SOAK_DURATION}" \
             --device-bin build/netlab-release/netlab/charon_device \
-            --artifacts-dir build/netlab-extended-artifacts
+            --artifacts-dir "${ARTIFACTS_DIR}"
+
+      - name: Regenerate Consolidated NetLab HTML & JSON Report
+        if: steps.build.outcome == 'success' && always()
+        run: |
+          rm -f "${ARTIFACTS_DIR}/summary.json"
+          python3 netlab/report/generate_report.py --artifacts-dir "${ARTIFACTS_DIR}"
 
       - name: Upload NetLab HTML & JSON reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: charon-netlab-extended-reports
-          path: build/netlab-extended-artifacts/
+          path: ${{ env.ARTIFACTS_DIR }}/
           retention-days: 14

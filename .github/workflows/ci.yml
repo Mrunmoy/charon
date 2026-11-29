@@ -123,3 +123,19 @@ jobs:
               -DCMAKE_BUILD_TYPE=MinSizeRel \
               -DCHARON_BUILD_EXAMPLES=OFF
           fi
+
+      - name: Cross-compile NetLab charon_device for ARM64 Linux (when toolchain available)
+        run: |
+          if command -v aarch64-linux-gnu-g++ >/dev/null 2>&1; then
+            cmake -S . -B build/rpi-arm64 -G Ninja \
+              -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/aarch64-linux-gnu.cmake \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCHARON_BUILD_TESTS=OFF \
+              -DCHARON_BUILD_EXAMPLES=OFF \
+              -DCHARON_BUILD_BENCHMARKS=OFF \
+              -DCHARON_BUILD_NETLAB=ON \
+              -DCHARON_ENABLE_LINUX_ADAPTER=ON
+            cmake --build build/rpi-arm64 --target charon_device -j
+          else
+            echo "::warning::aarch64-linux-gnu-g++ not installed on this runner; skipping ARM64 Linux NetLab cross-compile check."
+          fi
