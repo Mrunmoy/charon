@@ -137,6 +137,18 @@ struct tcp_stats
     uint32_t entropy_failures{0};  ///< Entropy failures falling back to 4-tuple hash mixing.
 };
 
+#ifndef CHARON_TCP_TX_BUFFER_SIZE
+#define CHARON_TCP_TX_BUFFER_SIZE 8192U
+#endif
+
+#ifndef CHARON_TCP_RX_WINDOW_SIZE
+#define CHARON_TCP_RX_WINDOW_SIZE 8192U
+#endif
+
+#ifndef CHARON_TCP_OOO_SLOTS
+#define CHARON_TCP_OOO_SLOTS 4U
+#endif
+
 /// @brief Zero-allocation RFC 9293 / RFC 5961 TCP connection engine with fixed-capacity TCB pool.
 class tcp_layer final : public ipv4::protocol_handler
 {
@@ -146,10 +158,16 @@ public:
     static constexpr size_t k_max_connections = 8U;
 
     /// @brief Per-connection static TX ring buffer capacity in bytes.
-    static constexpr size_t k_tx_buffer_size = 4096U;
+    static constexpr size_t k_tx_buffer_size = CHARON_TCP_TX_BUFFER_SIZE;
+    static_assert(k_tx_buffer_size >= 1024U, "TCP TX buffer must hold at least 1024 bytes");
 
     /// @brief Advertised receive window per connection in bytes.
-    static constexpr uint16_t k_rx_window_size = 4096U;
+    static constexpr uint16_t k_rx_window_size = static_cast<uint16_t>(CHARON_TCP_RX_WINDOW_SIZE);
+    static_assert(CHARON_TCP_RX_WINDOW_SIZE >= 1024U && CHARON_TCP_RX_WINDOW_SIZE <= 65535U,
+                  "TCP RX window must be in [1024, 65535]");
+
+    /// @brief Per-connection out-of-order receive reassembly slot count (0 disables OOO buffering).
+    static constexpr size_t k_ooo_slots = CHARON_TCP_OOO_SLOTS;
 
     // ── construction ─────────────────────────────────────────
 
@@ -292,6 +310,16 @@ private:
         core::timestamp_ms rtt_sent_ms{0};
         bool seg_retransmitted{false};
         core::timestamp_ms time_wait_deadline_ms{0};
+
+        // Zero-allocation out-of-order receive reassembly slots (borrows inbound packet leases).
+        struct ooo_slot
+        {
+            bool occupied{false};
+            bool has_fin{false};
+            uint32_t seq{0};
+            core::packet_lease payload{};
+        };
+        std::array<ooo_slot, k_ooo_slots> ooo{};
     };
 
     // ── helpers ──────────────────────────────────────────────
@@ -325,6 +353,11 @@ private:
                                        core::timestamp_ms now_ms) noexcept;
     [[nodiscard]] core::error retransmit_oldest(netif::network_interface& nif, tcb& conn,
                                                 core::timestamp_ms now_ms) noexcept;
+    void store_ooo_segment(netif::network_interface& nif, tcb& conn, uint32_t seq, bool has_fin,
+                           core::packet_lease payload) noexcept;
+    [[nodiscard]] bool drain_ooo_segments(tcb& conn, connection_handle handle, bool& send_ack,
+                                          bool& ooo_fin) noexcept;
+    void clear_ooo_segments(tcb& conn) noexcept;
     void advance_tx_ring(tcb& conn, size_t acked_data) noexcept;
     void reset_tcb(tcb& conn) noexcept;
 

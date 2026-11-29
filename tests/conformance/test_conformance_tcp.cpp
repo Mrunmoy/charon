@@ -305,17 +305,30 @@ TEST(conformance_tcp, rfc9293_out_of_order_dup_ack_and_duplicate_suppression)
     ASSERT_TRUE(dup_ack.has_value());
     EXPECT_EQ(dup_ack.value().ack_num, k_peer_isn + 1U);
 
-    // 2. Deliver missing segment 1 -> delivers bytes 0..7 and ACKs 1009.
+    // 2. Deliver missing segment 1 -> delivers seg1 + buffered seg2 contiguously (16 B) and ACKs
+    //    1017 (or delivers seg1 and ACKs 1009 when OOO buffering is disabled at compile time).
     ASSERT_EQ(f.inject_tcp(51000U, 8080U, k_peer_isn + 1U, syn_ack.value().seq_num + 1U,
                            charon::tcp::k_flag_ack, 4096U, seg1),
               charon::core::error::ok);
-    ASSERT_EQ(sink.received.size(), 8U);
-    ASSERT_EQ(f.drv.tx_pending(), 1U);
-    const charon::core::result<charon::tcp::header> ack1 = f.pop_tx_tcp_header();
-    ASSERT_TRUE(ack1.has_value());
-    EXPECT_EQ(ack1.value().ack_num, k_peer_isn + 9U);
+    if constexpr (charon::tcp::tcp_layer::k_ooo_slots > 0U)
+    {
+        ASSERT_EQ(sink.received.size(), 16U);
+        ASSERT_EQ(f.drv.tx_pending(), 1U);
+        const charon::core::result<charon::tcp::header> ack1 = f.pop_tx_tcp_header();
+        ASSERT_TRUE(ack1.has_value());
+        EXPECT_EQ(ack1.value().ack_num, k_peer_isn + 17U);
+    }
+    else
+    {
+        ASSERT_EQ(sink.received.size(), 8U);
+        ASSERT_EQ(f.drv.tx_pending(), 1U);
+        const charon::core::result<charon::tcp::header> ack1 = f.pop_tx_tcp_header();
+        ASSERT_TRUE(ack1.has_value());
+        EXPECT_EQ(ack1.value().ack_num, k_peer_isn + 9U);
+    }
 
-    // 3. Deliver retransmitted segment 2 -> delivers bytes 8..15 contiguously and ACKs 1017.
+    // 3. Re-inject segment 2 -> either suppressed as duplicate (OOO enabled) or delivered (OOO=0),
+    //    leaving 16 contiguous bytes and cumulative ACK 1017 in both cases.
     ASSERT_EQ(f.inject_tcp(51000U, 8080U, k_peer_isn + 9U, syn_ack.value().seq_num + 1U,
                            charon::tcp::k_flag_ack, 4096U, seg2),
               charon::core::error::ok);

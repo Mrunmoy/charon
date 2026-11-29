@@ -358,12 +358,14 @@ class tcp_echo_workload final : public charon::tcp::tcp_observer
 {
 public:
     static constexpr size_t k_max_conns = 8U;
-    static constexpr size_t k_pending_cap = 16384U;
-    static_assert(k_pending_cap >= 2U * charon::tcp::tcp_layer::k_rx_window_size,
-                  "k_pending_cap must exceed twice the TCP receive window");
+    static constexpr size_t k_pending_cap = 3U * charon::tcp::tcp_layer::k_rx_window_size;
+    static_assert(k_pending_cap >= 3U * charon::tcp::tcp_layer::k_rx_window_size,
+                  "k_pending_cap must provide at least 3x TCP receive window for hysteresis");
     static constexpr size_t k_pause_threshold =
         k_pending_cap - charon::tcp::tcp_layer::k_rx_window_size;
-    static constexpr size_t k_resume_threshold = k_pending_cap / 2U;
+    static constexpr size_t k_resume_threshold = charon::tcp::tcp_layer::k_rx_window_size;
+    static_assert(k_pause_threshold > k_resume_threshold,
+                  "Pause threshold must strictly exceed resume threshold");
 
     tcp_echo_workload(charon::tcp::tcp_layer& tcp, charon::netif::network_interface& nif) noexcept
         : m_tcp(tcp)
@@ -444,11 +446,22 @@ public:
             {
                 overflow_drops += (rem - to_buf);
             }
-            for (size_t i = 0U; i < to_buf; ++i)
+            if (to_buf > 0U)
             {
-                s->buf[(s->head + s->len) % k_pending_cap] = data[off + i];
-                ++s->len;
+                const size_t tail = (s->head + s->len) % k_pending_cap;
+                const size_t first = std::min(to_buf, k_pending_cap - tail);
+                std::memcpy(s->buf.data() + tail, data.data() + off, first);
+                if (to_buf > first)
+                {
+                    std::memcpy(s->buf.data(), data.data() + off + first, to_buf - first);
+                }
+                s->len += to_buf;
             }
+        }
+
+        if (s->len > 0U)
+        {
+            flush_slot(*s);
         }
 
         if (!s->rx_paused && s->len >= k_pause_threshold)
