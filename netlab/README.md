@@ -27,6 +27,10 @@ python3 netlab/run.py --suite soak --devices 10 --duration 30s --device-bin buil
 python3 netlab/run.py --docker-build --suite all --artifacts-dir build/netlab-docker-artifacts
 ```
 
+## Raspberry Pi (ARM Linux) & Extended Nightly CI
+- See [`docs/RASPBERRY_PI.md`](docs/RASPBERRY_PI.md) for native ARM64 build presets (`cmake --preset netlab-release`), device-population sizing on Raspberry Pi 4/5, and dedicated 24-hour soak instructions.
+- Extended scale/compare/soak runs are automated nightly and on demand via [`.github/workflows/netlab-extended.yml`](../.github/workflows/netlab-extended.yml), uploading standalone `netlab_report.html` and `netlab_consolidated.json` artifacts.
+
 ## Applicable RFC References
 - [RFC 826](https://www.rfc-editor.org/rfc/rfc826.txt) (ARP) & IEEE 802.1Q (VLAN)
 - [RFC 791](https://www.rfc-editor.org/rfc/rfc791.txt) & [RFC 815](https://www.rfc-editor.org/rfc/rfc815.txt) (IPv4 & Fragment Reassembly)
