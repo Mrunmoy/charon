@@ -34,6 +34,18 @@ inline constexpr size_t k_tx_headroom = eth::k_header_size + ipv4::k_min_header_
            dst.is_directed_broadcast(cfg.address, cfg.netmask);
 }
 
+[[nodiscard]] ipv4::tx_params make_icmp_tx_params(const netif::network_interface& nif,
+                                                  const netif::ipv4_address dst,
+                                                  const size_t icmp_message_len) noexcept
+{
+    ipv4::tx_params params{dst, ipv4::protocol::icmp};
+    if (icmp_message_len + ipv4::k_min_header_size > nif.mtu())
+    {
+        params.dont_fragment = false;
+    }
+    return params;
+}
+
 } // namespace
 
 // ── construction ─────────────────────────────────────────────
@@ -129,7 +141,7 @@ core::error icmp_layer::on_ipv4_payload(netif::network_interface& nif, const ipv
             const uint16_t csum = core::checksum_adjust(hdr.checksum, k_old_word, k_new_word);
             icmp_buf[2] = static_cast<uint8_t>((csum >> 8U) & 0xFFU);
             icmp_buf[3] = static_cast<uint8_t>(csum & 0xFFU);
-            const ipv4::tx_params ip_tx{ip_hdr.src, ipv4::protocol::icmp};
+            const ipv4::tx_params ip_tx = make_icmp_tx_params(nif, ip_hdr.src, icmp_buf.size());
             tx_err = m_ipv4.transmit(nif, ip_tx, std::move(payload));
             if (tx_err != core::error::ok)
             {
@@ -221,7 +233,7 @@ core::error icmp_layer::transmit_echo(netif::network_interface& nif, const netif
         return write_err;
     }
 
-    const ipv4::tx_params ip_tx{dst, ipv4::protocol::icmp};
+    const ipv4::tx_params ip_tx = make_icmp_tx_params(nif, dst, k_header_size + echo_data.size());
     const core::error tx_err = m_ipv4.transmit(nif, ip_tx, std::move(lease.value()));
     if (tx_err != core::error::ok)
     {

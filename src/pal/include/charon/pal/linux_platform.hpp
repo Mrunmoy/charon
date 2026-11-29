@@ -66,6 +66,12 @@ public:
     /// @brief Return true if the TAP device is currently open.
     [[nodiscard]] bool is_open() const noexcept;
 
+    /// @brief Return the underlying TAP file descriptor (-1 when closed) for @c poll(2).
+    [[nodiscard]] int fd() const noexcept
+    {
+        return m_fd;
+    }
+
     // ── frame_driver interface ───────────────────────────────
 
     [[nodiscard]] core::error send_frame(std::span<const uint8_t> frame) noexcept override;

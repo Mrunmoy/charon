@@ -384,8 +384,10 @@ TEST(ipv4_reassembly, overlap_duplicate_hole_limit_malformed_and_oversize_reject
     EXPECT_EQ(n.reasm.stats().fragments_dropped_malformed, 1U);
 
     // 8. Oversize fragment extending past k_max_datagram_size -> invalid_length.
+    const uint16_t oversize_off =
+        static_cast<uint16_t>(charon::ipv4::fragment_reassembler::k_max_datagram_size);
     EXPECT_EQ(inject_frame(n, build_fragment_frame(k_mac_a, k_mac_b, peer_ip, local_ip, 0x5555U,
-                                                   1496U, false, b1)),
+                                                   oversize_off, false, b1)),
               charon::core::error::invalid_length);
     EXPECT_EQ(n.reasm.stats().fragments_dropped_oversize, 1U);
 }
