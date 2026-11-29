@@ -6,6 +6,7 @@
 #include "charon/dns/packet.hpp"
 
 #include <algorithm>
+#include <array>
 
 namespace charon::mdns
 {
@@ -38,6 +39,15 @@ namespace
         }
     }
     return true;
+}
+
+[[nodiscard]] bool is_on_link(const netif::ipv4_address src, const netif::ipv4_config& cfg) noexcept
+{
+    if (cfg.netmask.value == 0U)
+    {
+        return true;
+    }
+    return (src.value & cfg.netmask.value) == (cfg.address.value & cfg.netmask.value);
 }
 
 } // namespace
@@ -97,10 +107,15 @@ core::error mdns_responder::start(netif::network_interface& nif,
         return probe.err();
     }
 
+    bool joined_here = false;
     if (m_deps.igmp != nullptr)
     {
         const core::error join_err = m_deps.igmp->join_group(nif, k_mdns_group);
-        if (join_err != core::error::ok && join_err != core::error::already_exists)
+        if (join_err == core::error::ok)
+        {
+            joined_here = true;
+        }
+        else if (join_err != core::error::already_exists)
         {
             return join_err;
         }
@@ -110,10 +125,13 @@ core::error mdns_responder::start(netif::network_interface& nif,
         m_deps.udp.bind({k_mdns_port, netif::ipv4_address::any(), *this});
     if (!bound.has_value())
     {
-        if (m_deps.igmp != nullptr)
+        if (joined_here && m_deps.igmp != nullptr)
         {
             const core::error leave_err = m_deps.igmp->leave_group(nif, k_mdns_group);
-            (void)leave_err;
+            if (leave_err != core::error::ok)
+            {
+                ++m_stats.tx_errors;
+            }
         }
         return bound.err();
     }
@@ -121,6 +139,7 @@ core::error mdns_responder::start(netif::network_interface& nif,
     std::copy(hostname_local.begin(), hostname_local.end(), m_hostname.begin());
     m_hostname_len = hostname_local.size();
     m_nif = &nif;
+    m_igmp_joined = joined_here;
     m_active = true;
     return core::error::ok;
 }
@@ -141,7 +160,7 @@ core::error mdns_responder::stop() noexcept
         first_err = unbind_err;
     }
 
-    if (m_deps.igmp != nullptr)
+    if (m_igmp_joined && m_deps.igmp != nullptr)
     {
         const core::error leave_err = m_deps.igmp->leave_group(*m_nif, k_mdns_group);
         if (first_err == core::error::ok && leave_err != core::error::ok &&
@@ -152,6 +171,7 @@ core::error mdns_responder::stop() noexcept
     }
 
     m_active = false;
+    m_igmp_joined = false;
     m_nif = nullptr;
     m_hostname.fill('\0');
     m_hostname_len = 0U;
@@ -256,6 +276,11 @@ void mdns_responder::on_udp_datagram(const udp::datagram_info& info,
 
     if (hdr.value().is_response)
     {
+        // RFC 6762 Section 6 & 11: Silently ignore responses not from UDP port 5353 or off-link.
+        if (info.src_port != k_mdns_port || !is_on_link(info.src_ip, m_nif->ipv4()))
+        {
+            return;
+        }
         handle_response(hdr.value(), payload);
     }
     else
@@ -270,11 +295,10 @@ core::error mdns_responder::send_records(const uint32_t host_ttl_s,
                                          const uint32_t service_ttl_s) noexcept
 {
     const netif::ipv4_address local_ip = m_nif->ipv4().address;
-    size_t offset = dns::k_header_size;
+    rr_writer writer{m_tx_buf, dns::k_header_size};
     uint16_t ancount = 0U;
 
-    const core::error a_err =
-        append_a_record(hostname(), local_ip, host_ttl_s, true, m_tx_buf, offset);
+    const core::error a_err = append_a_record({hostname(), host_ttl_s, true}, local_ip, writer);
     if (a_err != core::error::ok)
     {
         return a_err;
@@ -288,26 +312,26 @@ core::error mdns_responder::send_records(const uint32_t host_ttl_s,
             continue;
         }
         const core::error ptr_err =
-            append_ptr_record(svc.type_view(), svc.fqdn_view(), service_ttl_s, m_tx_buf, offset);
+            append_ptr_record({svc.type_view(), service_ttl_s, false}, svc.fqdn_view(), writer);
         if (ptr_err != core::error::ok)
         {
-            break;
+            return ptr_err;
         }
         ++ancount;
 
-        const core::error srv_err = append_srv_record(svc.fqdn_view(), 0U, 0U, svc.port, hostname(),
-                                                      host_ttl_s, true, m_tx_buf, offset);
+        const core::error srv_err = append_srv_record({svc.fqdn_view(), host_ttl_s, true},
+                                                      {0U, 0U, svc.port, hostname()}, writer);
         if (srv_err != core::error::ok)
         {
-            break;
+            return srv_err;
         }
         ++ancount;
 
-        const core::error txt_err = append_txt_record(svc.fqdn_view(), svc.txt_view(),
-                                                      service_ttl_s, true, m_tx_buf, offset);
+        const core::error txt_err =
+            append_txt_record({svc.fqdn_view(), service_ttl_s, true}, svc.txt_view(), writer);
         if (txt_err != core::error::ok)
         {
-            break;
+            return txt_err;
         }
         ++ancount;
     }
@@ -319,8 +343,8 @@ core::error mdns_responder::send_records(const uint32_t host_ttl_s,
         return hdr_err;
     }
 
-    const core::error tx_err = send_udp_packet(k_mdns_group, k_mdns_port,
-                                               std::span<const uint8_t>(m_tx_buf.data(), offset));
+    const core::error tx_err = send_udp_packet(
+        k_mdns_group, k_mdns_port, std::span<const uint8_t>(m_tx_buf.data(), writer.offset));
     if (tx_err == core::error::ok)
     {
         ++m_stats.tx_responses;
@@ -334,93 +358,219 @@ void mdns_responder::handle_query(const udp::datagram_info& info, const message_
     ++m_stats.rx_queries;
 
     const netif::ipv4_address local_ip = m_nif->ipv4().address;
+    const bool legacy_unicast = (info.src_port != k_mdns_port);
+    const bool cache_flush = !legacy_unicast;
+    const uint32_t host_ttl = legacy_unicast ? k_legacy_unicast_max_ttl_s : k_default_host_ttl_s;
+    const uint32_t service_ttl =
+        legacy_unicast ? k_legacy_unicast_max_ttl_s : k_default_service_ttl_s;
+
+    bool want_unicast = legacy_unicast;
+    bool answer_a = false;
+    std::array<bool, k_max_services> answer_ptr{};
+    std::array<bool, k_max_services> answer_srv{};
+    std::array<bool, k_max_services> answer_txt{};
+    std::array<bool, k_max_services> add_srv_txt{};
+    bool add_a = false;
+
+    rr_writer writer{m_tx_buf, dns::k_header_size};
+    uint16_t qdcount = 0U;
     size_t rx_off = dns::k_header_size;
-    size_t tx_off = dns::k_header_size;
-    uint16_t ancount = 0U;
-    bool want_unicast = (info.src_port != k_mdns_port);
+    bool truncated = false;
 
     for (uint16_t q_idx = 0U; q_idx < hdr.qdcount; ++q_idx)
     {
-        question q{};
-        const core::error q_err = parse_question(payload, rx_off, q);
+        const core::error q_err = parse_question(payload, rx_off, m_rx_question);
         if (q_err != core::error::ok)
         {
             ++m_stats.rx_malformed;
             return;
         }
-        if (q.qclass != k_class_in && q.qclass != static_cast<uint16_t>(rr_type::any))
+        if (m_rx_question.truncated)
         {
             continue;
         }
-        if (q.unicast_response)
+        if (m_rx_question.qclass != k_class_in && m_rx_question.qclass != k_class_any)
+        {
+            continue;
+        }
+        if (m_rx_question.unicast_response)
         {
             want_unicast = true;
         }
 
-        const bool want_a = (q.qtype == static_cast<uint16_t>(rr_type::a) ||
-                             q.qtype == static_cast<uint16_t>(rr_type::any));
-        const bool want_ptr = (q.qtype == static_cast<uint16_t>(rr_type::ptr) ||
-                               q.qtype == static_cast<uint16_t>(rr_type::any));
-        const bool want_srv = (q.qtype == static_cast<uint16_t>(rr_type::srv) ||
-                               q.qtype == static_cast<uint16_t>(rr_type::any));
-        const bool want_txt = (q.qtype == static_cast<uint16_t>(rr_type::txt) ||
-                               q.qtype == static_cast<uint16_t>(rr_type::any));
-
-        if (want_a && dns::names_equal_ci(q.qname(), hostname()))
+        // RFC 6762 Section 6.7: Legacy unicast replies MUST repeat the Question section.
+        if (legacy_unicast && !truncated)
         {
-            if (append_a_record(hostname(), local_ip, k_default_host_ttl_s, true, m_tx_buf,
-                                tx_off) == core::error::ok)
+            if (append_question(m_rx_question.qname(), m_rx_question.qtype, m_rx_question.qclass,
+                                writer) == core::error::ok)
             {
-                ++ancount;
+                ++qdcount;
+            }
+            else
+            {
+                truncated = true;
             }
         }
 
-        for (const stored_service& svc : m_services)
+        const bool want_a = (m_rx_question.qtype == static_cast<uint16_t>(rr_type::a) ||
+                             m_rx_question.qtype == static_cast<uint16_t>(rr_type::any));
+        const bool want_ptr = (m_rx_question.qtype == static_cast<uint16_t>(rr_type::ptr) ||
+                               m_rx_question.qtype == static_cast<uint16_t>(rr_type::any));
+        const bool want_srv = (m_rx_question.qtype == static_cast<uint16_t>(rr_type::srv) ||
+                               m_rx_question.qtype == static_cast<uint16_t>(rr_type::any));
+        const bool want_txt = (m_rx_question.qtype == static_cast<uint16_t>(rr_type::txt) ||
+                               m_rx_question.qtype == static_cast<uint16_t>(rr_type::any));
+
+        if (want_a && dns::names_equal_ci(m_rx_question.qname(), hostname()))
         {
+            answer_a = true;
+        }
+
+        for (size_t i = 0U; i < k_max_services; ++i)
+        {
+            const stored_service& svc = m_services[i];
             if (!svc.used)
             {
                 continue;
             }
-            if (want_ptr && dns::names_equal_ci(q.qname(), svc.type_view()))
+            if (want_ptr && dns::names_equal_ci(m_rx_question.qname(), svc.type_view()))
             {
-                if (append_ptr_record(svc.type_view(), svc.fqdn_view(), k_default_service_ttl_s,
-                                      m_tx_buf, tx_off) == core::error::ok)
-                {
-                    ++ancount;
-                }
-                if (append_srv_record(svc.fqdn_view(), 0U, 0U, svc.port, hostname(),
-                                      k_default_host_ttl_s, true, m_tx_buf,
-                                      tx_off) == core::error::ok)
-                {
-                    ++ancount;
-                }
-                if (append_txt_record(svc.fqdn_view(), svc.txt_view(), k_default_service_ttl_s,
-                                      true, m_tx_buf, tx_off) == core::error::ok)
-                {
-                    ++ancount;
-                }
-                if (append_a_record(hostname(), local_ip, k_default_host_ttl_s, true, m_tx_buf,
-                                    tx_off) == core::error::ok)
-                {
-                    ++ancount;
-                }
+                answer_ptr[i] = true;
+                add_srv_txt[i] = true;
+                add_a = true;
             }
-            else if (dns::names_equal_ci(q.qname(), svc.fqdn_view()))
+            else if (dns::names_equal_ci(m_rx_question.qname(), svc.fqdn_view()))
             {
-                if (want_srv && append_srv_record(svc.fqdn_view(), 0U, 0U, svc.port, hostname(),
-                                                  k_default_host_ttl_s, true, m_tx_buf,
-                                                  tx_off) == core::error::ok)
+                if (want_srv)
                 {
-                    ++ancount;
+                    answer_srv[i] = true;
+                    add_a = true;
                 }
-                if (want_txt &&
-                    append_txt_record(svc.fqdn_view(), svc.txt_view(), k_default_service_ttl_s,
-                                      true, m_tx_buf, tx_off) == core::error::ok)
+                if (want_txt)
                 {
-                    ++ancount;
+                    answer_txt[i] = true;
                 }
             }
         }
+    }
+
+    uint16_t ancount = 0U;
+    uint16_t arcount = 0U;
+
+    // 1. Answer section (de-duplicated).
+    if (answer_a && !truncated)
+    {
+        if (append_a_record({hostname(), host_ttl, cache_flush}, local_ip, writer) ==
+            core::error::ok)
+        {
+            ++ancount;
+        }
+        else
+        {
+            truncated = true;
+        }
+    }
+
+    for (size_t i = 0U; i < k_max_services && !truncated; ++i)
+    {
+        const stored_service& svc = m_services[i];
+        if (!svc.used)
+        {
+            continue;
+        }
+        if (answer_ptr[i])
+        {
+            if (append_ptr_record({svc.type_view(), service_ttl, false}, svc.fqdn_view(), writer) ==
+                core::error::ok)
+            {
+                ++ancount;
+            }
+            else
+            {
+                truncated = true;
+                break;
+            }
+        }
+        if (answer_srv[i])
+        {
+            if (append_srv_record({svc.fqdn_view(), host_ttl, cache_flush},
+                                  {0U, 0U, svc.port, hostname()}, writer) == core::error::ok)
+            {
+                ++ancount;
+            }
+            else
+            {
+                truncated = true;
+                break;
+            }
+        }
+        if (answer_txt[i])
+        {
+            if (append_txt_record({svc.fqdn_view(), service_ttl, cache_flush}, svc.txt_view(),
+                                  writer) == core::error::ok)
+            {
+                ++ancount;
+            }
+            else
+            {
+                truncated = true;
+                break;
+            }
+        }
+    }
+
+    // 2. Additional section (RFC 6763 Section 12): SRV, TXT, and de-duplicated A record.
+    for (size_t i = 0U; i < k_max_services && !truncated; ++i)
+    {
+        const stored_service& svc = m_services[i];
+        if (!svc.used || !add_srv_txt[i])
+        {
+            continue;
+        }
+        if (!answer_srv[i])
+        {
+            if (append_srv_record({svc.fqdn_view(), host_ttl, cache_flush},
+                                  {0U, 0U, svc.port, hostname()}, writer) == core::error::ok)
+            {
+                ++arcount;
+            }
+            else
+            {
+                truncated = true;
+                break;
+            }
+        }
+        if (!answer_txt[i])
+        {
+            if (append_txt_record({svc.fqdn_view(), service_ttl, cache_flush}, svc.txt_view(),
+                                  writer) == core::error::ok)
+            {
+                ++arcount;
+            }
+            else
+            {
+                truncated = true;
+                break;
+            }
+        }
+    }
+
+    if (add_a && !answer_a && !truncated)
+    {
+        if (append_a_record({hostname(), host_ttl, cache_flush}, local_ip, writer) ==
+            core::error::ok)
+        {
+            ++arcount;
+        }
+        else
+        {
+            truncated = true;
+        }
+    }
+
+    if (truncated)
+    {
+        ++m_stats.tx_truncated;
     }
 
     if (ancount == 0U)
@@ -428,17 +578,18 @@ void mdns_responder::handle_query(const udp::datagram_info& info, const message_
         return;
     }
 
-    const uint16_t resp_id = (info.src_port != k_mdns_port) ? hdr.id : 0U;
-    const message_header resp_hdr{resp_id, true, true, 0U, ancount, 0U, 0U};
+    const uint16_t resp_id = legacy_unicast ? hdr.id : 0U;
+    const message_header resp_hdr{resp_id, true, true, qdcount, ancount, 0U, arcount};
     if (write_header(resp_hdr, m_tx_buf) != core::error::ok)
     {
+        ++m_stats.tx_errors;
         return;
     }
 
     const netif::ipv4_address dst_ip = want_unicast ? info.src_ip : k_mdns_group;
     const uint16_t dst_port = want_unicast ? info.src_port : k_mdns_port;
     const core::error tx_err =
-        send_udp_packet(dst_ip, dst_port, std::span<const uint8_t>(m_tx_buf.data(), tx_off));
+        send_udp_packet(dst_ip, dst_port, std::span<const uint8_t>(m_tx_buf.data(), writer.offset));
     if (tx_err == core::error::ok)
     {
         ++m_stats.tx_responses;
@@ -457,8 +608,7 @@ void mdns_responder::handle_response(const message_header& hdr,
     size_t offset = dns::k_header_size;
     for (uint16_t q_idx = 0U; q_idx < hdr.qdcount; ++q_idx)
     {
-        question q{};
-        if (parse_question(payload, offset, q) != core::error::ok)
+        if (parse_question(payload, offset, m_rx_question) != core::error::ok)
         {
             ++m_stats.rx_malformed;
             return;
@@ -470,14 +620,13 @@ void mdns_responder::handle_response(const message_header& hdr,
                                static_cast<uint32_t>(hdr.arcount);
     for (uint32_t r_idx = 0U; r_idx < total_rrs; ++r_idx)
     {
-        resource_record rr{};
-        const core::error rr_err = parse_record(payload, offset, rr);
+        const core::error rr_err = parse_record(payload, offset, m_rx_record);
         if (rr_err != core::error::ok)
         {
             ++m_stats.rx_malformed;
             return;
         }
-        m_deps.observer->on_mdns_record(rr);
+        m_deps.observer->on_mdns_record(m_rx_record);
     }
 }
 

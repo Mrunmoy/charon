@@ -35,6 +35,9 @@ inline constexpr uint32_t k_default_host_ttl_s = 120U;
 /// @brief Default TTL in seconds for shared/service records (PTR, TXT) per RFC 6762 Section 10.
 inline constexpr uint32_t k_default_service_ttl_s = 4500U;
 
+/// @brief Maximum TTL in seconds for legacy unicast responses (RFC 6762 Section 6.7).
+inline constexpr uint32_t k_legacy_unicast_max_ttl_s = 10U;
+
 /// @brief Cache-flush bit in RR CLASS field (RFC 6762 Section 10.2).
 inline constexpr uint16_t k_cache_flush_bit = 0x8000U;
 
@@ -43,6 +46,9 @@ inline constexpr uint16_t k_unicast_response_bit = 0x8000U;
 
 /// @brief Internet DNS class (IN).
 inline constexpr uint16_t k_class_in = 1U;
+
+/// @brief Wildcard DNS class (ANY / *).
+inline constexpr uint16_t k_class_any = 255U;
 
 /// @brief Maximum serialized mDNS message size in bytes.
 inline constexpr size_t k_max_packet_size = 512U;
@@ -75,6 +81,30 @@ struct message_header
     uint16_t arcount{0U};      ///< Number of entries in Additional section.
 };
 
+/// @brief Common metadata shared by all serialized Resource Records.
+struct rr_common
+{
+    std::string_view owner{}; ///< Owner domain name.
+    uint32_t ttl_s{0U};       ///< Record TTL in seconds (0 = goodbye).
+    bool cache_flush{false};  ///< RFC 6762 Section 10.2 cache-flush flag.
+};
+
+/// @brief Outbound SRV record fields (RFC 2782).
+struct srv_fields
+{
+    uint16_t priority{0U};     ///< Lower values are preferred.
+    uint16_t weight{0U};       ///< Relative weight for equal priority.
+    uint16_t port{0U};         ///< Service TCP/UDP port.
+    std::string_view target{}; ///< Target hostname (e.g. "sensor.local").
+};
+
+/// @brief Mutable cursor tracking the destination buffer and current write offset.
+struct rr_writer
+{
+    std::span<uint8_t> buf{}; ///< Destination packet buffer.
+    size_t offset{0U};        ///< Current byte offset inside @ref buf.
+};
+
 /// @brief Decoded mDNS Question entry.
 struct question
 {
@@ -83,6 +113,7 @@ struct question
     uint16_t qtype{0U};                      ///< Question type.
     uint16_t qclass{0U};                     ///< Question class (with QU bit masked out).
     bool unicast_response{false};            ///< True if RFC 6762 Section 5.4 QU bit was set.
+    bool truncated{false};                   ///< True if QNAME exceeded @ref k_max_name_len.
 
     /// @brief Return QNAME as a non-owning string view.
     [[nodiscard]] std::string_view qname() const noexcept
@@ -115,6 +146,7 @@ struct resource_record
     uint16_t type{0U};                           ///< RR TYPE.
     uint16_t rr_class{0U};                       ///< RR CLASS (with cache-flush bit masked out).
     bool cache_flush{false};                     ///< RFC 6762 Section 10.2 cache-flush flag.
+    bool truncated{false};                       ///< True if owner/target/TXT exceeded static cap.
     uint32_t ttl_s{0U};                          ///< Record TTL in seconds (0 = goodbye).
     netif::ipv4_address a_addr{};                ///< Populated when @ref type == @ref rr_type::a.
     std::array<char, k_max_name_len> ptr_name{}; ///< Populated when @ref type == @ref rr_type::ptr.
@@ -161,49 +193,74 @@ struct resource_record
 /// @param type Requested RR type.
 /// @param unicast_response Set RFC 6762 Section 5.4 QU bit if true.
 /// @param out Destination buffer.
-/// @return Serialized byte count or an error code.
+/// @return Serialized byte count, @ref core::error::invalid_argument, or
+///         @ref core::error::invalid_length.
 [[nodiscard]] core::result<size_t> write_query(std::string_view qname, rr_type type,
                                                bool unicast_response,
                                                std::span<uint8_t> out) noexcept;
 
+/// @brief Append a wire-format Question entry to @p writer (used for legacy unicast replies).
+/// @param qname Domain name to encode.
+/// @param qtype Question RR type.
+/// @param qclass Question class (without QU bit).
+/// @param[in,out] writer Destination buffer cursor; advanced on success.
+/// @return @ref core::error::ok, @ref core::error::invalid_argument, or
+///         @ref core::error::invalid_length.
+[[nodiscard]] core::error append_question(std::string_view qname, uint16_t qtype, uint16_t qclass,
+                                          rr_writer& writer) noexcept;
+
 /// @brief Parse a Question entry at @p offset and advance @p offset past it.
 /// @param packet Complete mDNS message buffer.
 /// @param[in,out] offset Current byte offset; advanced on success.
-/// @param[out] out Decoded @ref question.
+/// @param[out] out Decoded @ref question (@ref question::truncated is set if QNAME > 128 B).
 /// @return @ref core::error::ok or @ref core::error::malformed_packet.
 [[nodiscard]] core::error parse_question(std::span<const uint8_t> packet, size_t& offset,
                                          question& out) noexcept;
 
 // ── resource record codec ────────────────────────────────────
 
-/// @brief Append an IPv4 A resource record at @p offset in @p out and advance @p offset.
-[[nodiscard]] core::error append_a_record(std::string_view owner, netif::ipv4_address addr,
-                                          uint32_t ttl_s, bool cache_flush, std::span<uint8_t> out,
-                                          size_t& offset) noexcept;
+/// @brief Append an IPv4 A resource record to @p writer.
+/// @param common Owner name, TTL, and cache-flush flag.
+/// @param addr IPv4 address for the A record RDATA.
+/// @param[in,out] writer Destination buffer cursor; advanced on success.
+/// @return @ref core::error::ok, @ref core::error::invalid_argument, or
+///         @ref core::error::invalid_length.
+[[nodiscard]] core::error append_a_record(const rr_common& common, netif::ipv4_address addr,
+                                          rr_writer& writer) noexcept;
 
-/// @brief Append a DNS-SD PTR resource record at @p offset in @p out and advance @p offset.
-[[nodiscard]] core::error append_ptr_record(std::string_view service_type,
-                                            std::string_view instance_fqdn, uint32_t ttl_s,
-                                            std::span<uint8_t> out, size_t& offset) noexcept;
+/// @brief Append a DNS-SD PTR resource record to @p writer.
+/// @param common Service type owner name, TTL, and cache-flush flag (typically false).
+/// @param instance_fqdn Target service instance FQDN (e.g. "node._http._tcp.local").
+/// @param[in,out] writer Destination buffer cursor; advanced on success.
+/// @return @ref core::error::ok, @ref core::error::invalid_argument, or
+///         @ref core::error::invalid_length.
+[[nodiscard]] core::error append_ptr_record(const rr_common& common, std::string_view instance_fqdn,
+                                            rr_writer& writer) noexcept;
 
-/// @brief Append a DNS-SD SRV resource record at @p offset in @p out and advance @p offset.
-[[nodiscard]] core::error append_srv_record(std::string_view instance_fqdn, uint16_t priority,
-                                            uint16_t weight, uint16_t port,
-                                            std::string_view target_host, uint32_t ttl_s,
-                                            bool cache_flush, std::span<uint8_t> out,
-                                            size_t& offset) noexcept;
+/// @brief Append a DNS-SD SRV resource record to @p writer.
+/// @param common Service instance owner name, TTL, and cache-flush flag.
+/// @param srv Priority, weight, port, and target hostname.
+/// @param[in,out] writer Destination buffer cursor; advanced on success.
+/// @return @ref core::error::ok, @ref core::error::invalid_argument, or
+///         @ref core::error::invalid_length.
+[[nodiscard]] core::error append_srv_record(const rr_common& common, const srv_fields& srv,
+                                            rr_writer& writer) noexcept;
 
-/// @brief Append a DNS-SD TXT resource record at @p offset in @p out and advance @p offset.
-/// @note If @p txt_bytes is empty, emits a single 0x00 byte per RFC 6763 Section 6.1.
-[[nodiscard]] core::error append_txt_record(std::string_view instance_fqdn,
-                                            std::span<const uint8_t> txt_bytes, uint32_t ttl_s,
-                                            bool cache_flush, std::span<uint8_t> out,
-                                            size_t& offset) noexcept;
+/// @brief Append a DNS-SD TXT resource record to @p writer.
+/// @param common Service instance owner name, TTL, and cache-flush flag.
+/// @param txt_bytes Length-prefixed TXT RDATA (empty emits single 0x00 byte per RFC 6763 §6.1).
+/// @param[in,out] writer Destination buffer cursor; advanced on success.
+/// @return @ref core::error::ok, @ref core::error::invalid_argument, or
+///         @ref core::error::invalid_length.
+[[nodiscard]] core::error append_txt_record(const rr_common& common,
+                                            std::span<const uint8_t> txt_bytes,
+                                            rr_writer& writer) noexcept;
 
 /// @brief Parse a Resource Record at @p offset and advance @p offset past it.
 /// @param packet Complete mDNS message buffer.
 /// @param[in,out] offset Current byte offset; advanced on success.
-/// @param[out] out Decoded @ref resource_record (unknown RR types are cleanly skipped).
+/// @param[out] out Decoded @ref resource_record (oversized names/TXT set @ref
+///                 resource_record::truncated without aborting subsequent records).
 /// @return @ref core::error::ok or @ref core::error::malformed_packet.
 [[nodiscard]] core::error parse_record(std::span<const uint8_t> packet, size_t& offset,
                                        resource_record& out) noexcept;

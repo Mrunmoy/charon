@@ -28,7 +28,7 @@ class mdns_observer
 {
 public:
     /// @brief Invoked for each decoded Resource Record in an inbound mDNS response.
-    /// @param rr Decoded record (A, PTR, SRV, TXT, etc.).
+    /// @param rr Decoded record (A, PTR, SRV, TXT, etc.; valid only during this callback).
     virtual void on_mdns_record(const resource_record& rr) noexcept = 0;
 
 protected:
@@ -60,7 +60,8 @@ struct mdns_stats
     uint32_t rx_malformed{0U}; ///< Malformed mDNS datagrams dropped.
     uint32_t tx_queries{0U};   ///< Outbound mDNS queries transmitted.
     uint32_t tx_responses{0U}; ///< Outbound mDNS responses/announcements transmitted.
-    uint32_t tx_errors{0U};    ///< Outbound UDP transmission errors.
+    uint32_t tx_truncated{0U}; ///< Outbound query replies that hit @ref k_max_packet_size.
+    uint32_t tx_errors{0U};    ///< Outbound UDP or IGMP cleanup errors.
 };
 
 /// @brief Zero-allocation RFC 6762 mDNS responder and RFC 6763 DNS-SD advertiser/querier.
@@ -115,7 +116,8 @@ public:
     [[nodiscard]] core::error register_service(const service_entry& svc) noexcept;
 
     /// @brief Broadcast an unsolicited mDNS announcement (A + registered PTR/SRV/TXT records).
-    /// @return @ref core::error::ok or an error code.
+    /// @return @ref core::error::ok or an error code (including @ref core::error::invalid_length
+    ///         if the registered services exceed @ref k_max_packet_size).
     [[nodiscard]] core::error announce() noexcept;
 
     /// @brief Send an mDNS multicast query to `224.0.0.251:5353`.
@@ -173,6 +175,7 @@ private:
     mdns_stats m_stats{};
 
     bool m_active{false};
+    bool m_igmp_joined{false};
     netif::network_interface* m_nif{nullptr};
     std::array<char, k_max_name_len> m_hostname{};
     size_t m_hostname_len{0U};
@@ -180,8 +183,10 @@ private:
     std::array<stored_service, k_max_services> m_services{};
     size_t m_service_count{0U};
 
-    // Reusable TX buffer (avoids 512 B stack frames inside UDP RX callbacks).
+    // Reusable TX/RX scratch buffers (avoid large stack allocations inside UDP RX callbacks).
     std::array<uint8_t, k_max_packet_size> m_tx_buf{};
+    question m_rx_question{};
+    resource_record m_rx_record{};
 };
 
 } // namespace charon::mdns
