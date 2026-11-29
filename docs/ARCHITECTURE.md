@@ -2,7 +2,7 @@
 
 **Contract Version:** `0.1.0-m0` (frozen for Milestone 1+)
 
-`charon` is a native modern C++20 embedded networking stack designed from the ground up for deterministic execution, zero dynamic memory allocation, `-fno-exceptions`, and `-fno-rtti`. It targets bare-metal MCUs, RTOSes (including `ms-os` as a future lwIP replacement), and Linux host simulation.
+`charon` is a native modern C++20 embedded networking stack designed from the ground up for deterministic execution, zero dynamic memory allocation, `-fno-exceptions`, and `-fno-rtti`. It targets bare-metal MCUs, RTOSes, and Linux host simulation.
 
 ## 1. Layered Architecture
 
@@ -17,7 +17,7 @@ flowchart TD
     link["Link Layer (charon::eth, charon::arp, charon::netif)"]
     core["Core Infrastructure (charon::core: error, result, byte_order, static containers, packet_buffer, event_bus, timer_wheel)"]
     pal["Platform Abstraction Layer (charon::pal: clock, entropy, lock, log, frame_driver)"]
-    adapters["Platform Adapters (mock_adapter, linux_tap, msos_adapter, bare_metal)"]
+    adapters["Platform Adapters (mock_adapter, linux_tap, rtos_adapter, bare_metal)"]
 
     app --> transport
     app_proto --> transport
@@ -162,12 +162,12 @@ flowchart LR
 
     clk -.-> mock_clk["mock_clock (TDD)"]
     clk -.-> linux_clk["linux_clock (CLOCK_MONOTONIC)"]
-    clk -.-> msos_clk["msos_clock (kernel::tickCount / hal::clockUs)"]
+    clk -.-> rtos_clk["rtos_clock (SysTick / RTOS tick callback)"]
 
     drv -.-> mock_drv["mock_frame_driver (in-memory wire)"]
     drv -.-> tap_drv["linux_tap_driver (/dev/net/tun)"]
-    drv -.-> gem_drv["msos_gem_driver (ms-os IFrameDriver)"]
+    drv -.-> rtos_drv["rtos_frame_driver (C-ABI MAC callback table)"]
 ```
 
-## 4. `ms-os` Integration Alignment
-`ms-os` already defines `IFrameDriver` (`sendFrame`, `recvFrame`, `linkUp`, `getMac`) and `INetEngine`. `charon::pal::frame_driver` mirrors those exact semantics so a thin `msos_frame_driver` adapter and `charon_net_engine` facade can replace `LwipEngine` in `ms-os` without altering `NetService`, `EngineSocketBackend`, or `NetdService`.
+## 4. RTOS & Bare-Metal Integration Seam
+`charon::pal::rtos` (`src/pal/include/charon/pal/rtos_adapter.hpp`) provides header-only, zero-allocation C-ABI callback adapters (`rtos_frame_driver`, `rtos_clock`, `rtos_entropy`) so any bare-metal HAL or RTOS Ethernet MAC driver can be wired into `charon` without coupling the library to a specific kernel or vendor SDK.

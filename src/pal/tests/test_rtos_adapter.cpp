@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Mrunmoy <mrunmoy@gmail.com>
 
-#include "charon/pal/msos_adapter.hpp"
+#include "charon/pal/rtos_adapter.hpp"
 
 #include <gtest/gtest.h>
 
@@ -92,51 +92,51 @@ int32_t hal_rng(void* const ctx, uint32_t* const out)
 
 } // namespace
 
-TEST(msos_adapter, create_rejects_null_callbacks_and_zero_mtu)
+TEST(rtos_adapter, create_rejects_null_callbacks_and_zero_mtu)
 {
     fake_rtos_hal hal{};
-    const charon::pal::msos::driver_ops valid_ops{&hal,     hal_send, hal_recv,
+    const charon::pal::rtos::driver_ops valid_ops{&hal,     hal_send, hal_recv,
                                                   hal_link, hal_mac,  1500U};
-    ASSERT_TRUE(charon::pal::msos::rtos_frame_driver::create(valid_ops).has_value());
+    ASSERT_TRUE(charon::pal::rtos::rtos_frame_driver::create(valid_ops).has_value());
 
-    charon::pal::msos::driver_ops missing_send = valid_ops;
+    charon::pal::rtos::driver_ops missing_send = valid_ops;
     missing_send.send_frame = nullptr;
-    EXPECT_EQ(charon::pal::msos::rtos_frame_driver::create(missing_send).err(),
+    EXPECT_EQ(charon::pal::rtos::rtos_frame_driver::create(missing_send).err(),
               charon::core::error::invalid_argument);
 
-    charon::pal::msos::driver_ops missing_recv = valid_ops;
+    charon::pal::rtos::driver_ops missing_recv = valid_ops;
     missing_recv.recv_frame = nullptr;
-    EXPECT_EQ(charon::pal::msos::rtos_frame_driver::create(missing_recv).err(),
+    EXPECT_EQ(charon::pal::rtos::rtos_frame_driver::create(missing_recv).err(),
               charon::core::error::invalid_argument);
 
-    charon::pal::msos::driver_ops missing_link = valid_ops;
+    charon::pal::rtos::driver_ops missing_link = valid_ops;
     missing_link.link_up = nullptr;
-    EXPECT_EQ(charon::pal::msos::rtos_frame_driver::create(missing_link).err(),
+    EXPECT_EQ(charon::pal::rtos::rtos_frame_driver::create(missing_link).err(),
               charon::core::error::invalid_argument);
 
-    charon::pal::msos::driver_ops missing_mac = valid_ops;
+    charon::pal::rtos::driver_ops missing_mac = valid_ops;
     missing_mac.get_mac = nullptr;
-    EXPECT_EQ(charon::pal::msos::rtos_frame_driver::create(missing_mac).err(),
+    EXPECT_EQ(charon::pal::rtos::rtos_frame_driver::create(missing_mac).err(),
               charon::core::error::invalid_argument);
 
-    charon::pal::msos::driver_ops zero_mtu = valid_ops;
+    charon::pal::rtos::driver_ops zero_mtu = valid_ops;
     zero_mtu.mtu = 0U;
-    EXPECT_EQ(charon::pal::msos::rtos_frame_driver::create(zero_mtu).err(),
+    EXPECT_EQ(charon::pal::rtos::rtos_frame_driver::create(zero_mtu).err(),
               charon::core::error::invalid_argument);
 
-    EXPECT_EQ(charon::pal::msos::rtos_clock::create(nullptr).err(),
+    EXPECT_EQ(charon::pal::rtos::rtos_clock::create(nullptr).err(),
               charon::core::error::invalid_argument);
-    EXPECT_TRUE(charon::pal::msos::rtos_clock::create(hal_ticks, &hal).has_value());
+    EXPECT_TRUE(charon::pal::rtos::rtos_clock::create(hal_ticks, &hal).has_value());
 
-    EXPECT_EQ(charon::pal::msos::rtos_entropy::create(nullptr).err(),
+    EXPECT_EQ(charon::pal::rtos::rtos_entropy::create(nullptr).err(),
               charon::core::error::invalid_argument);
-    EXPECT_TRUE(charon::pal::msos::rtos_entropy::create(hal_rng, &hal).has_value());
+    EXPECT_TRUE(charon::pal::rtos::rtos_entropy::create(hal_rng, &hal).has_value());
 }
 
-TEST(msos_adapter, null_callbacks_report_invalid_state_and_safe_defaults)
+TEST(rtos_adapter, null_callbacks_report_invalid_state_and_safe_defaults)
 {
-    const charon::pal::msos::driver_ops empty_ops{};
-    charon::pal::msos::rtos_frame_driver drv(empty_ops);
+    const charon::pal::rtos::driver_ops empty_ops{};
+    charon::pal::rtos::rtos_frame_driver drv(empty_ops);
     EXPECT_FALSE(drv.valid());
 
     const std::array<uint8_t, 4> tx = {1U, 2U, 3U, 4U};
@@ -147,27 +147,27 @@ TEST(msos_adapter, null_callbacks_report_invalid_state_and_safe_defaults)
     const std::array<uint8_t, 6> zero_mac{};
     EXPECT_EQ(drv.mac_address(), zero_mac);
 
-    const charon::pal::msos::rtos_clock clk(nullptr);
+    const charon::pal::rtos::rtos_clock clk(nullptr);
     EXPECT_FALSE(clk.valid());
     EXPECT_EQ(clk.now_ms(), 0U);
 
-    charon::pal::msos::rtos_entropy rng(nullptr);
+    charon::pal::rtos::rtos_entropy rng(nullptr);
     EXPECT_FALSE(rng.valid());
     EXPECT_EQ(rng.fill_bytes(rx), charon::core::error::invalid_state);
 }
 
-TEST(msos_adapter, send_frame_maps_ok_busy_negative_and_positive_codes)
+TEST(rtos_adapter, send_frame_maps_ok_busy_negative_and_positive_codes)
 {
     fake_rtos_hal hal{};
-    const charon::pal::msos::driver_ops ops{&hal, hal_send, hal_recv, hal_link, hal_mac, 1500U};
-    charon::pal::msos::rtos_frame_driver drv(ops);
+    const charon::pal::rtos::driver_ops ops{&hal, hal_send, hal_recv, hal_link, hal_mac, 1500U};
+    charon::pal::rtos::rtos_frame_driver drv(ops);
     const std::array<uint8_t, 4> tx = {1U, 2U, 3U, 4U};
 
     hal.send_rc = 0;
     EXPECT_EQ(drv.send_frame(tx), charon::core::error::ok);
     EXPECT_EQ(hal.tx_count, 1U);
 
-    hal.send_rc = charon::pal::msos::k_tx_busy;
+    hal.send_rc = charon::pal::rtos::k_tx_busy;
     EXPECT_EQ(drv.send_frame(tx), charon::core::error::would_block);
 
     hal.send_rc = -1;
@@ -177,11 +177,11 @@ TEST(msos_adapter, send_frame_maps_ok_busy_negative_and_positive_codes)
     EXPECT_EQ(drv.send_frame(tx), charon::core::error::io_error);
 }
 
-TEST(msos_adapter, recv_frame_handles_empty_valid_negative_and_oversized_counts)
+TEST(rtos_adapter, recv_frame_handles_empty_valid_negative_and_oversized_counts)
 {
     fake_rtos_hal hal{};
-    const charon::pal::msos::driver_ops ops{&hal, hal_send, hal_recv, hal_link, hal_mac, 1500U};
-    charon::pal::msos::rtos_frame_driver drv(ops);
+    const charon::pal::rtos::driver_ops ops{&hal, hal_send, hal_recv, hal_link, hal_mac, 1500U};
+    charon::pal::rtos::rtos_frame_driver drv(ops);
     std::array<uint8_t, 16> dst{};
 
     // Empty queue -> would_block.
@@ -207,14 +207,14 @@ TEST(msos_adapter, recv_frame_handles_empty_valid_negative_and_oversized_counts)
     EXPECT_EQ(drv.recv_frame(dst).err(), charon::core::error::io_error);
 }
 
-TEST(msos_adapter, link_state_mac_custom_mtu_and_clock)
+TEST(rtos_adapter, link_state_mac_custom_mtu_and_clock)
 {
     fake_rtos_hal hal{};
     hal.link = false;
     hal.ticks = 0x0000000100000005ULL; // >32-bit widened tick value.
-    const charon::pal::msos::driver_ops ops{&hal, hal_send, hal_recv, hal_link, hal_mac, 1280U};
-    const charon::pal::msos::rtos_frame_driver drv(ops);
-    const charon::pal::msos::rtos_clock clk(hal_ticks, &hal);
+    const charon::pal::rtos::driver_ops ops{&hal, hal_send, hal_recv, hal_link, hal_mac, 1280U};
+    const charon::pal::rtos::rtos_frame_driver drv(ops);
+    const charon::pal::rtos::rtos_clock clk(hal_ticks, &hal);
 
     EXPECT_TRUE(drv.valid());
     EXPECT_FALSE(drv.link_up());
@@ -224,10 +224,10 @@ TEST(msos_adapter, link_state_mac_custom_mtu_and_clock)
     EXPECT_EQ(clk.now_ms(), 0x0000000100000005ULL);
 }
 
-TEST(msos_adapter, entropy_fill_bytes_lengths_endianness_and_io_error)
+TEST(rtos_adapter, entropy_fill_bytes_lengths_endianness_and_io_error)
 {
     fake_rtos_hal hal{};
-    charon::pal::msos::rtos_entropy rng(hal_rng, &hal);
+    charon::pal::rtos::rtos_entropy rng(hal_rng, &hal);
     EXPECT_TRUE(rng.valid());
 
     // Length 0: succeeds without invoking RNG callback.

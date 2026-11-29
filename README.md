@@ -7,7 +7,7 @@
 ![Sanitizers](https://img.shields.io/badge/sanitizers-ASan%20%2B%20UBSan-brightgreen)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
-Native modern C++20 embedded networking stack designed for bare-metal microcontrollers, RTOS environments (including `ms-os`), and Linux host simulation.
+Native modern C++20 embedded networking stack designed for bare-metal microcontrollers, RTOS environments, and Linux host simulation.
 
 ## Design Pillars
 
@@ -41,7 +41,7 @@ flowchart TD
     network["Network (IPv4, ICMPv4, IGMPv2, IPv6, ICMPv6/NDP/SLAAC)"]
     link["Link (Ethernet II + 802.1Q VLAN, ARP, ACD, Netif)"]
     core["Core (result, byte_order, checksum, packet_pool, event_bus, timer_scheduler)"]
-    pal["PAL (monotonic_clock, entropy_source, frame_driver, Linux TAP, ms-os adapter)"]
+    pal["PAL (monotonic_clock, entropy_source, frame_driver, Linux TAP, RTOS adapter)"]
 
     app --> transport --> network --> link --> core --> pal
 ```

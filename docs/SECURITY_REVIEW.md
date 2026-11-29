@@ -4,7 +4,7 @@
 - All bytes received from any `pal::frame_driver` are treated as untrusted, adversarial input.
 - No packet parser may dereference unvalidated offsets, cast raw buffers to packed structs, trigger signed integer overflow, or loop unboundedly.
 - Production entropy must be supplied by an injected `pal::entropy_source`. Deterministic mock entropy is strictly restricted to test targets.
-- **Platform Note (`ms-os` Zynq-7000):** `hal::rngRead` currently returns `kNoSys` on Zynq-7000. With `pal::msos::rtos_entropy`, that translates to `core::error::io_error` on the first call, causing TCP ISN, DNS TXID, and DHCP XID generation to fail. Deployments on platforms without a hardware TRNG must seed a cryptographically strong PRNG from available platform entropy and document the residual risk.
+- **Platform Entropy Note:** On embedded targets without a hardware TRNG, a failing `pal::rtos::rtos_entropy` callback translates to `core::error::io_error` on the first call, causing TCP ISN, DNS TXID, and DHCP XID generation to fail closed. Deployments on platforms without a hardware TRNG must seed a cryptographically strong PRNG from available platform entropy and document the residual risk.
 - `charon` does not implement custom cryptographic primitives; TLS 1.3 (RFC 9846) is integrated via a zero-allocation adapter boundary (`charon::tls::tls_session`) to an audited embedded TLS library.
 
 ## 2. Per-Module Security Audits
@@ -12,7 +12,7 @@
 | Module | Review Status | Key Mitigations | Open Findings |
 | :--- | :--- | :--- | :--- |
 | Core (`byte_reader`, `checksum`, `packet_buffer`, `event_bus`, `timer_scheduler`) | Reviewed (M1, M8) | Fixed-extent span helpers, `memmove` overlap safety, carry-folded checksum, generational handles, non-recursive dispatch, zero heap allocation (`check_no_alloc.py`) | None |
-| PAL (`frame_driver`, `monotonic_clock`, `entropy_source`, `msos_adapter`) | Reviewed (M1, M8) | Construction-time `create()`/`valid()` validation, explicit `k_tx_busy` -> `would_block`, RX length bounds check (`rc <= dst.size()`) | Zynq-7000 `hal::rngRead` returns `kNoSys` (see §1) |
+| PAL (`frame_driver`, `monotonic_clock`, `entropy_source`, `rtos_adapter`) | Reviewed (M1, M8) | Construction-time `create()`/`valid()` validation, explicit `k_tx_busy` -> `would_block`, RX length bounds check (`rc <= dst.size()`) | Targets without hardware TRNG require a seeded CSPRNG (see §1) |
 | Ethernet / 802.1Q VLAN / ARP | Reviewed (M2, M7, M8) | Single-tag `0x8100` bounds checks, QinQ (`0x88A8`/`0x9100`/nested `0x8100`) rejection, bounded ARP table & pending TX slots, gratuitous/spoofed entry guards | None |
 | IPv4 / ICMPv4 / IGMPv2 | Reviewed (M2, M7, M8) | IHL/total-length/checksum validation, bounded reassembly (RFC 815), no Source Quench (RFC 6633), `multicast_filter` seam, IGMPv2 checksum & `hdr.dst` validation | None |
 | IPv6 / ICMPv6 / NDP / SLAAC | Reviewed (M6, M8) | Loopback (`::1`) RX/TX rejection, RFC 5095 RH0 drop, RFC 6946 atomic fragment isolation, Hop-Limit 255 guard, RFC 4861 §7.2.5 unsolicited NA anti-poisoning, RFC 4862 §5.4.3 tentative NS discard, bounded 16-entry LRU cache | None |

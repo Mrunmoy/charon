@@ -2,8 +2,8 @@
 
 Every milestone leaves the repository buildable, formatted, warning-free, allocation-free (verified by `check_no_alloc.py`), and passing all host tests.
 
-## Milestone 0 — Investigation & Foundation (Current)
-- [x] Inspect HelixDrift coding standard, `ms-os` PAL/OSAL/HAL/lwIP, `ms-runloop`, `ms-ringbuffer`, `cpp/Apps`.
+## Milestone 0 — Investigation & Foundation
+- [x] Establish coding standard, CMake module conventions, PAL/OSAL/HAL boundary, and lwIP comparison baseline.
 - [x] Acquire complete authoritative RFC corpus (74 RFCs + metadata + verified errata) into `references/`.
 - [x] Establish `.clang-format`, `.clang-tidy`, `docs/CODING_STANDARD.md`, MIT `LICENSE`, CMake build system, GTest integration, and `tools/check_no_alloc.py`.
 - [x] Freeze common architecture, shared contracts, memory model, traceability framework, and agent task breakdown.
@@ -53,4 +53,4 @@ Every milestone leaves the repository buildable, formatted, warning-free, alloca
 - 802.1Q VLAN, multi-interface routing, IGMPv2/v3 (RFC 2236, 9776), AutoIP (RFC 3927), SNTP (RFC 5905), HTTP/1.1 (RFC 9110, 9112), MQTT, TLS 1.3 integration abstraction (RFC 9846), HW checksum offload & DMA hooks.
 
 ## Milestone 8 — Production Hardening
-- Full RFC compliance & traceability audit, LibFuzzer/AFL harnesses for all parsers, independent security review, throughput/latency profiling, soak tests, embedded ARM cross-compile & `ms-os` integration verification, complete examples.
+- Full RFC compliance & traceability audit, fuzz harnesses for all parsers, independent security review, throughput/latency profiling, soak tests, embedded ARM cross-compile & generic RTOS PAL adapter verification, complete examples.

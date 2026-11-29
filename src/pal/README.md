@@ -6,7 +6,8 @@ Platform Abstraction Layer isolating protocol modules from OS, RTOS, and MCU har
 
 - `monotonic_clock.hpp` — Millisecond monotonic timebase.
 - `entropy_source.hpp` — Cryptographic/protocol randomness source.
-- `frame_driver.hpp` — Layer-2 frame TX/RX, MAC, MTU, link state, and offload capabilities (aligned with `ms-os` `IFrameDriver`).
+- `frame_driver.hpp` — Layer-2 frame TX/RX, MAC, MTU, link state, and offload capabilities.
+- `rtos_adapter.hpp` — Header-only zero-allocation C-ABI adapters (`rtos_frame_driver`, `rtos_clock`, `rtos_entropy`) for RTOS and bare-metal HALs.
 - `logger.hpp` — Allocation-free diagnostic logger interface.
 - `critical_section.hpp` — Critical section and RAII `critical_guard`.
 
