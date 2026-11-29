@@ -43,9 +43,9 @@ core::error ethernet_layer::register_handler(const ethertype type,
         {
             entry.type = raw_type;
             entry.handler = &handler;
-            if (type == ethertype::ipv4)
+            if (ethertype_handler** const slot = cached_slot(raw_type); slot != nullptr)
             {
-                m_ipv4_handler = &handler;
+                *slot = &handler;
             }
             return core::error::ok;
         }
@@ -62,9 +62,9 @@ core::error ethernet_layer::unregister_handler(const ethertype type) noexcept
         {
             entry.type = 0U;
             entry.handler = nullptr;
-            if (type == ethertype::ipv4)
+            if (ethertype_handler** const slot = cached_slot(raw_type); slot != nullptr)
             {
-                m_ipv4_handler = nullptr;
+                *slot = nullptr;
             }
             return core::error::ok;
         }
@@ -207,11 +207,37 @@ bool ethernet_layer::accept_destination(const netif::network_interface& nif,
     return dst == nif.mac() || dst.is_multicast();
 }
 
-ethertype_handler* ethernet_layer::find_handler(const uint16_t type) const noexcept
+ethertype_handler** ethernet_layer::cached_slot(const uint16_t type) noexcept
 {
     if (type == static_cast<uint16_t>(ethertype::ipv4))
     {
-        return m_ipv4_handler;
+        return &m_ipv4_handler;
+    }
+    if (type == static_cast<uint16_t>(ethertype::arp))
+    {
+        return &m_arp_handler;
+    }
+    return nullptr;
+}
+
+ethertype_handler* const* ethernet_layer::cached_slot(const uint16_t type) const noexcept
+{
+    if (type == static_cast<uint16_t>(ethertype::ipv4))
+    {
+        return &m_ipv4_handler;
+    }
+    if (type == static_cast<uint16_t>(ethertype::arp))
+    {
+        return &m_arp_handler;
+    }
+    return nullptr;
+}
+
+ethertype_handler* ethernet_layer::find_handler(const uint16_t type) const noexcept
+{
+    if (ethertype_handler* const* const slot = cached_slot(type); slot != nullptr)
+    {
+        return *slot;
     }
     for (const handler_entry& entry : m_handlers)
     {

@@ -5,7 +5,6 @@ charon_add_module(charon_eth
     ALIAS charon::eth
     SOURCES
         ethernet_layer.cpp
-        frame.cpp
     PUBLIC_DEPS
         charon::core
         charon::netif

@@ -4,7 +4,6 @@
 charon_add_module(charon_ipv4
     ALIAS charon::ipv4
     SOURCES
-        header.cpp
         ipv4_layer.cpp
     PUBLIC_DEPS
         charon::arp

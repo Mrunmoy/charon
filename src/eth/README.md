@@ -4,7 +4,7 @@ RFC 894 Ethernet II header codec, MAC destination filtering, EtherType dispatch,
 
 ## Components
 
-- `frame.hpp` / `frame.cpp` — Bounds-checked 14-byte Ethernet II header parser and serializer (`parse_header`, `write_header`). Rejects truncated frames and IEEE 802.3 length fields (`< 0x0600`).
+- `frame.hpp` — Inline bounds-checked 14-byte Ethernet II (and 802.1Q VLAN) header parser and serializer (`parse_header`, `write_header`). Rejects truncated frames and IEEE 802.3 length fields (`< 0x0600`).
 - `ethernet_layer.hpp` / `ethernet_layer.cpp` — Fixed-capacity static `ethertype_handler` table (`k_max_handlers = 8`), unicast/broadcast/multicast/promiscuous RX filtering, zero-copy headroom TX encapsulation, and 60-byte minimum frame zero-padding.
 
 ## References

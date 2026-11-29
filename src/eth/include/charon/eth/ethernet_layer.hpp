@@ -132,10 +132,13 @@ private:
 
     [[nodiscard]] bool accept_destination(const netif::network_interface& nif,
                                           const netif::mac_address& dst) const noexcept;
+    [[nodiscard]] ethertype_handler** cached_slot(uint16_t type) noexcept;
+    [[nodiscard]] ethertype_handler* const* cached_slot(uint16_t type) const noexcept;
     [[nodiscard]] ethertype_handler* find_handler(uint16_t type) const noexcept;
 
     std::array<handler_entry, k_max_handlers> m_handlers{};
     ethertype_handler* m_ipv4_handler{nullptr};
+    ethertype_handler* m_arp_handler{nullptr};
     ethernet_stats m_stats{};
     bool m_promiscuous{false};
 };

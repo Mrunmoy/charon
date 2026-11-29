@@ -22,28 +22,6 @@ inline constexpr size_t k_seq_offset = 6U;
 
 // ── codec ────────────────────────────────────────────────────
 
-core::result<header> parse_header(const std::span<const uint8_t> message) noexcept
-{
-    if (message.size() < k_header_size)
-    {
-        return core::error::invalid_length;
-    }
-
-    if (!core::verify_checksum(message))
-    {
-        return core::error::bad_checksum;
-    }
-
-    const std::span<const uint8_t, k_header_size> hdr_bytes = message.first<k_header_size>();
-    header hdr{};
-    hdr.type = hdr_bytes[0];
-    hdr.code = hdr_bytes[1];
-    hdr.checksum = core::load_be16(hdr_bytes.subspan<k_checksum_offset, 2U>());
-    hdr.id = core::load_be16(hdr_bytes.subspan<k_id_offset, 2U>());
-    hdr.seq = core::load_be16(hdr_bytes.subspan<k_seq_offset, 2U>());
-    return hdr;
-}
-
 core::error write_message_header(const header& hdr, const std::span<uint8_t> full_message) noexcept
 {
     if (full_message.size() < k_header_size)

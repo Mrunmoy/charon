@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include "charon/core/byte_order.hpp"
+#include "charon/core/checksum.hpp"
 #include "charon/core/error.hpp"
 #include "charon/core/result.hpp"
 
@@ -51,7 +53,32 @@ struct header
 /// @param message Complete ICMPv4 message bytes (header + payload).
 /// @return Decoded @ref header, @ref core::error::invalid_length if < 8 bytes,
 ///         or @ref core::error::bad_checksum if checksum verification fails.
-[[nodiscard]] core::result<header> parse_header(std::span<const uint8_t> message) noexcept;
+[[nodiscard]] inline core::result<header>
+parse_header(const std::span<const uint8_t> message) noexcept
+{
+    constexpr size_t k_checksum_offset = 2U;
+    constexpr size_t k_id_offset = 4U;
+    constexpr size_t k_seq_offset = 6U;
+
+    if (message.size() < k_header_size)
+    {
+        return core::error::invalid_length;
+    }
+
+    if (!core::verify_checksum(message))
+    {
+        return core::error::bad_checksum;
+    }
+
+    const std::span<const uint8_t, k_header_size> hdr_bytes = message.first<k_header_size>();
+    header hdr{};
+    hdr.type = hdr_bytes[0];
+    hdr.code = hdr_bytes[1];
+    hdr.checksum = core::load_be16(hdr_bytes.subspan<k_checksum_offset, 2U>());
+    hdr.id = core::load_be16(hdr_bytes.subspan<k_id_offset, 2U>());
+    hdr.seq = core::load_be16(hdr_bytes.subspan<k_seq_offset, 2U>());
+    return hdr;
+}
 
 /// @brief Write the 8-byte ICMPv4 header into @p full_message and compute its checksum over all
 ///        bytes of @p full_message (header + payload).
