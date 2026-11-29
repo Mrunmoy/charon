@@ -351,3 +351,67 @@ TEST(arp_layer, retries_timeout_expiry_lru_and_malformed_packets)
     EXPECT_EQ(arp.entry_count(), 0U);
     EXPECT_EQ(arp.lookup(nif.id(), newest_ip).err(), charon::core::error::not_found);
 }
+
+TEST(arp_layer, in_place_arp_reply_succeeds_when_pool_drained)
+{
+    const charon::netif::mac_address local_mac{{0x02U, 0x10U, 0x00U, 0x00U, 0x00U, 0x01U}};
+    const charon::netif::mac_address peer_mac{{0x02U, 0x10U, 0x00U, 0x00U, 0x00U, 0x02U}};
+    const charon::netif::ipv4_address local_ip =
+        charon::netif::ipv4_address::from_octets(10U, 0U, 0U, 1U);
+    const charon::netif::ipv4_address peer_ip =
+        charon::netif::ipv4_address::from_octets(10U, 0U, 0U, 2U);
+
+    charon::pal::mock::mock_frame_driver<4U> drv(local_mac.octets);
+    charon::pal::mock::mock_clock clk;
+    charon::core::packet_pool<256U, 1U, 64U> pool;
+    charon::core::event_bus<4U, 8U> bus;
+    charon::netif::network_interface nif(0U, {drv, pool, bus});
+    ASSERT_EQ(nif.set_ipv4_config({local_ip,
+                                   charon::netif::ipv4_address::from_octets(255U, 255U, 255U, 0U),
+                                   charon::netif::ipv4_address::any()}),
+              charon::core::error::ok);
+
+    charon::eth::ethernet_layer eth;
+    charon::arp::arp_layer arp({eth, bus, clk});
+    ASSERT_EQ(eth.register_handler(charon::eth::ethertype::arp, arp), charon::core::error::ok);
+
+    // Build an Ethernet+ARP request into the sole 1-slot pool buffer so 0 free slots remain.
+    charon::core::result<charon::core::packet_lease> req = pool.acquire(0U);
+    ASSERT_TRUE(req.has_value());
+    EXPECT_EQ(pool.available(), 0U);
+    charon::core::result<std::span<uint8_t>> raw =
+        req.value()->append(charon::eth::k_header_size + charon::arp::k_packet_size);
+    ASSERT_TRUE(raw.has_value());
+
+    const charon::eth::frame_header eth_hdr{
+        charon::netif::mac_address::broadcast(),
+        peer_mac,
+        static_cast<uint16_t>(charon::eth::ethertype::arp),
+    };
+    ASSERT_EQ(charon::eth::write_header(eth_hdr, raw.value().first(charon::eth::k_header_size)),
+              charon::core::error::ok);
+    const charon::arp::packet arp_req{
+        charon::arp::opcode::request,       peer_mac, peer_ip,
+        charon::netif::mac_address::zero(), local_ip,
+    };
+    ASSERT_EQ(charon::arp::write_packet(arp_req, raw.value().subspan(charon::eth::k_header_size)),
+              charon::core::error::ok);
+
+    // In-place reply reuses the inbound lease without needing a second buffer from the pool.
+    EXPECT_EQ(eth.on_rx(nif, std::move(req.value())), charon::core::error::ok);
+    EXPECT_EQ(arp.stats().tx_replies, 1U);
+    EXPECT_EQ(pool.available(), 1U);
+
+    charon::pal::mock::captured_frame reply_frame{};
+    ASSERT_TRUE(drv.pop_tx(reply_frame));
+    const charon::core::result<charon::eth::frame_header> parsed_eth =
+        charon::eth::parse_header(reply_frame.span());
+    ASSERT_TRUE(parsed_eth.has_value());
+    EXPECT_EQ(parsed_eth.value().dst, peer_mac);
+    const charon::core::result<charon::arp::packet> parsed_arp =
+        charon::arp::parse_packet(reply_frame.span().subspan(charon::eth::k_header_size));
+    ASSERT_TRUE(parsed_arp.has_value());
+    EXPECT_EQ(parsed_arp.value().op, charon::arp::opcode::reply);
+    EXPECT_EQ(parsed_arp.value().sender_ip, local_ip);
+    EXPECT_EQ(parsed_arp.value().target_ip, peer_ip);
+}

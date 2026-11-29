@@ -324,7 +324,31 @@ core::error arp_layer::on_eth_payload(netif::network_interface& nif,
 
     if (for_us && pkt.op == opcode::request)
     {
-        const core::error reply_err = send_reply(nif, pkt);
+        core::error reply_err = core::error::ok;
+        if (payload->headroom() >= eth::k_header_size && payload->length() >= k_packet_size)
+        {
+            const packet reply{
+                opcode::reply, nif.mac(), local_ip, pkt.sender_mac, pkt.sender_ip,
+            };
+            reply_err = payload->trim(k_packet_size);
+            if (reply_err == core::error::ok)
+            {
+                reply_err = write_packet(reply, payload->data());
+            }
+            if (reply_err == core::error::ok)
+            {
+                const eth::tx_params eth_tx{pkt.sender_mac, eth::ethertype::arp};
+                reply_err = m_eth.transmit(nif, eth_tx, std::move(payload));
+            }
+            if (reply_err == core::error::ok)
+            {
+                ++m_stats.tx_replies;
+            }
+        }
+        else
+        {
+            reply_err = send_reply(nif, pkt);
+        }
         if (reply_err != core::error::ok && first_err == core::error::ok)
         {
             first_err = reply_err;

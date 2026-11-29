@@ -721,3 +721,42 @@ TEST(tcp_engine, time_wait_retransmitted_fin_re_acks)
     EXPECT_EQ(f.tcp_a.state_of(client.value()), charon::tcp::tcp_state::time_wait);
     EXPECT_TRUE(f.drv_a.pop_tx(ack_frame));
 }
+
+TEST(tcp_engine, piggybacked_ack_suppression_and_tx_ring_wraparound)
+{
+    two_peer_fixture f;
+    f.wire_up();
+
+    stream_recorder client_obs;
+    tcp_echo_server server_obs(f.tcp_b, f.nif_b);
+
+    ASSERT_TRUE(f.tcp_b.listen({7000U, server_obs}).has_value());
+    const charon::core::result<charon::tcp::connection_handle> client =
+        f.tcp_a.connect(f.nif_a, {f.ip_b, 7000U, 50000U, client_obs});
+    ASSERT_TRUE(client.has_value());
+    f.pump();
+    ASSERT_EQ(f.tcp_a.state_of(client.value()), charon::tcp::tcp_state::established);
+
+    // Send 6 rounds of 900 bytes (> 4096 B TX ring capacity) so the 2-chunk memcpy wraps around
+    // the ring boundary, and verify server echoes each chunk in a single piggybacked segment.
+    std::array<uint8_t, 900> chunk{};
+    for (uint32_t round = 0U; round < 6U; ++round)
+    {
+        for (size_t i = 0U; i < chunk.size(); ++i)
+        {
+            chunk[i] = static_cast<uint8_t>(((round * 31U) + i) & 0xFFU);
+        }
+        const uint32_t srv_tx_before = f.tcp_b.stats().tx_segments;
+        client_obs.rx_len = 0U;
+
+        const charon::core::result<size_t> sent = f.tcp_a.send(f.nif_a, client.value(), chunk);
+        ASSERT_TRUE(sent.has_value());
+        EXPECT_EQ(sent.value(), chunk.size());
+        f.pump();
+
+        // Server must piggyback its ACK on the single echoed data segment (no extra pure ACK).
+        EXPECT_EQ(f.tcp_b.stats().tx_segments - srv_tx_before, 1U);
+        ASSERT_EQ(client_obs.rx_len, chunk.size());
+        EXPECT_TRUE(std::equal(chunk.begin(), chunk.end(), client_obs.rx_buf.begin()));
+    }
+}
