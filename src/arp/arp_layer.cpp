@@ -324,7 +324,34 @@ core::error arp_layer::on_eth_payload(netif::network_interface& nif,
 
     if (for_us && pkt.op == opcode::request)
     {
-        const core::error reply_err = send_reply(nif, pkt);
+        core::error reply_err = core::error::ok;
+        if (payload->headroom() >= eth::k_header_size && payload->length() >= k_packet_size)
+        {
+            reply_err = payload->trim(k_packet_size);
+            if (reply_err == core::error::ok)
+            {
+                reply_err = send_reply(nif, pkt, std::move(payload));
+            }
+        }
+        else
+        {
+            core::result<core::packet_lease> lease =
+                core::acquire_packet(nif.allocator(), eth::k_header_size);
+            if (!lease)
+            {
+                reply_err = lease.err();
+            }
+            else if (const core::result<std::span<uint8_t>> body =
+                         lease.value()->append(k_packet_size);
+                     !body)
+            {
+                reply_err = body.err();
+            }
+            else
+            {
+                reply_err = send_reply(nif, pkt, std::move(lease.value()));
+            }
+        }
         if (reply_err != core::error::ok && first_err == core::error::ok)
         {
             first_err = reply_err;
@@ -438,32 +465,20 @@ core::error arp_layer::send_request(netif::network_interface& nif,
     return core::error::ok;
 }
 
-core::error arp_layer::send_reply(netif::network_interface& nif, const packet& request) noexcept
+core::error arp_layer::send_reply(netif::network_interface& nif, const packet& request,
+                                  core::packet_lease lease) noexcept
 {
-    core::result<core::packet_lease> lease =
-        core::acquire_packet(nif.allocator(), eth::k_header_size);
-    if (!lease)
-    {
-        return lease.err();
-    }
-
-    core::result<std::span<uint8_t>> body = lease.value()->append(k_packet_size);
-    if (!body)
-    {
-        return body.err();
-    }
-
     const packet reply{
         opcode::reply, nif.mac(), nif.ipv4().address, request.sender_mac, request.sender_ip,
     };
-    const core::error write_err = write_packet(reply, body.value());
+    const core::error write_err = write_packet(reply, lease->data());
     if (write_err != core::error::ok)
     {
         return write_err;
     }
 
     const eth::tx_params params{request.sender_mac, eth::ethertype::arp};
-    const core::error tx_err = m_eth.transmit(nif, params, std::move(lease.value()));
+    const core::error tx_err = m_eth.transmit(nif, params, std::move(lease));
     if (tx_err != core::error::ok)
     {
         return tx_err;

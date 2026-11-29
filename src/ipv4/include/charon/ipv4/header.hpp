@@ -120,13 +120,19 @@ multicast_mac_for(const netif::ipv4_address mcast) noexcept
     }};
 }
 
-/// @brief Feed the 12-byte IPv4 pseudo-header into @p acc for UDP/TCP checksum computation.
-/// @param acc Checksum accumulator to update.
+/// @brief Compute the 32-bit host-order word sum of the 12-byte IPv4 pseudo-header.
 /// @param src Source IPv4 address.
 /// @param dst Destination IPv4 address.
-/// @param proto Upper-layer protocol number.
+/// @param proto Upper-layer protocol number (UDP or TCP).
 /// @param payload_len Length of the transport header + payload in octets.
-void add_pseudo_header(core::checksum_accumulator& acc, netif::ipv4_address src,
-                       netif::ipv4_address dst, protocol proto, uint16_t payload_len) noexcept;
+/// @return Pre-accumulated 32-bit word sum suitable for @ref core::internet_checksum_seeded.
+[[nodiscard]] constexpr uint32_t pseudo_header_sum(const netif::ipv4_address src,
+                                                   const netif::ipv4_address dst,
+                                                   const protocol proto,
+                                                   const uint16_t payload_len) noexcept
+{
+    return (src.value >> 16U) + (src.value & 0xFFFFU) + (dst.value >> 16U) + (dst.value & 0xFFFFU) +
+           static_cast<uint32_t>(proto) + static_cast<uint32_t>(payload_len);
+}
 
 } // namespace charon::ipv4

@@ -137,11 +137,9 @@ namespace
 uint16_t compute_ipv4_checksum(const ipv4_endpoints& endpoints,
                                const std::span<const uint8_t> tcp_segment) noexcept
 {
-    core::checksum_accumulator acc;
-    ipv4::add_pseudo_header(acc, endpoints.src, endpoints.dst, ipv4::protocol::tcp,
-                            static_cast<uint16_t>(tcp_segment.size()));
-    acc.add_bytes(tcp_segment);
-    return acc.finalize();
+    const uint32_t seed = ipv4::pseudo_header_sum(endpoints.src, endpoints.dst, ipv4::protocol::tcp,
+                                                  static_cast<uint16_t>(tcp_segment.size()));
+    return core::internet_checksum_seeded(seed, tcp_segment);
 }
 
 size_t encoded_options_size(const tcp_options& opts) noexcept
@@ -224,54 +222,57 @@ core::result<size_t> write_segment_header(const header& hdr, const ipv4_endpoint
     core::store_be16(tcp_segment.subspan<16U, 2U>(), 0U);
     core::store_be16(tcp_segment.subspan<18U, 2U>(), hdr.urgent_ptr);
 
-    size_t pos = k_min_header_size;
-    if (hdr.options.has_mss)
+    if (opt_len > 0U)
     {
-        tcp_segment[pos++] = static_cast<uint8_t>(option_kind::mss);
-        tcp_segment[pos++] = 4U;
-        core::store_be16(tcp_segment.subspan(pos, 2U).first<2U>(), hdr.options.mss);
-        pos += 2U;
-    }
-    if (hdr.options.has_window_scale)
-    {
-        tcp_segment[pos++] = static_cast<uint8_t>(option_kind::window_scale);
-        tcp_segment[pos++] = 3U;
-        tcp_segment[pos++] = std::min(hdr.options.window_scale, k_max_window_scale);
-    }
-    if (hdr.options.sack_permitted)
-    {
-        tcp_segment[pos++] = static_cast<uint8_t>(option_kind::sack_permitted);
-        tcp_segment[pos++] = 2U;
-    }
-    if (hdr.options.has_timestamps)
-    {
-        tcp_segment[pos++] = static_cast<uint8_t>(option_kind::timestamps);
-        tcp_segment[pos++] = 10U;
-        core::store_be32(tcp_segment.subspan(pos, 4U).first<4U>(), hdr.options.ts_val);
-        pos += 4U;
-        core::store_be32(tcp_segment.subspan(pos, 4U).first<4U>(), hdr.options.ts_ecr);
-        pos += 4U;
-    }
-    if (hdr.options.sack_count > 0U)
-    {
-        const size_t blocks = std::min<size_t>(hdr.options.sack_count, k_max_sack_blocks);
-        tcp_segment[pos++] = static_cast<uint8_t>(option_kind::sack);
-        tcp_segment[pos++] = static_cast<uint8_t>(2U + (blocks * 8U));
-        for (size_t i = 0U; i < blocks; ++i)
+        size_t pos = k_min_header_size;
+        if (hdr.options.has_mss)
         {
-            core::store_be32(tcp_segment.subspan(pos, 4U).first<4U>(),
-                             hdr.options.sack_blocks[i].left_edge);
+            tcp_segment[pos++] = static_cast<uint8_t>(option_kind::mss);
+            tcp_segment[pos++] = 4U;
+            core::store_be16(tcp_segment.subspan(pos, 2U).first<2U>(), hdr.options.mss);
+            pos += 2U;
+        }
+        if (hdr.options.has_window_scale)
+        {
+            tcp_segment[pos++] = static_cast<uint8_t>(option_kind::window_scale);
+            tcp_segment[pos++] = 3U;
+            tcp_segment[pos++] = std::min(hdr.options.window_scale, k_max_window_scale);
+        }
+        if (hdr.options.sack_permitted)
+        {
+            tcp_segment[pos++] = static_cast<uint8_t>(option_kind::sack_permitted);
+            tcp_segment[pos++] = 2U;
+        }
+        if (hdr.options.has_timestamps)
+        {
+            tcp_segment[pos++] = static_cast<uint8_t>(option_kind::timestamps);
+            tcp_segment[pos++] = 10U;
+            core::store_be32(tcp_segment.subspan(pos, 4U).first<4U>(), hdr.options.ts_val);
             pos += 4U;
-            core::store_be32(tcp_segment.subspan(pos, 4U).first<4U>(),
-                             hdr.options.sack_blocks[i].right_edge);
+            core::store_be32(tcp_segment.subspan(pos, 4U).first<4U>(), hdr.options.ts_ecr);
             pos += 4U;
         }
-    }
+        if (hdr.options.sack_count > 0U)
+        {
+            const size_t blocks = std::min<size_t>(hdr.options.sack_count, k_max_sack_blocks);
+            tcp_segment[pos++] = static_cast<uint8_t>(option_kind::sack);
+            tcp_segment[pos++] = static_cast<uint8_t>(2U + (blocks * 8U));
+            for (size_t i = 0U; i < blocks; ++i)
+            {
+                core::store_be32(tcp_segment.subspan(pos, 4U).first<4U>(),
+                                 hdr.options.sack_blocks[i].left_edge);
+                pos += 4U;
+                core::store_be32(tcp_segment.subspan(pos, 4U).first<4U>(),
+                                 hdr.options.sack_blocks[i].right_edge);
+                pos += 4U;
+            }
+        }
 
-    // Pad remaining option bytes with EOL (0x00) to the 4-byte boundary.
-    while (pos < header_len)
-    {
-        tcp_segment[pos++] = static_cast<uint8_t>(option_kind::eol);
+        // Pad remaining option bytes with EOL (0x00) to the 4-byte boundary.
+        while (pos < header_len)
+        {
+            tcp_segment[pos++] = static_cast<uint8_t>(option_kind::eol);
+        }
     }
 
     const uint16_t csum = compute_ipv4_checksum(endpoints, tcp_segment);

@@ -102,14 +102,4 @@ core::error write_header(const header& hdr, const std::span<uint8_t> out) noexce
     return core::error::ok;
 }
 
-void add_pseudo_header(core::checksum_accumulator& acc, const netif::ipv4_address src,
-                       const netif::ipv4_address dst, const protocol proto,
-                       const uint16_t payload_len) noexcept
-{
-    acc.add_u32(src.value);
-    acc.add_u32(dst.value);
-    acc.add_u16(static_cast<uint16_t>(proto));
-    acc.add_u16(payload_len);
-}
-
 } // namespace charon::ipv4

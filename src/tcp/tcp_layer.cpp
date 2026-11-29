@@ -7,6 +7,7 @@
 #include "charon/tcp/seq.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <utility>
 
 namespace charon::tcp
@@ -209,10 +210,12 @@ core::result<size_t> tcp_layer::send(netif::network_interface& nif, const connec
     }
 
     const size_t to_copy = std::min(data.size(), free_space);
-    for (size_t i = 0U; i < to_copy; ++i)
+    const size_t tail = (conn->tx_head + conn->tx_len) % k_tx_buffer_size;
+    const size_t first_chunk = std::min(to_copy, k_tx_buffer_size - tail);
+    std::memcpy(conn->tx_buf.data() + tail, data.data(), first_chunk);
+    if (to_copy > first_chunk)
     {
-        const size_t pos = (conn->tx_head + conn->tx_len + i) % k_tx_buffer_size;
-        conn->tx_buf[pos] = data[i];
+        std::memcpy(conn->tx_buf.data(), data.data() + first_chunk, to_copy - first_chunk);
     }
     conn->tx_len += to_copy;
 
@@ -817,10 +820,17 @@ core::error tcp_layer::on_ipv4_payload(netif::network_interface& nif, const ipv4
             send_ack = true;
             if (conn->observer != nullptr)
             {
+                const uint32_t snd_nxt_before = conn->snd_nxt;
                 conn->observer->on_tcp_data(handle, seg_data);
                 if (conn->state == tcp_state::closed || conn->generation != handle.generation)
                 {
                     return core::error::ok;
+                }
+                // Any outbound segment emitted by send()/close() inside the callback carries the
+                // updated rcv_nxt (invariant: send() only advances snd_nxt when flush_tx succeeds).
+                if (conn->snd_nxt != snd_nxt_before)
+                {
+                    send_ack = false;
                 }
             }
         }
@@ -854,21 +864,28 @@ core::error tcp_layer::on_ipv4_payload(netif::network_interface& nif, const ipv4
         }
     }
 
+    // Flush any remaining queued TX bytes / FIN now that window or cwnd may have opened.
+    // Outbound data/FIN segments carry k_flag_ack with the updated rcv_nxt, superseding a pure ACK.
+    const uint32_t snd_nxt_before_flush = conn->snd_nxt;
+    const core::error flush_err = flush_tx(nif, *conn, now_ms);
+    if (conn->snd_nxt != snd_nxt_before_flush)
+    {
+        send_ack = false;
+    }
+
+    core::error first_err = flush_err;
     if (send_ack)
     {
         const core::error ack_err =
             send_segment(nif, *conn, conn->snd_nxt, conn->rcv_nxt, k_flag_ack, {}, {});
-        if (ack_err != core::error::ok)
+        if (ack_err != core::error::ok && first_err == core::error::ok)
         {
-            return ack_err;
+            first_err = ack_err;
         }
     }
-
-    // Flush any remaining queued TX bytes / FIN now that window or cwnd may have opened.
-    const core::error flush_err = flush_tx(nif, *conn, now_ms);
-    if (flush_err != core::error::ok)
+    if (first_err != core::error::ok)
     {
-        return flush_err;
+        return first_err;
     }
 
     if (notify_fin && conn->observer != nullptr && conn->generation == handle.generation)

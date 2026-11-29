@@ -65,3 +65,20 @@ Keeping the clean runtime-polymorphic SOLID architecture was chosen over moving 
 - **Full-Stack UDP RX (64 B / 1024 B):** `charon 86.6 / 150 ns` vs `lwIP 78.6 / 96.6 ns` — within **8.0 ns (10%) on 64 B** (down from 49% in PR #22).
 - **Full-Stack ICMPv4 Echo (64 B):** `charon 118 ns (8.51 M pkt/s)` vs `lwIP 83.0 ns` — down from `142 ns` in PR #22.
 - **ARM Cortex-M4F Flash:** **`41,670 B` (`40.7 KiB`)**, **0 B** static RAM, **0** forbidden symbols across 16 archives, **104/104** tests passing under Debug + ASan/UBSan.
+
+## Full-Stack ARP & TCP Benchmarks vs. lwIP 2.2.0 + TCP/ARP Hot-Path Wins (PR #24)
+
+### Changes
+- **Head-to-head ARP & TCP Echo benchmarks** (`benchmarks/bench_charon_vs_lwip.cpp`): Added `bench_arp_reply_{charon,lwip}` (ARP Request → Reply over Ethernet) and `bench_tcp_echo_{charon,lwip}` (2-peer full-stack Eth+IPv4+ARP+TCP echo at 512 B and 1024 B over a zero-allocation static frame queue).
+- **2-chunk `std::memcpy` TCP TX ring copy** (`src/tcp/tcp_layer.cpp`): Replaced the byte-by-byte modulo copy loop in `tcp_layer::send` with a 2-chunk `std::memcpy`.
+- **Piggybacked TCP ACK suppression** (`src/tcp/tcp_layer.cpp`): Tracked `conn->snd_nxt` across `on_tcp_data` and `flush_tx` so when an outbound data/FIN segment already carries `k_flag_ack` with the updated `conn->rcv_nxt`, the redundant standalone pure ACK segment is suppressed.
+- **Seeded TCP checksum & option fast path** (`src/tcp/header.cpp`): Switched `tcp::compute_ipv4_checksum` to `core::internet_checksum_seeded` and guarded option serialization behind `if (opt_len > 0U)`.
+- **Zero-copy in-place ARP Reply** (`src/arp/arp_layer.cpp`): Reused the inbound packet lease in-place for ARP replies when `headroom() >= eth::k_header_size && length() >= k_packet_size`, eliminating the second pool acquire/free.
+
+### Measured Impact (same host/compilers as PR #22, 5-run CPU medians)
+- **Full-Stack TCP Echo (512 B / 1024 B):** Dropped from `1,557 / 2,500 ns` down to **`698 / 832 ns`** (**2.2–3.0× faster**), beating `lwIP 2.2.0` (`738 / 870 ns`) by **1.06× / 1.05×** (**1.37 / 2.29 GiB/s** bidirectional full-stack throughput).
+- **RFC 1071 Checksum (64 / 512 / 1460 B):** `charon` **`6.66 / 26.6 / 70.8 ns`** vs `lwIP` `8.70 / 34.3 / 76.8 ns` — **`charon` 1.31× / 1.29× / 1.08× faster**.
+- **Packet Pool Alloc + Free:** `charon` **`10.0 ns`** vs `lwIP` `10.7 ns` — **`charon` 1.07× faster**.
+- **Full-Stack UDP TX (64 B / 1024 B):** `charon` **`65.6` / 107 ns** vs `lwIP` `77.3` / **103 ns** (`charon` **1.18× faster** on 64 B, within 4 ns on 1024 B).
+- **Full-Stack ARP Request → Reply:** `charon 108 ns (9.23 M pkt/s)` vs `lwIP 63.5 ns`.
+- **ARM Cortex-M4F Flash:** **`41,710 B` (`40.7 KiB`)**, **0 B** static RAM, **0** forbidden symbols across 16 archives, **106/106** tests passing under Debug + ASan/UBSan.
