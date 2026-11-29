@@ -43,6 +43,11 @@ const udp_stats& udp_layer::stats() const noexcept
     return m_stats;
 }
 
+size_t udp_layer::bound_count() const noexcept
+{
+    return static_cast<size_t>(m_bound_count);
+}
+
 // ── endpoint management ──────────────────────────────────────
 
 core::result<uint16_t> udp_layer::bind(const bind_params& params) noexcept

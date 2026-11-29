@@ -383,6 +383,8 @@ def test_link_flap_and_reconnect(faults: FaultController) -> dict[str, Any]:
 
 def test_connection_pool_exhaustion_recovery() -> dict[str, Any]:
     t0 = time.monotonic()
+    # Allow any final ACK from the preceding link-flap test to transition LAST_ACK -> CLOSED.
+    time.sleep(0.05)
     # Open 10 simultaneous sockets against charon_device (8-TCB capacity: 1 listener + 7 active),
     # verify all 7 accept slots saturate and excess connections are rejected, then close all.
     sockets: list[socket.socket] = []

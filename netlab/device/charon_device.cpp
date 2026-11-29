@@ -34,6 +34,7 @@
 
 #include <arpa/inet.h>
 #include <poll.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -1057,7 +1058,41 @@ struct device_runtime_metrics
     size_t pool_capacity{0U};
     size_t pool_available_end{0U};
     size_t pool_min_available{0U};
+    size_t tcp_active_end{0U};
+    size_t tcp6_active_end{0U};
+    size_t udp_bound_end{0U};
+    size_t udp6_bound_end{0U};
+    size_t arp_entries_end{0U};
+    size_t arp_pending_end{0U};
+    size_t dns_cache_end{0U};
+    size_t dns_pending_end{0U};
+    size_t reassembly_active_end{0U};
+    bool rss_valid{false};
+    uint64_t rss_kib{0U};
 };
+
+[[nodiscard]] charon::core::result<uint64_t> read_self_rss_kib() noexcept
+{
+    FILE* const fp = std::fopen("/proc/self/statm", "rb");
+    if (fp == nullptr)
+    {
+        return charon::core::error::io_error;
+    }
+    unsigned long long vm_pages = 0ULL;
+    unsigned long long rss_pages = 0ULL;
+    const int matched = std::fscanf(fp, "%llu %llu", &vm_pages, &rss_pages);
+    const bool closed = (std::fclose(fp) == 0);
+    if (!closed || matched != 2)
+    {
+        return charon::core::error::io_error;
+    }
+    const long page_sz = ::sysconf(_SC_PAGESIZE);
+    if (page_sz <= 0)
+    {
+        return charon::core::error::io_error;
+    }
+    return (static_cast<uint64_t>(rss_pages) * static_cast<uint64_t>(page_sz)) / 1024U;
+}
 
 struct device_metrics_view
 {
@@ -1140,6 +1175,21 @@ struct device_metrics_view
                                           rt.igmp_service_errors + rt.dhcp_service_errors +
                                           rt.dns_service_errors + rt.sntp_service_errors +
                                           rt.mqtt_service_errors;
+
+    std::array<char, 24U> rss_str{};
+    if (rt.rss_valid)
+    {
+        const int rn = std::snprintf(rss_str.data(), rss_str.size(), "%llu",
+                                     static_cast<unsigned long long>(rt.rss_kib));
+        if (rn <= 0 || static_cast<size_t>(rn) >= rss_str.size())
+        {
+            std::memcpy(rss_str.data(), "null", 5U);
+        }
+    }
+    else
+    {
+        std::memcpy(rss_str.data(), "null", 5U);
+    }
 
     const int n = std::fprintf(
         fp,
@@ -1302,6 +1352,18 @@ struct device_metrics_view
         "    \"verified_bytes\": %u,\n"
         "    \"mismatch_count\": %u,\n"
         "    \"close_errors\": %u\n"
+        "  },\n"
+        "  \"resources\": {\n"
+        "    \"tcp_active_end\": %zu,\n"
+        "    \"tcp6_active_end\": %zu,\n"
+        "    \"udp_bound_end\": %zu,\n"
+        "    \"udp6_bound_end\": %zu,\n"
+        "    \"arp_entries_end\": %zu,\n"
+        "    \"arp_pending_end\": %zu,\n"
+        "    \"dns_cache_end\": %zu,\n"
+        "    \"dns_pending_end\": %zu,\n"
+        "    \"reassembly_active_end\": %zu,\n"
+        "    \"rss_kib\": %s\n"
         "  }\n"
         "}\n",
         static_cast<unsigned long long>(rt.elapsed_ms),
@@ -1370,7 +1432,10 @@ struct device_metrics_view
         cfg.has_tls_echo ? "true" : "false", mv.tls_compiled ? "true" : "false",
         mv.tls_done ? "true" : "false", mv.tls_ok ? "true" : "false",
         mv.tls_handshake ? "true" : "false", charon::core::to_string(mv.tls_err).data(),
-        mv.tls_verified_bytes, mv.tls_mismatch_count, mv.tls_close_errors);
+        mv.tls_verified_bytes, mv.tls_mismatch_count, mv.tls_close_errors, rt.tcp_active_end,
+        rt.tcp6_active_end, rt.udp_bound_end, rt.udp6_bound_end, rt.arp_entries_end,
+        rt.arp_pending_end, rt.dns_cache_end, rt.dns_pending_end, rt.reassembly_active_end,
+        rss_str.data());
     const bool close_ok = (std::fclose(fp) == 0);
     if (n < 0 || !close_ok)
     {
@@ -1884,6 +1949,21 @@ int main(const int argc, char* const* const argv)
 
     rt.elapsed_ms = clk.now_ms() - start_ms;
     rt.pool_available_end = pool.available();
+    rt.tcp_active_end = tcp.active_count();
+    rt.tcp6_active_end = tcp6.active_count();
+    rt.udp_bound_end = udp.bound_count();
+    rt.udp6_bound_end = udp6.bound_count();
+    rt.arp_entries_end = arp.entry_count();
+    rt.arp_pending_end = arp.pending_count();
+    rt.dns_cache_end = dns_res.cache_count();
+    rt.dns_pending_end = dns_res.pending_count();
+    rt.reassembly_active_end = reassembler.active_slots();
+    const charon::core::result<uint64_t> rss = read_self_rss_kib();
+    if (rss.has_value())
+    {
+        rt.rss_valid = true;
+        rt.rss_kib = rss.value();
+    }
 
     device_metrics_view mv{
         eth.stats(),

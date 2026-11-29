@@ -35,6 +35,11 @@ const udp_stats& udp6_layer::stats() const noexcept
     return m_stats;
 }
 
+size_t udp6_layer::bound_count() const noexcept
+{
+    return static_cast<size_t>(m_bound_count);
+}
+
 // ── endpoint management ──────────────────────────────────────
 
 core::result<uint16_t> udp6_layer::bind(const bind6_params& params) noexcept
@@ -62,6 +67,7 @@ core::result<uint16_t> udp6_layer::bind(const bind6_params& params) noexcept
             ep.port = port;
             ep.local_ip = params.local_ip;
             ep.observer = &params.observer;
+            ++m_bound_count;
             return port;
         }
     }
@@ -77,6 +83,7 @@ core::error udp6_layer::unbind(const uint16_t local_port,
         if (ep.bound && ep.port == local_port && ep.local_ip == local_ip)
         {
             ep = {};
+            --m_bound_count;
             return core::error::ok;
         }
     }

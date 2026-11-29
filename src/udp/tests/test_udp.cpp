@@ -527,7 +527,9 @@ TEST(udp_layer, endpoint_metadata_single_wildcard_and_unbind_transitions)
     EXPECT_EQ(rec_b.count, 3U);
 
     // Unbind last remaining endpoint -> back to 0 bound endpoints.
+    EXPECT_EQ(udp.bound_count(), 1U);
     ASSERT_EQ(udp.unbind(6001U), charon::core::error::ok);
+    EXPECT_EQ(udp.bound_count(), 0U);
     EXPECT_EQ(send_to_port(6001U), charon::core::error::ok);
     EXPECT_EQ(rec_b.count, 3U);
     EXPECT_EQ(udp.stats().rx_no_port, 4U);
