@@ -104,6 +104,16 @@ struct ipv4_endpoints
     netif::ipv4_address dst{}; ///< IPv4 destination address.
 };
 
+/// @brief Default IPv6 MSS when peer omits the MSS option (RFC 8200 min MTU 1280 - 60 = 1220).
+inline constexpr uint16_t k_default_ipv6_mss = 1220U;
+
+/// @brief Source and destination IPv6 addresses for RFC 8200 Section 8.1 TCP checksum calculation.
+struct ipv6_endpoints
+{
+    netif::ipv6_address src{}; ///< IPv6 source address.
+    netif::ipv6_address dst{}; ///< IPv6 destination address.
+};
+
 // ── checksum & options helpers ───────────────────────────────
 
 /// @brief Compute the RFC 9293 / RFC 1071 16-bit TCP checksum over the IPv4 pseudo-header and
@@ -113,6 +123,14 @@ struct ipv4_endpoints
 /// @pre `tcp_segment.size() <= 65535` (IPv4 maximum datagram payload limit).
 /// @return 16-bit checksum in host byte order (0x0000 indicates valid checksum on verification).
 [[nodiscard]] uint16_t compute_ipv4_checksum(const ipv4_endpoints& endpoints,
+                                             std::span<const uint8_t> tcp_segment) noexcept;
+
+/// @brief Compute the RFC 9293 / RFC 8200 Section 8.1 16-bit TCP checksum over the IPv6
+///        pseudo-header and complete TCP segment.
+/// @param endpoints Source and destination IPv6 addresses.
+/// @param tcp_segment Complete TCP segment bytes (header + payload).
+/// @return 16-bit checksum in host byte order (0x0000 indicates valid checksum on verification).
+[[nodiscard]] uint16_t compute_ipv6_checksum(const ipv6_endpoints& endpoints,
                                              std::span<const uint8_t> tcp_segment) noexcept;
 
 /// @brief Compute the 4-byte-aligned wire length required to serialize @p opts (0..40 bytes).
@@ -128,6 +146,14 @@ struct ipv4_endpoints
 [[nodiscard]] core::result<header> parse_header(const ipv4_endpoints& endpoints,
                                                 std::span<const uint8_t> tcp_segment) noexcept;
 
+/// @brief Parse and validate a TCP header, its IPv6 pseudo-header checksum, and its TCP options.
+/// @param endpoints Source and destination IPv6 addresses for checksum verification.
+/// @param tcp_segment Complete IPv6 payload beginning at the TCP header.
+/// @return Decoded @ref header, @ref core::error::invalid_length, @ref core::error::bad_checksum,
+///         or @ref core::error::malformed_packet.
+[[nodiscard]] core::result<header> parse_header(const ipv6_endpoints& endpoints,
+                                                std::span<const uint8_t> tcp_segment) noexcept;
+
 /// @brief Serialize a TCP header + options into @p tcp_segment and populate its RFC 9293 checksum.
 /// @param hdr Header fields and options to serialize (checksum and header_bytes are computed).
 /// @param endpoints Source and destination IPv4 addresses for checksum calculation.
@@ -135,6 +161,15 @@ struct ipv4_endpoints
 /// @return Written header length in bytes (20..60) on success, or @ref core::error::invalid_length.
 [[nodiscard]] core::result<size_t> write_segment_header(const header& hdr,
                                                         const ipv4_endpoints& endpoints,
+                                                        std::span<uint8_t> tcp_segment) noexcept;
+
+/// @brief Serialize a TCP header + options into @p tcp_segment and populate its IPv6 checksum.
+/// @param hdr Header fields and options to serialize (checksum and header_bytes are computed).
+/// @param endpoints Source and destination IPv6 addresses for checksum calculation.
+/// @param tcp_segment Complete TCP segment buffer (header + payload already placed after header).
+/// @return Written header length in bytes (20..60) on success, or @ref core::error::invalid_length.
+[[nodiscard]] core::result<size_t> write_segment_header(const header& hdr,
+                                                        const ipv6_endpoints& endpoints,
                                                         std::span<uint8_t> tcp_segment) noexcept;
 
 } // namespace charon::tcp
