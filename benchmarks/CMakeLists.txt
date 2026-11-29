@@ -106,3 +106,30 @@ target_link_libraries(charon_ram_report PRIVATE
     charon::tcp
     charon::udp
 )
+
+if(CHARON_ENABLE_MBEDTLS OR CHARON_ENABLE_WOLFSSL)
+    add_executable(bench_tls
+        bench_tls.cpp
+    )
+    target_compile_features(bench_tls PRIVATE cxx_std_20)
+    charon_apply_warnings(bench_tls)
+    target_link_libraries(bench_tls PRIVATE
+        benchmark::benchmark
+        charon::arp
+        charon::core
+        charon::eth
+        charon::ipv4
+        charon::netif
+        charon::pal
+        charon::tcp
+        charon::tls
+    )
+    if(CHARON_ENABLE_MBEDTLS)
+        target_compile_definitions(bench_tls PRIVATE CHARON_HAS_MBEDTLS=1)
+        target_link_libraries(bench_tls PRIVATE charon::tls_mbedtls)
+    endif()
+    if(CHARON_ENABLE_WOLFSSL)
+        target_compile_definitions(bench_tls PRIVATE CHARON_HAS_WOLFSSL=1)
+        target_link_libraries(bench_tls PRIVATE charon::tls_wolfssl)
+    endif()
+endif()

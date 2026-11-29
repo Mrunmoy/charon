@@ -29,6 +29,19 @@ Measured on x86_64 Linux (12-core host, `--benchmark_repetitions=5 --benchmark_m
 
 > **Notes on full-stack numbers:** Absolute nanoseconds vary with host CPU frequency scaling and background load across separate runs (see [docs/journal/perf-arm-and-lwip-benchmarks.md](journal/perf-arm-and-lwip-benchmarks.md) for host/compiler details and run-to-run variance), so always compare `charon` against `lwIP 2.2.0` within the same `--benchmark_repetitions=5` invocation; differences vs. prior snapshots on untouched microbenchmarks (e.g., checksum and pool alloc) reflect host turbo/load state rather than code changes. On the 2-peer TCP echo benchmark, `charon`'s client sink sends an immediate pure ACK (**3.0 frames/iteration** reported via `frames_per_iter`), whereas lwIP does not run `tcp_tmr` and delays/coalesces client ACKs (**2.33–2.5 frames/iteration**); this sweep measured a 1.15–1.18× lead (earlier sweeps measured ~1.05× / near parity). On embedded Ethernet links (100 Mbps = ~148 kpkt/s max, 1 Gbps = ~1.48 Mpkt/s max), `charon` processes **10.14–18.69 Mpkt/s** (and **1.47–2.48 GiB/s** full-stack 2-peer TCP echo) on host while preserving strict bounds checking, zero raw struct casts, and zero global mutable state.
 
+## 2b. TLS Backend Microbenchmarks: Mbed TLS 3.6.2 vs. wolfSSL 5.7.6 over `charon::tcp` (`-O3`)
+
+Measured on x86_64 Linux (`benchmarks/bench_tls.cpp`, `--benchmark_repetitions=5`, **median** CPU time reported) running full ECDSA P-256 certificate verification and encrypted echo round-trips over two-peer `charon::tcp::tcp_layer`:
+
+| Benchmark (2-peer `charon::tcp`) | Mbed TLS 3.6.2 Median | Mbed TLS Rate | wolfSSL 5.7.6 Median | wolfSSL Rate | Relative |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| Full ECDSA P-256 Handshake | 7.39 ms | 135.4 /s | **4.42 ms** | **226.2 /s** | `wolfSSL` 1.67× faster |
+| Encrypted Echo (64 B) | **4.38 µs** | **27.85 MiB/s** (228.1 k/s) | 5.19 µs | 23.54 MiB/s (192.8 k/s) | `Mbed TLS` 1.18× faster |
+| Encrypted Echo (1024 B) | **15.56 µs** | **125.52 MiB/s** (64.3 k/s) | 32.81 µs | 59.53 MiB/s (30.5 k/s) | `Mbed TLS` 2.11× faster |
+| Encrypted Echo (4096 B) | **60.51 µs** | **129.11 MiB/s** (16.5 k/s) | 128.54 µs | 60.78 MiB/s (7.8 k/s) | `Mbed TLS` 2.12× faster |
+
+> **Notes:** Both libraries were built with their default CMake release configurations (`-O3`). wolfSSL's SP-math ECC P-256 implementation drives 1.67× faster full handshakes, while Mbed TLS enables x86_64 AES-NI by default for ~2.1× higher bulk record throughput (wolfSSL defaults to portable C AES unless `WOLFSSL_AESNI` is enabled). Both adapters (`charon::tls_mbedtls` and `charon::tls_wolfssl`) also pass cross-backend interoperability tests (`mbedtls_session` ↔ `wolfssl_session`).
+
 ## 3. ARM Cortex-M4F Thumb-2 Static Archive Footprint (`MinSizeRel`, `-Os`)
 
 Measured directly with `arm-none-eabi-size` (`arm-none-eabi-g++ 12.3.1`, `-ffunction-sections -fdata-sections`). `libcharon_pal_linux.a` is excluded on bare-metal ARM builds; final linked firmware images apply `--gc-sections` dead-code elimination.
@@ -39,19 +52,21 @@ Measured directly with `arm-none-eabi-size` (`arm-none-eabi-g++ 12.3.1`, `-ffunc
 | `libcharon_netif.a` | 472 | 0 | 0 | 472 | 0 |
 | `libcharon_eth.a` | 1,248 | 0 | 0 | 1,248 | 0 |
 | `libcharon_arp.a` | 3,148 | 0 | 0 | 3,148 | 0 |
-| `libcharon_ipv4.a` | 1,674 | 0 | 0 | 1,674 | 0 |
+| `libcharon_ipv4.a` | 3,948 | 0 | 0 | 3,948 | 0 |
 | `libcharon_icmp.a` | 1,052 | 0 | 0 | 1,052 | 0 |
-| `libcharon_udp.a` | 1,744 | 0 | 0 | 1,744 | 0 |
+| `libcharon_udp.a` | 3,582 | 0 | 0 | 3,582 | 0 |
 | `libcharon_acd.a` | 1,230 | 0 | 0 | 1,230 | 0 |
 | `libcharon_dhcp.a` | 3,706 | 0 | 0 | 3,706 | 0 |
 | `libcharon_dns.a` | 3,838 | 0 | 0 | 3,838 | 0 |
-| `libcharon_tcp.a` | 8,289 | 0 | 0 | 8,289 | 0 |
+| `libcharon_tcp.a` | 16,527 | 0 | 0 | 16,527 | 0 |
 | `libcharon_ipv6.a` | 2,422 | 0 | 0 | 2,422 | 0 |
 | `libcharon_icmpv6.a` | 5,898 | 0 | 0 | 5,898 | 0 |
 | `libcharon_igmp.a` | 1,476 | 0 | 0 | 1,476 | 0 |
 | `libcharon_sntp.a` | 1,600 | 0 | 0 | 1,600 | 0 |
 | `libcharon_http.a` | 2,613 | 0 | 0 | 2,613 | 0 |
-| **Total (16 archives, ARM Cortex-M4F `-Os`)** | **40,770** | **0** | **0** | **40,770** | **0** |
+| `libcharon_mqtt.a` | 6,280 | 0 | 0 | 6,280 | 0 |
+| `libcharon_mdns.a` | 4,645 | 0 | 0 | 4,645 | 0 |
+| **Total (18 archives, ARM Cortex-M4F `-Os`)** | **64,045** | **0** | **0** | **64,045** | **0** |
 
 ## 4. Why Library Static RAM is `0 B` — Caller-Owned Instance RAM (`sizeof`)
 

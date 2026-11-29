@@ -19,6 +19,8 @@ option(CHARON_BUILD_BENCHMARKS "Build Google Benchmark charon vs lwIP 2.2.0 suit
 option(CHARON_ENABLE_SANITIZERS "Enable ASan and UBSan on host builds" OFF)
 option(CHARON_ENABLE_LINUX_ADAPTER "Build Linux TAP platform adapter" ON)
 option(CHARON_ENABLE_LIBFUZZER "Build standalone libFuzzer parser target (requires Clang)" OFF)
+option(CHARON_ENABLE_MBEDTLS "Build Mbed TLS 3.6 backend adapter (charon::tls_mbedtls)" OFF)
+option(CHARON_ENABLE_WOLFSSL "Build wolfSSL backend adapter (charon::tls_wolfssl)" OFF)
 
 set(CHARON_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
