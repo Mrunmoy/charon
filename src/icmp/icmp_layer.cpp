@@ -129,7 +129,11 @@ core::error icmp_layer::on_ipv4_payload(netif::network_interface& nif, const ipv
             const uint16_t csum = core::checksum_adjust(hdr.checksum, k_old_word, k_new_word);
             icmp_buf[2] = static_cast<uint8_t>((csum >> 8U) & 0xFFU);
             icmp_buf[3] = static_cast<uint8_t>(csum & 0xFFU);
-            const ipv4::tx_params ip_tx{ip_hdr.src, ipv4::protocol::icmp};
+            ipv4::tx_params ip_tx{ip_hdr.src, ipv4::protocol::icmp};
+            if (icmp_buf.size() + ipv4::k_min_header_size > nif.mtu())
+            {
+                ip_tx.dont_fragment = false;
+            }
             tx_err = m_ipv4.transmit(nif, ip_tx, std::move(payload));
             if (tx_err != core::error::ok)
             {
@@ -221,7 +225,11 @@ core::error icmp_layer::transmit_echo(netif::network_interface& nif, const netif
         return write_err;
     }
 
-    const ipv4::tx_params ip_tx{dst, ipv4::protocol::icmp};
+    ipv4::tx_params ip_tx{dst, ipv4::protocol::icmp};
+    if (k_header_size + echo_data.size() + ipv4::k_min_header_size > nif.mtu())
+    {
+        ip_tx.dont_fragment = false;
+    }
     const core::error tx_err = m_ipv4.transmit(nif, ip_tx, std::move(lease.value()));
     if (tx_err != core::error::ok)
     {

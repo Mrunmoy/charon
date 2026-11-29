@@ -60,8 +60,9 @@ public:
     /// @brief Fixed compile-time capacity of concurrent incomplete IPv4 datagrams.
     static constexpr size_t k_max_slots = 4U;
 
-    /// @brief Maximum reassembled IPv4 payload length in bytes.
-    static constexpr size_t k_max_datagram_size = 1500U;
+    /// @brief Maximum reassembled IPv4 payload length in bytes (handles multi-fragment 1500-MTU
+    /// packets).
+    static constexpr size_t k_max_datagram_size = 4096U;
 
     /// @brief Maximum number of disjoint RFC 815 holes tracked per in-progress datagram.
     static constexpr size_t k_max_holes = 8U;

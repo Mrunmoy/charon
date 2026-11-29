@@ -25,6 +25,7 @@ jobs:
           if [ -d examples ]; then DIRS="$DIRS examples"; fi
           if [ -d fuzz ]; then DIRS="$DIRS fuzz"; fi
           if [ -d benchmarks ]; then DIRS="$DIRS benchmarks"; fi
+          if [ -d netlab ]; then DIRS="$DIRS netlab"; fi
           find $DIRS -type f \( -name "*.hpp" -o -name "*.cpp" \) -exec clang-format --dry-run --Werror {} +
 
       - name: Check no relative includes
@@ -33,6 +34,7 @@ jobs:
           if [ -d examples ]; then DIRS="$DIRS examples/"; fi
           if [ -d fuzz ]; then DIRS="$DIRS fuzz/"; fi
           if [ -d benchmarks ]; then DIRS="$DIRS benchmarks/"; fi
+          if [ -d netlab ]; then DIRS="$DIRS netlab/"; fi
           ! grep -rn '#include.*\.\.' $DIRS
 
       - name: Configure and test (host-debug)
@@ -40,6 +42,17 @@ jobs:
           cmake --preset host-debug
           cmake --build --preset host-debug
           ctest --preset host-debug --output-on-failure
+
+      - name: NetLab M1 — Independent Linux Kernel Interop (rootless TAP)
+        run: |
+          if [ -r /dev/net/tun ] && [ -w /dev/net/tun ] && unshare -Unr true 2>/dev/null; then
+            python3 netlab/harness/run_m1_interop.py \
+              --device-bin build/host-debug/netlab/charon_device \
+              --report-out build/host-debug/netlab_m1_report.json
+          else
+            echo "::warning::Skipping NetLab M1 interop: /dev/net/tun or rootless unshare -Unr unavailable on this runner."
+            exit 1
+          fi
 
       - name: Configure and test (host-sanitizers)
         run: |

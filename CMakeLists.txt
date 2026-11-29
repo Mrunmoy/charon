@@ -54,6 +54,11 @@ if(CHARON_BUILD_EXAMPLES AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/CMakeL
     add_subdirectory(examples)
 endif()
 
+if(CHARON_ENABLE_LINUX_ADAPTER AND NOT CMAKE_CROSSCOMPILING
+   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/netlab/CMakeLists.txt")
+    add_subdirectory(netlab)
+endif()
+
 if(CHARON_BUILD_BENCHMARKS AND NOT CMAKE_CROSSCOMPILING
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/CMakeLists.txt")
     add_subdirectory(benchmarks)
