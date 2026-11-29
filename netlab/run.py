@@ -34,6 +34,7 @@ SUITES: dict[str, Path] = {
     "m3": HARNESS_DIR / "run_m3_protocols.py",
     "scale": HARNESS_DIR / "run_m5_scale.py",
     "compare": HARNESS_DIR / "run_m6_compare.py",
+    "soak": HARNESS_DIR / "run_m7_soak.py",
 }
 
 ALL_SUITES: list[str] = ["m1", "m2", "m3", "scale"]
@@ -139,6 +140,8 @@ def run_in_docker(args: argparse.Namespace) -> int:
         str(args.seed),
         "--devices",
         str(args.devices),
+        "--duration",
+        args.duration,
         "--artifacts-dir",
         "/artifacts",
     ]
@@ -149,7 +152,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Charon NetLab Unified CLI")
     parser.add_argument(
         "--suite",
-        choices=["m1", "m2", "m3", "scale", "compare", "all"],
+        choices=["m1", "m2", "m3", "scale", "compare", "soak", "all"],
         default="all",
         help="NetLab suite to execute; 'all' runs m1, m2, m3, and scale (default: all)",
     )
@@ -167,18 +170,23 @@ def main() -> int:
         "--seed",
         type=int,
         default=42,
-        help="Deterministic seed passed to suites that accept --seed (m2, scale, compare)",
+        help="Deterministic seed passed to suites that accept --seed (m2, scale, compare, soak)",
     )
     parser.add_argument(
         "--devices",
         type=int,
         default=20,
-        help="Device population size for the M5 scale suite (default: 20)",
+        help="Device population size for scale/soak suites (default: 20)",
+    )
+    parser.add_argument(
+        "--duration",
+        default="15s",
+        help="Soak duration for --suite soak (e.g. 15s, 5m, 1h, 24h, or 0; default: 15s)",
     )
     parser.add_argument(
         "--artifacts-dir",
         default=str(REPO_ROOT / "build" / "netlab-artifacts"),
-        help="Directory for JSON reports and summary manifest",
+        help="Directory for JSON reports, summary manifest, and HTML report",
     )
     parser.add_argument(
         "--no-unshare",
@@ -253,11 +261,13 @@ def main() -> int:
             str(report_path),
         ]
         suite_seed: int | None = None
-        if name in ("m2", "scale", "compare"):
+        if name in ("m2", "scale", "compare", "soak"):
             suite_seed = args.seed
             cmd += ["--seed", str(args.seed)]
-        if name == "scale":
+        if name in ("scale", "soak"):
             cmd += ["--devices", str(args.devices)]
+        if name == "soak":
+            cmd += ["--duration", args.duration]
         if name == "compare":
             cmd += ["--lwip-bin", str(lwip_bin)]
         if args.no_unshare:
@@ -315,6 +325,12 @@ def main() -> int:
     summary_path = artifacts_dir / "summary.json"
     summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     written_files.append(summary_path)
+
+    sys.path.insert(0, str(NETLAB_DIR))
+    from report.generate_report import generate_reports
+
+    html_path, consolidated_path = generate_reports(artifacts_dir, repo_root=REPO_ROOT)
+    written_files.extend([html_path, consolidated_path])
     chown_artifacts_if_requested(written_files)
 
     print("\n=== Charon NetLab Summary ===")
@@ -330,6 +346,7 @@ def main() -> int:
             f"({s['skipped_count']} skipped) in {s['elapsed_s']}s{extra}"
         )
     print(f"Summary written to: {summary_path}")
+    print(f"HTML report written to: {html_path}")
     print(f"Overall: {'PASS' if overall_ok else 'FAIL'}")
     return 0 if overall_ok else 1
 
