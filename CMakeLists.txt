@@ -21,6 +21,7 @@ option(CHARON_ENABLE_LINUX_ADAPTER "Build Linux TAP platform adapter" ON)
 option(CHARON_ENABLE_LIBFUZZER "Build standalone libFuzzer parser target (requires Clang)" OFF)
 option(CHARON_ENABLE_MBEDTLS "Build Mbed TLS 3.6 backend adapter (charon::tls_mbedtls)" OFF)
 option(CHARON_ENABLE_WOLFSSL "Build wolfSSL backend adapter (charon::tls_wolfssl)" OFF)
+option(CHARON_BUILD_NETLAB "Build NetLab standalone virtual device and Linux interop harness" ON)
 
 set(CHARON_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
@@ -54,7 +55,7 @@ if(CHARON_BUILD_EXAMPLES AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/CMakeL
     add_subdirectory(examples)
 endif()
 
-if(CHARON_ENABLE_LINUX_ADAPTER AND NOT CMAKE_CROSSCOMPILING
+if(CHARON_BUILD_NETLAB AND CHARON_ENABLE_LINUX_ADAPTER AND NOT CMAKE_CROSSCOMPILING
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/netlab/CMakeLists.txt")
     add_subdirectory(netlab)
 endif()

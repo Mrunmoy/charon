@@ -452,3 +452,120 @@ TEST(icmp_layer, in_place_echo_reply_fallback_and_no_double_tx_error_counting)
         EXPECT_EQ(icmp.stats().tx_errors, 2U);
     }
 }
+
+TEST(icmp_layer, echo_reply_sets_df_within_mtu_and_fragments_above_mtu)
+{
+    const std::array<uint8_t, 6> mac_a = {0x02U, 0x00U, 0x00U, 0x00U, 0x00U, 0x01U};
+    const std::array<uint8_t, 6> mac_b = {0x02U, 0x00U, 0x00U, 0x00U, 0x00U, 0x02U};
+    const charon::netif::ipv4_address ip_a =
+        charon::netif::ipv4_address::from_octets(10U, 0U, 0U, 1U);
+    const charon::netif::ipv4_address ip_b =
+        charon::netif::ipv4_address::from_octets(10U, 0U, 0U, 2U);
+    const charon::netif::ipv4_address mask =
+        charon::netif::ipv4_address::from_octets(255U, 255U, 255U, 0U);
+
+    charon::pal::mock::mock_clock clk(0U);
+    charon::pal::mock::mock_frame_driver<16U> drv_a(mac_a);
+    charon::pal::mock::mock_frame_driver<16U> drv_b(mac_b);
+    charon::core::packet_pool<2560U, 16U, 64U> pool_a;
+    charon::core::packet_pool<2560U, 16U, 64U> pool_b;
+    charon::core::event_bus<4U, 8U> bus_a;
+    charon::core::event_bus<4U, 8U> bus_b;
+    charon::netif::network_interface nif_a(0U, {drv_a, pool_a, bus_a});
+    charon::netif::network_interface nif_b(0U, {drv_b, pool_b, bus_b});
+    ASSERT_EQ(nif_a.set_ipv4_config({ip_a, mask, charon::netif::ipv4_address::any()}),
+              charon::core::error::ok);
+    ASSERT_EQ(nif_b.set_ipv4_config({ip_b, mask, charon::netif::ipv4_address::any()}),
+              charon::core::error::ok);
+
+    charon::eth::ethernet_layer eth_a;
+    charon::eth::ethernet_layer eth_b;
+    charon::arp::arp_layer arp_a({eth_a, bus_a, clk});
+    charon::arp::arp_layer arp_b({eth_b, bus_b, clk});
+    charon::ipv4::ipv4_layer ip_layer_a({eth_a, arp_a});
+    charon::ipv4::ipv4_layer ip_layer_b({eth_b, arp_b});
+    charon::icmp::icmp_layer icmp_a(ip_layer_a);
+    charon::icmp::icmp_layer icmp_b(ip_layer_b);
+    ASSERT_EQ(eth_a.register_handler(charon::eth::ethertype::arp, arp_a), charon::core::error::ok);
+    ASSERT_EQ(eth_b.register_handler(charon::eth::ethertype::arp, arp_b), charon::core::error::ok);
+    ASSERT_EQ(eth_a.register_handler(charon::eth::ethertype::ipv4, ip_layer_a),
+              charon::core::error::ok);
+    ASSERT_EQ(eth_b.register_handler(charon::eth::ethertype::ipv4, ip_layer_b),
+              charon::core::error::ok);
+    ASSERT_EQ(ip_layer_a.register_handler(charon::ipv4::protocol::icmp, icmp_a),
+              charon::core::error::ok);
+    ASSERT_EQ(ip_layer_b.register_handler(charon::ipv4::protocol::icmp, icmp_b),
+              charon::core::error::ok);
+
+    // Prime ARP so B knows A's MAC before fragmented TX.
+    ASSERT_EQ(icmp_a.send_echo_request(nif_a, {ip_b, 1U, 1U}, {}), charon::core::error::ok);
+    for (size_t round = 0U; round < 6U; ++round)
+    {
+        charon::pal::mock::captured_frame f{};
+        while (drv_a.pop_tx(f))
+        {
+            ASSERT_EQ(drv_b.inject_rx(f.span()), charon::core::error::ok);
+            charon::core::result<charon::core::packet_lease> rx = nif_b.poll_rx();
+            ASSERT_TRUE(rx.has_value());
+            EXPECT_EQ(eth_b.on_rx(nif_b, std::move(rx.value())), charon::core::error::ok);
+        }
+        while (drv_b.pop_tx(f))
+        {
+            ASSERT_EQ(drv_a.inject_rx(f.span()), charon::core::error::ok);
+            charon::core::result<charon::core::packet_lease> rx = nif_a.poll_rx();
+            ASSERT_TRUE(rx.has_value());
+            EXPECT_EQ(eth_a.on_rx(nif_a, std::move(rx.value())), charon::core::error::ok);
+        }
+    }
+
+    charon::ipv4::header ip_hdr{};
+    ip_hdr.src = ip_a;
+    ip_hdr.dst = ip_b;
+    ip_hdr.proto = static_cast<uint8_t>(charon::ipv4::protocol::icmp);
+
+    // 1. Reply within MTU (64 B ICMP) keeps DF=1 and emits 1 unfragmented frame.
+    {
+        charon::core::result<charon::core::packet_lease> req = pool_b.acquire(64U);
+        ASSERT_TRUE(req.has_value());
+        ASSERT_TRUE(req.value()->append(64U).has_value());
+        const charon::icmp::header h{static_cast<uint8_t>(charon::icmp::message_type::echo_request),
+                                     0U, 0U, 10U, 1U};
+        ASSERT_EQ(charon::icmp::write_message_header(h, req.value()->data()),
+                  charon::core::error::ok);
+        ASSERT_EQ(icmp_b.on_ipv4_payload(nif_b, ip_hdr, std::move(req.value())),
+                  charon::core::error::ok);
+        charon::pal::mock::captured_frame f{};
+        ASSERT_TRUE(drv_b.pop_tx(f));
+        EXPECT_FALSE(drv_b.pop_tx(f));
+        const charon::core::result<charon::ipv4::header> out_ip =
+            charon::ipv4::parse_header(f.span().subspan(charon::eth::k_header_size));
+        ASSERT_TRUE(out_ip.has_value());
+        EXPECT_TRUE(out_ip.value().dont_fragment());
+        EXPECT_FALSE(out_ip.value().is_fragment());
+    }
+
+    // 2. Oversized reply above 1500 B MTU (2000 B ICMP) clears DF=0 and emits 2 IPv4 fragments.
+    {
+        charon::core::result<charon::core::packet_lease> req = pool_b.acquire(64U);
+        ASSERT_TRUE(req.has_value());
+        ASSERT_TRUE(req.value()->append(2000U).has_value());
+        const charon::icmp::header h{static_cast<uint8_t>(charon::icmp::message_type::echo_request),
+                                     0U, 0U, 10U, 2U};
+        ASSERT_EQ(charon::icmp::write_message_header(h, req.value()->data()),
+                  charon::core::error::ok);
+        ASSERT_EQ(icmp_b.on_ipv4_payload(nif_b, ip_hdr, std::move(req.value())),
+                  charon::core::error::ok);
+        size_t frag_count = 0U;
+        charon::pal::mock::captured_frame f{};
+        while (drv_b.pop_tx(f))
+        {
+            const charon::core::result<charon::ipv4::header> out_ip =
+                charon::ipv4::parse_header(f.span().subspan(charon::eth::k_header_size));
+            ASSERT_TRUE(out_ip.has_value());
+            EXPECT_FALSE(out_ip.value().dont_fragment());
+            EXPECT_TRUE(out_ip.value().is_fragment());
+            ++frag_count;
+        }
+        EXPECT_EQ(frag_count, 2U);
+    }
+}

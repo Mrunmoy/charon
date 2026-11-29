@@ -29,12 +29,12 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
+#include <cerrno>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <signal.h>
 #include <span>
 #include <string_view>
 #include <utility>
@@ -42,11 +42,12 @@
 namespace
 {
 
-std::atomic<bool> g_stop_requested{false};
+// Async-signal-safe termination flag required by POSIX SIGINT/SIGTERM handler.
+volatile std::sig_atomic_t g_stop_requested = 0;
 
 void on_signal(const int /*sig*/) noexcept
 {
-    g_stop_requested.store(true, std::memory_order_relaxed);
+    g_stop_requested = 1;
 }
 
 // ── CLI parsing helpers ──────────────────────────────────────────────────────
@@ -251,19 +252,28 @@ public:
     uint64_t rx_bytes{0U};
     uint64_t tx_bytes{0U};
     uint64_t overflow_drops{0U};
+    uint64_t slot_exhausted{0U};
+    uint64_t send_errors{0U};
 
     void on_tcp_connected(const charon::tcp::connection_handle handle) noexcept override
     {
         ++accepted_conns;
         slot* const s = alloc_slot(handle);
-        if (s != nullptr)
+        if (s == nullptr)
         {
-            s->in_use = true;
-            s->handle = handle;
-            s->head = 0U;
-            s->len = 0U;
-            s->peer_closed = false;
+            ++slot_exhausted;
+            const charon::core::error aerr = m_tcp.abort(m_nif, handle);
+            if (aerr != charon::core::error::ok)
+            {
+                ++m_close_errors;
+            }
+            return;
         }
+        s->in_use = true;
+        s->handle = handle;
+        s->head = 0U;
+        s->len = 0U;
+        s->peer_closed = false;
     }
 
     void on_tcp_data(const charon::tcp::connection_handle handle,
@@ -284,6 +294,18 @@ public:
             {
                 off = sent.value();
                 tx_bytes += off;
+            }
+            else if (sent.err() != charon::core::error::would_block &&
+                     sent.err() != charon::core::error::no_buffer)
+            {
+                ++send_errors;
+                const charon::core::error aerr = m_tcp.abort(m_nif, handle);
+                if (aerr != charon::core::error::ok)
+                {
+                    ++m_close_errors;
+                }
+                s->in_use = false;
+                return;
             }
         }
 
@@ -317,7 +339,7 @@ public:
         {
             s->peer_closed = true;
             flush_slot(*s);
-            if (s->len == 0U)
+            if (s->in_use && s->len == 0U)
             {
                 const charon::core::error cerr = m_tcp.close(m_nif, handle);
                 if (cerr != charon::core::error::ok)
@@ -342,7 +364,7 @@ public:
                 continue;
             }
             flush_slot(s);
-            if (s.peer_closed && s.len == 0U)
+            if (s.in_use && s.peer_closed && s.len == 0U)
             {
                 const charon::core::error cerr = m_tcp.close(m_nif, s.handle);
                 if (cerr != charon::core::error::ok)
@@ -406,7 +428,22 @@ private:
             const size_t contig = std::min(s.len, k_pending_cap - s.head);
             const charon::core::result<size_t> sent = m_tcp.send(
                 m_nif, s.handle, std::span<const uint8_t>{s.buf.data() + s.head, contig});
-            if (!sent.has_value() || sent.value() == 0U)
+            if (!sent.has_value())
+            {
+                if (sent.err() != charon::core::error::would_block &&
+                    sent.err() != charon::core::error::no_buffer)
+                {
+                    ++send_errors;
+                    const charon::core::error aerr = m_tcp.abort(m_nif, s.handle);
+                    if (aerr != charon::core::error::ok)
+                    {
+                        ++m_close_errors;
+                    }
+                    s.in_use = false;
+                }
+                break;
+            }
+            if (sent.value() == 0U)
             {
                 break;
             }
@@ -521,7 +558,17 @@ private:
             }
             const charon::core::result<size_t> res =
                 m_tcp.send(m_nif, m_handle, std::span<const uint8_t>{chunk.data(), n});
-            if (!res.has_value() || res.value() == 0U)
+            if (!res.has_value())
+            {
+                if (res.err() != charon::core::error::would_block &&
+                    res.err() != charon::core::error::no_buffer)
+                {
+                    failed = true;
+                    done = true;
+                }
+                break;
+            }
+            if (res.value() == 0U)
             {
                 break;
             }
@@ -537,7 +584,7 @@ private:
     bool m_close_sent{false};
 };
 
-// ── CLI parser & JSON metrics writer ─────────────────────────────────────────
+// ── CLI parser & out-of-band file helpers ────────────────────────────────────
 
 [[nodiscard]] bool parse_args(const int argc, char* const* const argv, device_config& cfg) noexcept
 {
@@ -656,24 +703,160 @@ private:
     return true;
 }
 
-void write_ready_file(const std::string_view path) noexcept
+[[nodiscard]] bool write_ready_file(const std::string_view path) noexcept
 {
     if (path.empty())
     {
-        return;
+        return true;
     }
     std::array<char, 512U> zpath{};
     if (path.size() >= zpath.size())
     {
-        return;
+        std::fprintf(stderr, "charon_device: ready-file path too long\n");
+        return false;
     }
     std::memcpy(zpath.data(), path.data(), path.size());
     FILE* const fp = std::fopen(zpath.data(), "wb");
-    if (fp != nullptr)
+    if (fp == nullptr)
     {
-        std::fputs("ready\n", fp);
-        std::fclose(fp);
+        std::fprintf(stderr, "charon_device: failed to open ready-file '%s': %s\n", zpath.data(),
+                     std::strerror(errno));
+        return false;
     }
+    const bool write_ok = (std::fputs("ready\n", fp) >= 0);
+    const bool close_ok = (std::fclose(fp) == 0);
+    if (!write_ok || !close_ok)
+    {
+        std::fprintf(stderr, "charon_device: failed to write ready-file '%s'\n", zpath.data());
+        return false;
+    }
+    return true;
+}
+
+struct device_runtime_metrics
+{
+    uint64_t elapsed_ms{0U};
+    uint64_t rx_frames{0U};
+    uint64_t rx_errors{0U};
+    uint64_t arp_service_errors{0U};
+    uint64_t tcp_service_errors{0U};
+    size_t pool_capacity{0U};
+    size_t pool_available_end{0U};
+    size_t pool_min_available{0U};
+};
+
+[[nodiscard]] bool
+write_metrics(const std::string_view path, const device_config& cfg,
+              const device_runtime_metrics& rt, const charon::ipv4::ipv4_stats& ip_st,
+              const charon::icmp::icmp_stats& icmp_st, const udp_echo_workload& udp_echo,
+              const tcp_echo_workload& tcp_echo, const charon::tcp::tcp_stats& tcp_st,
+              const tcp_client_workload& tcp_client) noexcept
+{
+    if (path.empty())
+    {
+        return true;
+    }
+    std::array<char, 512U> zpath{};
+    if (path.size() >= zpath.size())
+    {
+        std::fprintf(stderr, "charon_device: metrics-out path too long\n");
+        return false;
+    }
+    std::memcpy(zpath.data(), path.data(), path.size());
+    FILE* const fp = std::fopen(zpath.data(), "wb");
+    if (fp == nullptr)
+    {
+        std::fprintf(stderr, "charon_device: failed to open metrics-out '%s': %s\n", zpath.data(),
+                     std::strerror(errno));
+        return false;
+    }
+    const int n = std::fprintf(
+        fp,
+        "{\n"
+        "  \"elapsed_ms\": %llu,\n"
+        "  \"rx_frames\": %llu,\n"
+        "  \"rx_errors\": %llu,\n"
+        "  \"arp_service_errors\": %llu,\n"
+        "  \"tcp_service_errors\": %llu,\n"
+        "  \"pool_capacity\": %zu,\n"
+        "  \"pool_available_end\": %zu,\n"
+        "  \"pool_min_available\": %zu,\n"
+        "  \"ipv4\": {\n"
+        "    \"rx_dispatched\": %u,\n"
+        "    \"rx_reassembled\": %u,\n"
+        "    \"rx_fragments_dropped\": %u,\n"
+        "    \"tx_sent\": %u,\n"
+        "    \"tx_fragments\": %u,\n"
+        "    \"tx_errors\": %u\n"
+        "  },\n"
+        "  \"icmp\": {\n"
+        "    \"rx_echo_requests\": %u,\n"
+        "    \"tx_echo_replies\": %u,\n"
+        "    \"tx_errors\": %u\n"
+        "  },\n"
+        "  \"udp_echo\": {\n"
+        "    \"rx_datagrams\": %llu,\n"
+        "    \"rx_bytes\": %llu,\n"
+        "    \"tx_datagrams\": %llu,\n"
+        "    \"tx_errors\": %llu\n"
+        "  },\n"
+        "  \"tcp_echo\": {\n"
+        "    \"accepted_conns\": %llu,\n"
+        "    \"closed_conns\": %llu,\n"
+        "    \"rx_bytes\": %llu,\n"
+        "    \"tx_bytes\": %llu,\n"
+        "    \"overflow_drops\": %llu,\n"
+        "    \"slot_exhausted\": %llu,\n"
+        "    \"send_errors\": %llu,\n"
+        "    \"close_errors\": %llu\n"
+        "  },\n"
+        "  \"tcp_stats\": {\n"
+        "    \"rx_segments\": %u,\n"
+        "    \"tx_segments\": %u,\n"
+        "    \"tx_retransmits\": %u,\n"
+        "    \"rx_bad_checksum\": %u\n"
+        "  },\n"
+        "  \"tcp_client\": {\n"
+        "    \"enabled\": %s,\n"
+        "    \"connected\": %s,\n"
+        "    \"done\": %s,\n"
+        "    \"failed\": %s,\n"
+        "    \"sent_bytes\": %u,\n"
+        "    \"verified_bytes\": %u,\n"
+        "    \"mismatch_count\": %u\n"
+        "  }\n"
+        "}\n",
+        static_cast<unsigned long long>(rt.elapsed_ms),
+        static_cast<unsigned long long>(rt.rx_frames),
+        static_cast<unsigned long long>(rt.rx_errors),
+        static_cast<unsigned long long>(rt.arp_service_errors),
+        static_cast<unsigned long long>(rt.tcp_service_errors), rt.pool_capacity,
+        rt.pool_available_end, rt.pool_min_available, ip_st.rx_dispatched, ip_st.rx_reassembled,
+        ip_st.rx_fragments_dropped, ip_st.tx_sent, ip_st.tx_fragments, ip_st.tx_errors,
+        icmp_st.rx_echo_requests, icmp_st.tx_echo_replies, icmp_st.tx_errors,
+        static_cast<unsigned long long>(udp_echo.rx_datagrams),
+        static_cast<unsigned long long>(udp_echo.rx_bytes),
+        static_cast<unsigned long long>(udp_echo.tx_datagrams),
+        static_cast<unsigned long long>(udp_echo.tx_errors),
+        static_cast<unsigned long long>(tcp_echo.accepted_conns),
+        static_cast<unsigned long long>(tcp_echo.closed_conns),
+        static_cast<unsigned long long>(tcp_echo.rx_bytes),
+        static_cast<unsigned long long>(tcp_echo.tx_bytes),
+        static_cast<unsigned long long>(tcp_echo.overflow_drops),
+        static_cast<unsigned long long>(tcp_echo.slot_exhausted),
+        static_cast<unsigned long long>(tcp_echo.send_errors),
+        static_cast<unsigned long long>(tcp_echo.close_errors()), tcp_st.rx_segments,
+        tcp_st.tx_segments, tcp_st.tx_retransmits, tcp_st.rx_bad_checksum,
+        cfg.has_tcp_client ? "true" : "false", tcp_client.connected ? "true" : "false",
+        tcp_client.done ? "true" : "false", tcp_client.failed ? "true" : "false",
+        tcp_client.sent_bytes, tcp_client.verified_bytes, tcp_client.mismatch_count);
+    const bool close_ok = (std::fclose(fp) == 0);
+    if (n < 0 || !close_ok)
+    {
+        std::fprintf(stderr, "charon_device: failed to write metrics-out '%s'\n", zpath.data());
+        return false;
+    }
+    return true;
 }
 
 } // namespace
@@ -692,8 +875,11 @@ int main(const int argc, char* const* const argv)
         return 2;
     }
 
-    ::signal(SIGINT, &on_signal);
-    ::signal(SIGTERM, &on_signal);
+    if (std::signal(SIGINT, &on_signal) == SIG_ERR || std::signal(SIGTERM, &on_signal) == SIG_ERR)
+    {
+        std::fprintf(stderr, "charon_device: failed to install signal handlers\n");
+        return 1;
+    }
 
     charon::pal::linux_adapter::linux_clock clk;
     charon::pal::linux_adapter::linux_entropy rng;
@@ -708,9 +894,15 @@ int main(const int argc, char* const* const argv)
         return 1;
     }
 
-    // 4096-byte slot pool supports both standard 1500 B Ethernet frames and reassembled
-    // multi-fragment IPv4 datagrams (e.g. ping -s 3000) with zero dynamic allocation.
-    static charon::core::packet_pool<4096U, 64U, 64U> pool;
+    // Size packet slots to hold a maximum reassembled IPv4 payload plus L2/L3 headroom.
+    constexpr size_t k_pool_headroom = 64U;
+    constexpr size_t k_pool_slot_bytes =
+        charon::ipv4::fragment_reassembler::k_max_datagram_size + k_pool_headroom;
+    static_assert(k_pool_slot_bytes >= charon::ipv4::fragment_reassembler::k_max_datagram_size +
+                                           charon::eth::k_header_size +
+                                           charon::ipv4::k_min_header_size);
+
+    static charon::core::packet_pool<k_pool_slot_bytes, 64U, k_pool_headroom> pool;
     static charon::core::event_bus<16U, 64U> bus;
     charon::netif::network_interface nif(0U, {tap, pool, bus});
 
@@ -723,7 +915,7 @@ int main(const int argc, char* const* const argv)
     charon::eth::ethernet_layer eth;
     charon::arp::arp_layer arp({eth, bus, clk});
     charon::ipv4::ipv4_layer ipv4({eth, arp});
-    charon::ipv4::fragment_reassembler reassembler(clk);
+    static charon::ipv4::fragment_reassembler reassembler(clk);
     ipv4.set_reassembler(&reassembler);
     charon::icmp::icmp_layer icmp(ipv4);
     charon::udp::udp_layer udp({ipv4, &rng});
@@ -763,7 +955,10 @@ int main(const int argc, char* const* const argv)
         }
     }
 
-    write_ready_file(cfg.ready_file);
+    if (!write_ready_file(cfg.ready_file))
+    {
+        return 1;
+    }
 
     if (cfg.has_tcp_client)
     {
@@ -778,15 +973,16 @@ int main(const int argc, char* const* const argv)
 
     const charon::core::timestamp_ms start_ms = clk.now_ms();
     charon::core::timestamp_ms client_done_ms = 0U;
-    uint64_t rx_frames = 0U;
-    uint64_t rx_errors = 0U;
-    size_t pool_min_free = pool.available();
+    device_runtime_metrics rt{};
+    rt.pool_capacity = pool.capacity();
+    rt.pool_min_available = pool.available();
+    bool poll_failed = false;
 
     struct pollfd pfd{};
     pfd.fd = tap.fd();
     pfd.events = POLLIN;
 
-    while (!g_stop_requested.load(std::memory_order_relaxed))
+    while (g_stop_requested == 0)
     {
         const charon::core::timestamp_ms now = clk.now_ms();
         if (cfg.duration_ms != 0U && (now - start_ms) >= cfg.duration_ms)
@@ -803,27 +999,29 @@ int main(const int argc, char* const* const argv)
             {
                 if (rx.err() != charon::core::error::would_block)
                 {
-                    ++rx_errors;
+                    ++rt.rx_errors;
                 }
                 break;
             }
             had_rx = true;
-            ++rx_frames;
+            ++rt.rx_frames;
             const charon::core::error rx_err = eth.on_rx(nif, std::move(rx.value()));
             if (rx_err != charon::core::error::ok &&
                 rx_err != charon::core::error::unsupported_protocol)
             {
-                ++rx_errors;
+                ++rt.rx_errors;
             }
-            pool_min_free = std::min(pool_min_free, pool.available());
+            rt.pool_min_available = std::min(rt.pool_min_available, pool.available());
         }
 
         // Service timers, ARP retries, IPv4 reassembly timeouts, TCP retransmits, and workloads.
-        const charon::core::error arp_err = arp.service(nif);
-        const charon::core::error tcp_err = tcp.service(nif);
-        if (arp_err != charon::core::error::ok || tcp_err != charon::core::error::ok)
+        if (arp.service(nif) != charon::core::error::ok)
         {
-            ++rx_errors;
+            ++rt.arp_service_errors;
+        }
+        if (tcp.service(nif) != charon::core::error::ok)
+        {
+            ++rt.tcp_service_errors;
         }
         const size_t expired = reassembler.expire_timeouts();
         tcp_echo.service();
@@ -849,101 +1047,23 @@ int main(const int argc, char* const* const argv)
             const int prc = ::poll(&pfd, 1U, 1);
             if (prc < 0 && errno != EINTR)
             {
+                std::fprintf(stderr, "charon_device: poll() failed: %s\n", std::strerror(errno));
+                poll_failed = true;
                 break;
             }
         }
     }
 
-    const charon::core::timestamp_ms elapsed_ms = clk.now_ms() - start_ms;
+    rt.elapsed_ms = clk.now_ms() - start_ms;
+    rt.pool_available_end = pool.available();
 
-    if (!cfg.metrics_out.empty())
+    const bool metrics_ok = write_metrics(cfg.metrics_out, cfg, rt, ipv4.stats(), icmp.stats(),
+                                          udp_echo, tcp_echo, tcp.stats(), tcp_client);
+
+    if (poll_failed || !metrics_ok)
     {
-        std::array<char, 512U> zpath{};
-        if (cfg.metrics_out.size() < zpath.size())
-        {
-            std::memcpy(zpath.data(), cfg.metrics_out.data(), cfg.metrics_out.size());
-            FILE* const fp = std::fopen(zpath.data(), "wb");
-            if (fp != nullptr)
-            {
-                std::fprintf(
-                    fp,
-                    "{\n"
-                    "  \"elapsed_ms\": %llu,\n"
-                    "  \"rx_frames\": %llu,\n"
-                    "  \"rx_errors\": %llu,\n"
-                    "  \"pool_capacity\": %zu,\n"
-                    "  \"pool_available_end\": %zu,\n"
-                    "  \"pool_min_available\": %zu,\n"
-                    "  \"ipv4\": {\n"
-                    "    \"rx_dispatched\": %u,\n"
-                    "    \"rx_reassembled\": %u,\n"
-                    "    \"rx_fragments_dropped\": %u,\n"
-                    "    \"tx_sent\": %u,\n"
-                    "    \"tx_fragments\": %u,\n"
-                    "    \"tx_errors\": %u\n"
-                    "  },\n"
-                    "  \"icmp\": {\n"
-                    "    \"rx_echo_requests\": %u,\n"
-                    "    \"tx_echo_replies\": %u,\n"
-                    "    \"tx_errors\": %u\n"
-                    "  },\n"
-                    "  \"udp_echo\": {\n"
-                    "    \"rx_datagrams\": %llu,\n"
-                    "    \"rx_bytes\": %llu,\n"
-                    "    \"tx_datagrams\": %llu,\n"
-                    "    \"tx_errors\": %llu\n"
-                    "  },\n"
-                    "  \"tcp_echo\": {\n"
-                    "    \"accepted_conns\": %llu,\n"
-                    "    \"closed_conns\": %llu,\n"
-                    "    \"rx_bytes\": %llu,\n"
-                    "    \"tx_bytes\": %llu,\n"
-                    "    \"overflow_drops\": %llu,\n"
-                    "    \"close_errors\": %llu\n"
-                    "  },\n"
-                    "  \"tcp_stats\": {\n"
-                    "    \"rx_segments\": %u,\n"
-                    "    \"tx_segments\": %u,\n"
-                    "    \"tx_retransmits\": %u,\n"
-                    "    \"rx_bad_checksum\": %u\n"
-                    "  },\n"
-                    "  \"tcp_client\": {\n"
-                    "    \"enabled\": %s,\n"
-                    "    \"connected\": %s,\n"
-                    "    \"done\": %s,\n"
-                    "    \"failed\": %s,\n"
-                    "    \"sent_bytes\": %u,\n"
-                    "    \"verified_bytes\": %u,\n"
-                    "    \"mismatch_count\": %u\n"
-                    "  }\n"
-                    "}\n",
-                    static_cast<unsigned long long>(elapsed_ms),
-                    static_cast<unsigned long long>(rx_frames),
-                    static_cast<unsigned long long>(rx_errors), pool.capacity(), pool.available(),
-                    pool_min_free, ipv4.stats().rx_dispatched, ipv4.stats().rx_reassembled,
-                    ipv4.stats().rx_fragments_dropped, ipv4.stats().tx_sent,
-                    ipv4.stats().tx_fragments, ipv4.stats().tx_errors,
-                    icmp.stats().rx_echo_requests, icmp.stats().tx_echo_replies,
-                    icmp.stats().tx_errors, static_cast<unsigned long long>(udp_echo.rx_datagrams),
-                    static_cast<unsigned long long>(udp_echo.rx_bytes),
-                    static_cast<unsigned long long>(udp_echo.tx_datagrams),
-                    static_cast<unsigned long long>(udp_echo.tx_errors),
-                    static_cast<unsigned long long>(tcp_echo.accepted_conns),
-                    static_cast<unsigned long long>(tcp_echo.closed_conns),
-                    static_cast<unsigned long long>(tcp_echo.rx_bytes),
-                    static_cast<unsigned long long>(tcp_echo.tx_bytes),
-                    static_cast<unsigned long long>(tcp_echo.overflow_drops),
-                    static_cast<unsigned long long>(tcp_echo.close_errors()),
-                    tcp.stats().rx_segments, tcp.stats().tx_segments, tcp.stats().tx_retransmits,
-                    tcp.stats().rx_bad_checksum, cfg.has_tcp_client ? "true" : "false",
-                    tcp_client.connected ? "true" : "false", tcp_client.done ? "true" : "false",
-                    tcp_client.failed ? "true" : "false", tcp_client.sent_bytes,
-                    tcp_client.verified_bytes, tcp_client.mismatch_count);
-                std::fclose(fp);
-            }
-        }
+        return 1;
     }
-
     if (cfg.has_tcp_client && (tcp_client.failed || !tcp_client.done))
     {
         return 1;

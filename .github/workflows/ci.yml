@@ -50,7 +50,7 @@ jobs:
               --device-bin build/host-debug/netlab/charon_device \
               --report-out build/host-debug/netlab_m1_report.json
           else
-            echo "::warning::Skipping NetLab M1 interop: /dev/net/tun or rootless unshare -Unr unavailable on this runner."
+            echo "::error::NetLab M1 interop requires /dev/net/tun and rootless unshare -Unr on this runner."
             exit 1
           fi
 

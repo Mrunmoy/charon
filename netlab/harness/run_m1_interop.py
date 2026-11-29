@@ -49,6 +49,11 @@ def deterministic_bytes(seed: int, length: int) -> bytes:
 
 
 def wait_for_file(path: Path, timeout_s: float = 5.0) -> bool:
+    """Poll out-of-band readiness marker written by charon_device after TAP bind.
+
+    This is host-side process-startup synchronization (outside charon's event loop)
+    and is intentionally bounded by timeout_s to avoid flaky fixed sleeps.
+    """
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if path.exists():

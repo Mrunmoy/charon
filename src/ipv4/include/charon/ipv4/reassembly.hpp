@@ -60,9 +60,12 @@ public:
     /// @brief Fixed compile-time capacity of concurrent incomplete IPv4 datagrams.
     static constexpr size_t k_max_slots = 4U;
 
-    /// @brief Maximum reassembled IPv4 payload length in bytes (handles multi-fragment 1500-MTU
-    /// packets).
-    static constexpr size_t k_max_datagram_size = 4096U;
+#ifndef CHARON_IPV4_REASSEMBLY_MAX_SIZE
+#define CHARON_IPV4_REASSEMBLY_MAX_SIZE 1500U
+#endif
+
+    /// @brief Maximum reassembled IPv4 payload length in bytes (excluding L2/L3 headers).
+    static constexpr size_t k_max_datagram_size = CHARON_IPV4_REASSEMBLY_MAX_SIZE;
 
     /// @brief Maximum number of disjoint RFC 815 holes tracked per in-progress datagram.
     static constexpr size_t k_max_holes = 8U;
