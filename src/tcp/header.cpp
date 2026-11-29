@@ -137,10 +137,8 @@ namespace
 uint16_t compute_ipv4_checksum(const ipv4_endpoints& endpoints,
                                const std::span<const uint8_t> tcp_segment) noexcept
 {
-    const uint32_t seed = (endpoints.src.value >> 16U) + (endpoints.src.value & 0xFFFFU) +
-                          (endpoints.dst.value >> 16U) + (endpoints.dst.value & 0xFFFFU) +
-                          static_cast<uint32_t>(ipv4::protocol::tcp) +
-                          static_cast<uint32_t>(static_cast<uint16_t>(tcp_segment.size()));
+    const uint32_t seed = ipv4::pseudo_header_sum(endpoints.src, endpoints.dst, ipv4::protocol::tcp,
+                                                  static_cast<uint16_t>(tcp_segment.size()));
     return core::internet_checksum_seeded(seed, tcp_segment);
 }
 

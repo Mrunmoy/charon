@@ -826,6 +826,8 @@ core::error tcp_layer::on_ipv4_payload(netif::network_interface& nif, const ipv4
                 {
                     return core::error::ok;
                 }
+                // Any outbound segment emitted by send()/close() inside the callback carries the
+                // updated rcv_nxt (invariant: send() only advances snd_nxt when flush_tx succeeds).
                 if (conn->snd_nxt != snd_nxt_before)
                 {
                     send_ack = false;
@@ -866,23 +868,24 @@ core::error tcp_layer::on_ipv4_payload(netif::network_interface& nif, const ipv4
     // Outbound data/FIN segments carry k_flag_ack with the updated rcv_nxt, superseding a pure ACK.
     const uint32_t snd_nxt_before_flush = conn->snd_nxt;
     const core::error flush_err = flush_tx(nif, *conn, now_ms);
-    if (flush_err != core::error::ok)
-    {
-        return flush_err;
-    }
     if (conn->snd_nxt != snd_nxt_before_flush)
     {
         send_ack = false;
     }
 
+    core::error first_err = flush_err;
     if (send_ack)
     {
         const core::error ack_err =
             send_segment(nif, *conn, conn->snd_nxt, conn->rcv_nxt, k_flag_ack, {}, {});
-        if (ack_err != core::error::ok)
+        if (ack_err != core::error::ok && first_err == core::error::ok)
         {
-            return ack_err;
+            first_err = ack_err;
         }
+    }
+    if (first_err != core::error::ok)
+    {
+        return first_err;
     }
 
     if (notify_fin && conn->observer != nullptr && conn->generation == handle.generation)

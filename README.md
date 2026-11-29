@@ -3,7 +3,7 @@
 [![CI](https://github.com/Mrunmoy/charon/actions/workflows/ci.yml/badge.svg)](https://github.com/Mrunmoy/charon/actions/workflows/ci.yml)
 ![C++20](https://img.shields.io/badge/C%2B%2B-20-blue)
 ![Zero Heap Alloc](https://img.shields.io/badge/heap%20alloc-0%20bytes-brightgreen)
-![ARM Cortex-M4F Flash](https://img.shields.io/badge/ARM%20Cortex--M4F%20Flash-40.9%20KiB-informational)
+![ARM Cortex-M4F Flash](https://img.shields.io/badge/ARM%20Cortex--M4F%20Flash-40.7%20KiB-informational)
 ![Sanitizers](https://img.shields.io/badge/sanitizers-ASan%20%2B%20UBSan-brightgreen)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
@@ -22,7 +22,7 @@ Full measured tables (all 16 ARM Cortex-M4F archives, caller-owned instance `siz
 
 | Metric (5-run median, `-O3`) | `charon` | `lwIP 2.2.0` (`NO_SYS=1`) | Relative |
 | :--- | ---: | ---: | :--- |
-| **ARM Cortex-M4F Flash** (`-Os`, 16 dual-stack libs) | **41,902 B (40.9 KiB)** | — | Measured via `arm-none-eabi-size` |
+| **ARM Cortex-M4F Flash** (`-Os`, 16 dual-stack libs) | **41,710 B (40.7 KiB)** | — | Measured via `arm-none-eabi-size` |
 | **ARM Cortex-M4F Library Static RAM** (`.data + .bss`) | **0 B** *(caller-owned)* | Global pools in `.bss` | Host x86_64 PIE adds 480 B `.data` |
 | **Packet Pool Alloc + Free** | **10.0 ns (99.7 M/s)** | 10.7 ns (93.5 M/s) | `charon` 1.07× faster |
 | **RFC 1071 Checksum (512 B / 1460 B)** | **26.6 / 70.8 ns** | 34.3 / 76.8 ns | `charon` 1.29× / 1.08× faster |

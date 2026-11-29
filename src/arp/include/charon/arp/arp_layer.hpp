@@ -201,8 +201,8 @@ private:
                                               core::error& event_err) noexcept;
     [[nodiscard]] core::error send_request(netif::network_interface& nif,
                                            netif::ipv4_address target_ip) noexcept;
-    [[nodiscard]] core::error send_reply(netif::network_interface& nif,
-                                         const packet& request) noexcept;
+    [[nodiscard]] core::error send_reply(netif::network_interface& nif, const packet& request,
+                                         core::packet_lease lease) noexcept;
     [[nodiscard]] core::error flush_pending(core::interface_id if_id, netif::ipv4_address ip,
                                             netif::mac_address mac) noexcept;
     void drop_pending(core::interface_id if_id, netif::ipv4_address ip) noexcept;

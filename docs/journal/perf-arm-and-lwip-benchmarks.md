@@ -81,4 +81,4 @@ Keeping the clean runtime-polymorphic SOLID architecture was chosen over moving 
 - **Packet Pool Alloc + Free:** `charon` **`10.0 ns`** vs `lwIP` `10.7 ns` — **`charon` 1.07× faster**.
 - **Full-Stack UDP TX (64 B / 1024 B):** `charon` **`65.6` / 107 ns** vs `lwIP` `77.3` / **103 ns** (`charon` **1.18× faster** on 64 B, within 4 ns on 1024 B).
 - **Full-Stack ARP Request → Reply:** `charon 108 ns (9.23 M pkt/s)` vs `lwIP 63.5 ns`.
-- **ARM Cortex-M4F Flash:** **`41,902 B` (`40.9 KiB`)**, **0 B** static RAM, **0** forbidden symbols across 16 archives, **106/106** tests passing under Debug + ASan/UBSan.
+- **ARM Cortex-M4F Flash:** **`41,710 B` (`40.7 KiB`)**, **0 B** static RAM, **0** forbidden symbols across 16 archives, **106/106** tests passing under Debug + ASan/UBSan.

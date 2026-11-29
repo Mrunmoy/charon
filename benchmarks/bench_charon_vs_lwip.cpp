@@ -771,13 +771,14 @@ struct static_frame_queue
     size_t head{0};
     size_t tail{0};
     size_t count{0};
+    size_t total_pushed{0};
 
     [[nodiscard]] bool empty() const noexcept
     {
         return count == 0U;
     }
 
-    bool push(const std::span<const uint8_t> frame) noexcept
+    [[nodiscard]] bool push(const std::span<const uint8_t> frame) noexcept
     {
         if (count == k_capacity || frame.size() > k_max_frame)
         {
@@ -787,6 +788,7 @@ struct static_frame_queue
         slots[tail].len = frame.size();
         tail = (tail + 1U) % k_capacity;
         ++count;
+        ++total_pushed;
         return true;
     }
 
@@ -907,16 +909,16 @@ public:
     {
     }
 
-    void on_tcp_connected(const charon::tcp::connection_handle handle) noexcept override
+    void on_tcp_connected(const charon::tcp::connection_handle h) noexcept override
     {
-        m_connected = true;
-        m_handle = handle;
+        connected = true;
+        handle = h;
     }
 
-    void on_tcp_data(const charon::tcp::connection_handle handle,
+    void on_tcp_data(const charon::tcp::connection_handle h,
                      const std::span<const uint8_t> data) noexcept override
     {
-        const charon::core::result<size_t> sent = m_tcp.send(m_nif, handle, data);
+        const charon::core::result<size_t> sent = m_tcp.send(m_nif, h, data);
         if (!sent || sent.value() != data.size())
         {
             std::abort();
@@ -925,8 +927,8 @@ public:
 
     void on_tcp_closed(charon::tcp::connection_handle, charon::core::error) noexcept override {}
 
-    bool m_connected{false};
-    charon::tcp::connection_handle m_handle{};
+    bool connected{false};
+    charon::tcp::connection_handle handle{};
 
 private:
     charon::tcp::tcp_layer& m_tcp;
@@ -936,23 +938,23 @@ private:
 class charon_tcp_client_sink final : public charon::tcp::tcp_observer
 {
 public:
-    void on_tcp_connected(const charon::tcp::connection_handle handle) noexcept override
+    void on_tcp_connected(const charon::tcp::connection_handle h) noexcept override
     {
-        m_connected = true;
-        m_handle = handle;
+        connected = true;
+        handle = h;
     }
 
     void on_tcp_data(charon::tcp::connection_handle,
                      const std::span<const uint8_t> data) noexcept override
     {
-        m_rx_bytes += data.size();
+        rx_bytes += data.size();
     }
 
     void on_tcp_closed(charon::tcp::connection_handle, charon::core::error) noexcept override {}
 
-    bool m_connected{false};
-    charon::tcp::connection_handle m_handle{};
-    size_t m_rx_bytes{0};
+    bool connected{false};
+    charon::tcp::connection_handle handle{};
+    size_t rx_bytes{0};
 };
 
 void bench_tcp_echo_charon(benchmark::State& state)
@@ -996,31 +998,35 @@ void bench_tcp_echo_charon(benchmark::State& state)
         std::abort();
     }
     pump();
-    if (!client_obs.m_connected || !server_obs.m_connected)
+    if (!client_obs.connected || !server_obs.connected)
     {
         std::abort();
     }
 
     std::vector<uint8_t> payload(payload_len, 0x5AU);
     size_t expected_rx = 0U;
+    const size_t frames_before = c_to_s.total_pushed + s_to_c.total_pushed;
 
     for (auto _ : state)
     {
         const charon::core::result<size_t> sent =
-            client.tcp.send(client.nif, client_obs.m_handle, payload);
+            client.tcp.send(client.nif, client_obs.handle, payload);
         if (!sent || sent.value() != payload_len)
         {
             std::abort();
         }
         expected_rx += payload_len;
         pump();
-        benchmark::DoNotOptimize(client_obs.m_rx_bytes);
+        benchmark::DoNotOptimize(client_obs.rx_bytes);
     }
 
-    if (client_obs.m_rx_bytes != expected_rx)
+    if (client_obs.rx_bytes != expected_rx)
     {
         std::abort();
     }
+    const size_t frames_sent = (c_to_s.total_pushed + s_to_c.total_pushed) - frames_before;
+    state.counters["frames_per_iter"] =
+        static_cast<double>(frames_sent) / static_cast<double>(state.iterations());
     state.SetItemsProcessed(static_cast<int64_t>(state.iterations()));
     state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) *
                             static_cast<int64_t>(payload_len * 2U));
@@ -1041,7 +1047,10 @@ err_t lwip_queue_linkoutput(netif* const nif, pbuf* const p)
     {
         return ERR_MEM;
     }
-    pbuf_copy_partial(p, flat.data(), p->tot_len, 0U);
+    if (pbuf_copy_partial(p, flat.data(), p->tot_len, 0U) != p->tot_len)
+    {
+        return ERR_BUF;
+    }
     return ctx->tx_q->push(std::span<const uint8_t>(flat.data(), p->tot_len)) ? ERR_OK : ERR_MEM;
 }
 
@@ -1138,7 +1147,10 @@ err_t lwip_tcp_server_recv(void*, tcp_pcb* const tpcb, pbuf* const p, const err_
     {
         std::abort();
     }
-    pbuf_copy_partial(p, buf.data(), len, 0U);
+    if (pbuf_copy_partial(p, buf.data(), len, 0U) != len)
+    {
+        std::abort();
+    }
     tcp_recved(tpcb, len);
     pbuf_free(p);
     if (tcp_write(tpcb, buf.data(), len, TCP_WRITE_FLAG_COPY) != ERR_OK ||
@@ -1276,6 +1288,7 @@ void bench_tcp_echo_lwip(benchmark::State& state)
 
     std::vector<uint8_t> payload(payload_len, 0x5AU);
     size_t expected_rx = 0U;
+    const size_t frames_before = pair.c_to_s.total_pushed + pair.s_to_c.total_pushed;
 
     for (auto _ : state)
     {
@@ -1294,6 +1307,8 @@ void bench_tcp_echo_lwip(benchmark::State& state)
     {
         std::abort();
     }
+    const size_t frames_sent =
+        (pair.c_to_s.total_pushed + pair.s_to_c.total_pushed) - frames_before;
 
     tcp_abort(client_pcb);
     tcp_abort(st.server_pcb);
@@ -1310,6 +1325,8 @@ void bench_tcp_echo_lwip(benchmark::State& state)
         pair.s_to_c.pop();
     }
 
+    state.counters["frames_per_iter"] =
+        static_cast<double>(frames_sent) / static_cast<double>(state.iterations());
     state.SetItemsProcessed(static_cast<int64_t>(state.iterations()));
     state.SetBytesProcessed(static_cast<int64_t>(state.iterations()) *
                             static_cast<int64_t>(payload_len * 2U));

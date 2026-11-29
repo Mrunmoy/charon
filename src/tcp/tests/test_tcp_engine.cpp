@@ -746,6 +746,7 @@ TEST(tcp_engine, piggybacked_ack_suppression_and_tx_ring_wraparound)
         {
             chunk[i] = static_cast<uint8_t>(((round * 31U) + i) & 0xFFU);
         }
+        const uint32_t cli_tx_before = f.tcp_a.stats().tx_segments;
         const uint32_t srv_tx_before = f.tcp_b.stats().tx_segments;
         client_obs.rx_len = 0U;
 
@@ -754,9 +755,43 @@ TEST(tcp_engine, piggybacked_ack_suppression_and_tx_ring_wraparound)
         EXPECT_EQ(sent.value(), chunk.size());
         f.pump();
 
-        // Server must piggyback its ACK on the single echoed data segment (no extra pure ACK).
+        // Server piggybacks its ACK on the single echoed data segment (1 TX), while client's
+        // non-echoing sink sends 1 data segment + 1 pure ACK (2 TX).
         EXPECT_EQ(f.tcp_b.stats().tx_segments - srv_tx_before, 1U);
+        EXPECT_EQ(f.tcp_a.stats().tx_segments - cli_tx_before, 2U);
         ASSERT_EQ(client_obs.rx_len, chunk.size());
         EXPECT_TRUE(std::equal(chunk.begin(), chunk.end(), client_obs.rx_buf.begin()));
     }
+
+    // Drain peer A's packet pool while queued TX data exists: on inbound data, flush_tx fails
+    // with no_buffer and tcp_layer still attempts the pure ACK before returning the error.
+    std::array<charon::core::packet_lease, 16> held{};
+    size_t held_count = 0U;
+    while (held_count < held.size())
+    {
+        charon::core::result<charon::core::packet_lease> l = f.pool_a.acquire(0U);
+        if (!l)
+        {
+            break;
+        }
+        held[held_count++] = std::move(l.value());
+    }
+    EXPECT_EQ(f.pool_a.available(), 0U);
+    const std::array<uint8_t, 4> probe = {0x01U, 0x02U, 0x03U, 0x04U};
+    // Queue TX on peer A (flush fails with no_buffer while pool is drained).
+    ASSERT_TRUE(f.tcp_a.send(f.nif_a, client.value(), probe).has_value());
+    // Peer B sends data to peer A; deliver using a temporary lease from pool_b.
+    ASSERT_TRUE(f.tcp_b.send(f.nif_b, server_obs.accepted_handle, probe).has_value());
+    charon::pal::mock::captured_frame b_frame{};
+    ASSERT_TRUE(f.drv_b.pop_tx(b_frame));
+    charon::core::result<charon::core::packet_lease> rx_from_b = f.pool_b.acquire(0U);
+    ASSERT_TRUE(rx_from_b.has_value());
+    const std::span<const uint8_t> b_span = b_frame.span();
+    charon::core::result<std::span<uint8_t>> rx_dst = rx_from_b.value()->append(b_span.size());
+    ASSERT_TRUE(rx_dst.has_value());
+    std::copy(b_span.begin(), b_span.end(), rx_dst.value().begin());
+    const uint32_t cli_err_before = f.tcp_a.stats().tx_errors;
+    EXPECT_EQ(f.eth_a.on_rx(f.nif_a, std::move(rx_from_b.value())), charon::core::error::no_buffer);
+    // Both flush_tx and the fallback pure ACK attempted transmission (2 tx_errors).
+    EXPECT_EQ(f.tcp_a.stats().tx_errors - cli_err_before, 2U);
 }

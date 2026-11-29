@@ -414,4 +414,27 @@ TEST(arp_layer, in_place_arp_reply_succeeds_when_pool_drained)
     EXPECT_EQ(parsed_arp.value().op, charon::arp::opcode::reply);
     EXPECT_EQ(parsed_arp.value().sender_ip, local_ip);
     EXPECT_EQ(parsed_arp.value().target_ip, peer_ip);
+
+    // Fallback branch: inbound lease with 0 headroom (< eth::k_header_size) acquires a fresh
+    // buffer via send_reply when a second slot is available in the pool.
+    charon::core::packet_pool<256U, 2U, 64U> pool2;
+    charon::netif::network_interface nif2(1U, {drv, pool2, bus});
+    ASSERT_EQ(nif2.set_ipv4_config({local_ip,
+                                    charon::netif::ipv4_address::from_octets(255U, 255U, 255U, 0U),
+                                    charon::netif::ipv4_address::any()}),
+              charon::core::error::ok);
+    charon::core::result<charon::core::packet_lease> no_hr = pool2.acquire(0U);
+    ASSERT_TRUE(no_hr.has_value());
+    charon::core::result<std::span<uint8_t>> arp_only =
+        no_hr.value()->append(charon::arp::k_packet_size);
+    ASSERT_TRUE(arp_only.has_value());
+    ASSERT_EQ(charon::arp::write_packet(arp_req, arp_only.value()), charon::core::error::ok);
+    EXPECT_EQ(no_hr.value()->headroom(), 0U);
+    EXPECT_EQ(arp.on_eth_payload(nif2, eth_hdr, std::move(no_hr.value())), charon::core::error::ok);
+    EXPECT_EQ(arp.stats().tx_replies, 2U);
+    ASSERT_TRUE(drv.pop_tx(reply_frame));
+    const charon::core::result<charon::arp::packet> fb_arp =
+        charon::arp::parse_packet(reply_frame.span().subspan(charon::eth::k_header_size));
+    ASSERT_TRUE(fb_arp.has_value());
+    EXPECT_EQ(fb_arp.value().op, charon::arp::opcode::reply);
 }
