@@ -83,7 +83,7 @@ jobs:
           cmake --build build/bench --target charon_ram_report bench_charon_vs_lwip
           ./build/bench/benchmarks/charon_ram_report
 
-      - name: Build and test TLS backends (Mbed TLS 3.6 + wolfSSL 5.7), TLS benchmark, and NetLab M3
+      - name: Build and test TLS backends (Mbed TLS 3.6 + wolfSSL 5.7), TLS benchmark, and NetLab M3 & M6
         run: |
           cmake -S . -B build/tls -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
@@ -93,15 +93,19 @@ jobs:
             -DCHARON_BUILD_NETLAB=ON \
             -DCHARON_ENABLE_MBEDTLS=ON \
             -DCHARON_ENABLE_WOLFSSL=ON
-          cmake --build build/tls --target test_tls test_tls_mbedtls test_tls_wolfssl test_tls_interop bench_tls charon_device
+          cmake --build build/tls --target test_tls test_tls_mbedtls test_tls_wolfssl test_tls_interop bench_tls charon_device lwip_device
           python3 tools/check_no_alloc.py build/tls/src/tls/libcharon_tls_mbedtls.a build/tls/src/tls/libcharon_tls_wolfssl.a
           ctest --test-dir build/tls -R "tls_" --output-on-failure
           if [ -r /dev/net/tun ] && [ -w /dev/net/tun ] && unshare -Unr true 2>/dev/null; then
             python3 netlab/harness/run_m3_protocols.py \
               --device-bin build/tls/netlab/charon_device \
               --report-out build/tls/netlab_m3_report.json
+            python3 netlab/harness/run_m6_compare.py \
+              --device-bin build/tls/netlab/charon_device \
+              --lwip-bin build/tls/netlab/lwip_device \
+              --report-out build/tls/netlab_m6_compare_report.json
           else
-            echo "::warning::NetLab M3 skipped on this runner (/dev/net/tun or rootless unshare -Unr unavailable)."
+            echo "::warning::NetLab M3/M6 skipped on this runner (/dev/net/tun or rootless unshare -Unr unavailable)."
           fi
 
       - name: Cross-compile ARM Cortex-M4F, verify no-alloc and report Thumb-2 footprint

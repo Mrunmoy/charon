@@ -29,6 +29,8 @@ COPY cmake/ cmake/
 COPY src/ src/
 COPY netlab/ netlab/
 COPY tools/ tools/
+COPY benchmarks/lwip_config/ benchmarks/lwip_config/
+COPY benchmarks/lwip_sys_now.c benchmarks/lwip_sys_now.c
 
 RUN cmake -S . -B /build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
@@ -36,9 +38,10 @@ RUN cmake -S . -B /build -G Ninja \
         -DCHARON_BUILD_EXAMPLES=OFF \
         -DCHARON_BUILD_BENCHMARKS=OFF \
         -DCHARON_BUILD_NETLAB=ON \
+        -DCHARON_NETLAB_ENABLE_LWIP=ON \
         -DCHARON_ENABLE_MBEDTLS=ON \
         -DCHARON_ENABLE_WOLFSSL=ON \
-    && cmake --build /build --target charon_device -j \
+    && cmake --build /build --target charon_device lwip_device -j \
     && python3 tools/check_no_alloc.py \
         /build/src/tls/libcharon_tls_mbedtls.a \
         /build/src/tls/libcharon_tls_wolfssl.a
@@ -58,10 +61,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends ${NETLAB_RUNTIM
         > /opt/charon-netlab/manifest.txt
 
 COPY --from=builder /build/netlab/charon_device /opt/charon-netlab/bin/charon_device
+COPY --from=builder /build/netlab/lwip_device /opt/charon-netlab/bin/lwip_device
 COPY netlab/ /opt/charon-netlab/netlab/
 
 WORKDIR /opt/charon-netlab
 ENV CHARON_NETLAB_IN_DOCKER=1
 
-ENTRYPOINT ["python3", "/opt/charon-netlab/netlab/run.py", "--no-unshare", "--device-bin", "/opt/charon-netlab/bin/charon_device"]
+ENTRYPOINT ["python3", "/opt/charon-netlab/netlab/run.py", "--no-unshare", "--device-bin", "/opt/charon-netlab/bin/charon_device", "--lwip-bin", "/opt/charon-netlab/bin/lwip_device"]
 CMD ["--suite", "all", "--artifacts-dir", "/artifacts"]

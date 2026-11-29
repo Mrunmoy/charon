@@ -30,6 +30,7 @@
 #include "charon/tcp/tcp_layer.hpp"
 #include "charon/udp/udp6_layer.hpp"
 #include "charon/udp/udp_layer.hpp"
+#include "pattern.hpp"
 #include "protocol_workloads.hpp"
 
 #include <arpa/inet.h>
@@ -311,14 +312,7 @@ struct device_config
     std::string_view metrics_out{};
 };
 
-[[nodiscard]] uint8_t pattern_byte(const uint32_t seed, const uint32_t offset) noexcept
-{
-    uint32_t x = seed ^ (offset * 2654435761U);
-    x ^= x >> 16U;
-    x *= 0x7FEB352DU;
-    x ^= x >> 15U;
-    return static_cast<uint8_t>(x & 0xFFU);
-}
+using charon::netlab::pattern_byte;
 
 // ── UDP Echo Workload ────────────────────────────────────────────────────────
 

@@ -45,3 +45,30 @@ if(CHARON_ENABLE_WOLFSSL)
     )
     target_compile_definitions(charon_device PRIVATE CHARON_NETLAB_HAS_WOLFSSL=1)
 endif()
+
+option(CHARON_NETLAB_ENABLE_LWIP "Build equivalent lwIP 2.2.0 reference device (lwip_device)" OFF)
+
+set(_netlab_lwip_target "")
+if(TARGET charon_bench_lwip)
+    set(_netlab_lwip_target charon_bench_lwip)
+elseif(CHARON_NETLAB_ENABLE_LWIP)
+    include("${PROJECT_SOURCE_DIR}/cmake/charon_lwip.cmake")
+    charon_add_lwip_reference(charon_netlab_lwip)
+    set(_netlab_lwip_target charon_netlab_lwip)
+endif()
+
+if(_netlab_lwip_target)
+    add_executable(lwip_device
+        device/lwip_device.cpp
+    )
+    target_compile_features(lwip_device PRIVATE cxx_std_20)
+    target_include_directories(lwip_device PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/device")
+    charon_apply_warnings(lwip_device)
+    charon_apply_embedded_flags(lwip_device)
+    target_link_libraries(lwip_device PRIVATE
+        ${_netlab_lwip_target}
+        charon::core
+        charon::pal
+        charon::pal::linux
+    )
+endif()

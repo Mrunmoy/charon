@@ -33,7 +33,10 @@ SUITES: dict[str, Path] = {
     "m2": HARNESS_DIR / "run_m2_tcp_reliability.py",
     "m3": HARNESS_DIR / "run_m3_protocols.py",
     "scale": HARNESS_DIR / "run_m5_scale.py",
+    "compare": HARNESS_DIR / "run_m6_compare.py",
 }
+
+ALL_SUITES: list[str] = ["m1", "m2", "m3", "scale"]
 
 
 def default_device_bin() -> str:
@@ -47,6 +50,20 @@ def default_device_bin() -> str:
         if candidate.exists():
             return str(candidate)
     return str(REPO_ROOT / "build" / "host-debug" / "netlab" / "charon_device")
+
+
+def default_lwip_bin() -> str:
+    docker_bin = Path("/opt/charon-netlab/bin/lwip_device")
+    if docker_bin.exists():
+        return str(docker_bin)
+    for candidate in [
+        REPO_ROOT / "build" / "host-tls" / "netlab" / "lwip_device",
+        REPO_ROOT / "build" / "bench" / "netlab" / "lwip_device",
+        REPO_ROOT / "build" / "host-debug" / "netlab" / "lwip_device",
+    ]:
+        if candidate.exists():
+            return str(candidate)
+    return str(REPO_ROOT / "build" / "host-tls" / "netlab" / "lwip_device")
 
 
 def read_manifest() -> dict[str, str]:
@@ -132,7 +149,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Charon NetLab Unified CLI")
     parser.add_argument(
         "--suite",
-        choices=["m1", "m2", "m3", "scale", "all"],
+        choices=["m1", "m2", "m3", "scale", "compare", "all"],
         default="all",
         help="NetLab suite to execute; 'all' runs m1, m2, m3, and scale (default: all)",
     )
@@ -142,10 +159,15 @@ def main() -> int:
         help="Path to charon_device executable",
     )
     parser.add_argument(
+        "--lwip-bin",
+        default=default_lwip_bin(),
+        help="Path to lwip_device executable (used by --suite compare)",
+    )
+    parser.add_argument(
         "--seed",
         type=int,
         default=42,
-        help="Deterministic seed passed to suites that accept --seed (e.g. m2, scale)",
+        help="Deterministic seed passed to suites that accept --seed (m2, scale, compare)",
     )
     parser.add_argument(
         "--devices",
@@ -202,10 +224,15 @@ def main() -> int:
         print(f"ERROR: charon_device binary not found at {device_bin}", file=sys.stderr)
         return 2
 
+    selected = list(ALL_SUITES) if args.suite == "all" else [args.suite]
+    lwip_bin = Path(args.lwip_bin).resolve()
+    if "compare" in selected and not lwip_bin.exists():
+        print(f"ERROR: lwip_device binary not found at {lwip_bin}", file=sys.stderr)
+        return 2
+
     artifacts_dir = Path(args.artifacts_dir).resolve()
     artifacts_dir.mkdir(parents=True, exist_ok=True)
 
-    selected = list(SUITES.keys()) if args.suite == "all" else [args.suite]
     suite_summaries: list[dict[str, Any]] = []
     written_files: list[Path] = []
     overall_ok = True
@@ -226,11 +253,13 @@ def main() -> int:
             str(report_path),
         ]
         suite_seed: int | None = None
-        if name in ("m2", "scale"):
+        if name in ("m2", "scale", "compare"):
             suite_seed = args.seed
             cmd += ["--seed", str(args.seed)]
         if name == "scale":
             cmd += ["--devices", str(args.devices)]
+        if name == "compare":
+            cmd += ["--lwip-bin", str(lwip_bin)]
         if args.no_unshare:
             cmd += ["--in-netns"]
 
