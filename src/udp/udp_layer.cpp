@@ -17,7 +17,7 @@ namespace
 {
 
 inline constexpr size_t k_tx_headroom =
-    eth::k_header_size + ipv4::k_min_header_size + k_header_size;
+    eth::k_vlan_header_size + ipv4::k_min_header_size + k_header_size;
 inline constexpr uint32_t k_ephemeral_span =
     static_cast<uint32_t>(k_ephemeral_port_max - k_ephemeral_port_min) + 1U;
 

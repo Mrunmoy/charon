@@ -430,3 +430,80 @@ TEST(eth_layer, vlan_8021q_tagging_round_trip_and_validation)
     EXPECT_EQ(eth_b.on_rx(nif_b, std::move(oversize.value())), charon::core::error::invalid_length);
     EXPECT_EQ(eth_b.stats().rx_malformed, malformed_before + 1U);
 }
+
+TEST(eth_layer, set_vlan_tags_tx_and_filters_rx_vid)
+{
+    const std::array<uint8_t, 6> mac_a = {0x02U, 0x10U, 0x00U, 0x00U, 0x00U, 0x01U};
+    const std::array<uint8_t, 6> mac_b = {0x02U, 0x10U, 0x00U, 0x00U, 0x00U, 0x02U};
+
+    charon::pal::mock::mock_frame_driver<8U> drv_a(mac_a);
+    charon::pal::mock::mock_frame_driver<8U> drv_b(mac_b);
+    charon::core::packet_pool<1600U, 8U, 64U> pool_a;
+    charon::core::packet_pool<1600U, 8U, 64U> pool_b;
+    charon::core::event_bus<4U, 8U> bus_a;
+    charon::core::event_bus<4U, 8U> bus_b;
+
+    charon::netif::network_interface nif_a(0U, {drv_a, pool_a, bus_a});
+    charon::netif::network_interface nif_b(1U, {drv_b, pool_b, bus_b});
+
+    charon::eth::ethernet_layer eth_a;
+    charon::eth::ethernet_layer eth_b;
+    capture_handler rx_ipv4;
+    ASSERT_EQ(eth_b.register_handler(charon::eth::ethertype::ipv4, rx_ipv4),
+              charon::core::error::ok);
+
+    // Invalid VID (0, 4095) and PCP (>7) are rejected.
+    EXPECT_EQ(eth_a.set_vlan(true, {0U, 0U, false}), charon::core::error::invalid_argument);
+    EXPECT_EQ(eth_a.set_vlan(true, {4095U, 0U, false}), charon::core::error::invalid_argument);
+    EXPECT_EQ(eth_a.set_vlan(true, {100U, 8U, false}), charon::core::error::invalid_argument);
+
+    ASSERT_EQ(eth_a.set_vlan(true, {100U, 3U, false}), charon::core::error::ok);
+    ASSERT_EQ(eth_b.set_vlan(true, {100U, 0U, false}), charon::core::error::ok);
+    EXPECT_TRUE(eth_a.vlan_enabled());
+    EXPECT_EQ(eth_a.vlan().vid, 100U);
+
+    // Untagged tx_params from upper layer automatically gets VID 100 and is accepted by eth_b.
+    {
+        charon::core::result<charon::core::packet_lease> tx = pool_a.acquire(64U);
+        ASSERT_TRUE(tx.has_value());
+        ASSERT_TRUE(tx.value()->append(4U).has_value());
+        const charon::eth::tx_params params{{mac_b}, charon::eth::ethertype::ipv4};
+        ASSERT_EQ(eth_a.transmit(nif_a, params, std::move(tx.value())), charon::core::error::ok);
+        ASSERT_EQ(charon::pal::mock::mock_frame_driver<8U>::transfer_wire(drv_a, drv_b), 1U);
+        charon::core::result<charon::core::packet_lease> rx = nif_b.poll_rx();
+        ASSERT_TRUE(rx.has_value());
+        ASSERT_EQ(eth_b.on_rx(nif_b, std::move(rx.value())), charon::core::error::ok);
+        EXPECT_EQ(rx_ipv4.m_calls, 1U);
+        EXPECT_TRUE(rx_ipv4.m_last_header.has_vlan);
+        EXPECT_EQ(rx_ipv4.m_last_header.vlan.vid, 100U);
+        EXPECT_EQ(rx_ipv4.m_last_header.vlan.pcp, 3U);
+    }
+
+    // Wrong VID (200) and untagged frame are both filtered out by eth_b (VID 100).
+    {
+        charon::core::result<charon::core::packet_lease> tx = pool_a.acquire(64U);
+        ASSERT_TRUE(tx.has_value());
+        ASSERT_TRUE(tx.value()->append(4U).has_value());
+        const charon::eth::tx_params wrong_vid{
+            {mac_b}, charon::eth::ethertype::ipv4, true, {200U, 0U, false}};
+        ASSERT_EQ(eth_a.transmit(nif_a, wrong_vid, std::move(tx.value())), charon::core::error::ok);
+
+        ASSERT_EQ(eth_a.set_vlan(false), charon::core::error::ok);
+        charon::core::result<charon::core::packet_lease> tx2 = pool_a.acquire(64U);
+        ASSERT_TRUE(tx2.has_value());
+        ASSERT_TRUE(tx2.value()->append(4U).has_value());
+        const charon::eth::tx_params untagged{{mac_b}, charon::eth::ethertype::ipv4};
+        ASSERT_EQ(eth_a.transmit(nif_a, untagged, std::move(tx2.value())), charon::core::error::ok);
+
+        ASSERT_EQ(charon::pal::mock::mock_frame_driver<8U>::transfer_wire(drv_a, drv_b), 2U);
+        const uint32_t filtered_before = eth_b.stats().rx_filtered;
+        for (int i = 0; i < 2; ++i)
+        {
+            charon::core::result<charon::core::packet_lease> rx = nif_b.poll_rx();
+            ASSERT_TRUE(rx.has_value());
+            ASSERT_EQ(eth_b.on_rx(nif_b, std::move(rx.value())), charon::core::error::ok);
+        }
+        EXPECT_EQ(rx_ipv4.m_calls, 1U);
+        EXPECT_EQ(eth_b.stats().rx_filtered, filtered_before + 2U);
+    }
+}

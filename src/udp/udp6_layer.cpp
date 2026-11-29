@@ -16,7 +16,7 @@ namespace charon::udp
 namespace
 {
 
-constexpr size_t k_udp6_tx_headroom = eth::k_header_size + ipv6::k_header_size + k_header_size;
+constexpr size_t k_udp6_tx_headroom = eth::k_vlan_header_size + ipv6::k_header_size + k_header_size;
 
 } // namespace
 

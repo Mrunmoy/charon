@@ -20,7 +20,8 @@ constexpr uint16_t k_ephemeral_min = 49152U;
 constexpr uint16_t k_ephemeral_max = 65535U;
 /// @brief Minimum acceptable peer MSS floor in bytes (RFC 879 / RFC 9293).
 constexpr uint16_t k_min_ipv6_mss = 88U;
-constexpr size_t k_tcp6_tx_headroom = eth::k_header_size + ipv6::k_header_size + k_max_header_size;
+constexpr size_t k_tcp6_tx_headroom =
+    eth::k_vlan_header_size + ipv6::k_header_size + k_max_header_size;
 
 [[nodiscard]] constexpr bool seq_lt(const uint32_t a, const uint32_t b) noexcept
 {
@@ -1214,8 +1215,14 @@ core::error tcp6_layer::handle_connected(netif::network_interface& nif, const si
         }
     }
 
-    // Deliver contiguous in-order data; emit dup-ACK on out-of-order gap or while paused.
-    bool need_ack = false;
+    // RFC 9293 Section 3.10.7.4: Unacceptable sequence numbers (including 0-byte zero-window
+    // persist probes and keepalive probes at seq == rcv_nxt - 1) MUST elicit an immediate ACK
+    // carrying current rcv_nxt and advertised window.
+    const uint16_t rx_wnd = slot.rx_paused ? static_cast<uint16_t>(0U) : k_rx_window_size;
+    const bool in_window = (rx_wnd == 0U) ? (seg.seq_num == slot.rcv_nxt)
+                                          : (!seq_lt(seg.seq_num, slot.rcv_nxt) &&
+                                             seq_lt(seg.seq_num, slot.rcv_nxt + rx_wnd));
+    bool need_ack = !in_window;
     if (!data.empty())
     {
         if (slot.rx_paused)

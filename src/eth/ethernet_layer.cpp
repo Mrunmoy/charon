@@ -22,11 +22,38 @@ bool ethernet_layer::promiscuous() const noexcept
     return m_promiscuous;
 }
 
+bool ethernet_layer::vlan_enabled() const noexcept
+{
+    return m_vlan_enabled;
+}
+
+vlan_tag ethernet_layer::vlan() const noexcept
+{
+    return m_vlan;
+}
+
 // ── configuration ────────────────────────────────────────────
 
 void ethernet_layer::set_promiscuous(const bool enabled) noexcept
 {
     m_promiscuous = enabled;
+}
+
+core::error ethernet_layer::set_vlan(const bool enabled, const vlan_tag tag) noexcept
+{
+    if (!enabled)
+    {
+        m_vlan_enabled = false;
+        m_vlan = {};
+        return core::error::ok;
+    }
+    if (tag.vid == 0U || tag.vid > 4094U || tag.pcp > 7U)
+    {
+        return core::error::invalid_argument;
+    }
+    m_vlan_enabled = true;
+    m_vlan = tag;
+    return core::error::ok;
 }
 
 core::error ethernet_layer::register_handler(const ethertype type,
@@ -118,6 +145,13 @@ core::error ethernet_layer::on_rx(netif::network_interface& nif, core::packet_le
         return core::error::ok;
     }
 
+    // IEEE 802.1Q VLAN ingress filter when a default VLAN is configured.
+    if (m_vlan_enabled && (!hdr.value().has_vlan || hdr.value().vlan.vid != m_vlan.vid))
+    {
+        ++m_stats.rx_filtered;
+        return core::error::ok;
+    }
+
     ethertype_handler* handler = find_handler(hdr.value().type);
     if (handler == nullptr)
     {
@@ -153,7 +187,9 @@ core::error ethernet_layer::transmit(netif::network_interface& nif, const tx_par
         return core::error::invalid_length;
     }
 
-    const size_t hdr_len = params.has_vlan ? k_vlan_header_size : k_header_size;
+    const bool use_vlan = params.has_vlan || m_vlan_enabled;
+    const vlan_tag tag = params.has_vlan ? params.vlan : m_vlan;
+    const size_t hdr_len = use_vlan ? k_vlan_header_size : k_header_size;
     core::result<std::span<uint8_t>> hdr_span = payload->prepend(hdr_len);
     if (!hdr_span)
     {
@@ -161,8 +197,8 @@ core::error ethernet_layer::transmit(netif::network_interface& nif, const tx_par
         return hdr_span.err();
     }
 
-    const frame_header hdr{params.dst, nif.mac(), static_cast<uint16_t>(params.type),
-                           params.has_vlan, params.vlan};
+    const frame_header hdr{params.dst, nif.mac(), static_cast<uint16_t>(params.type), use_vlan,
+                           tag};
     const core::error write_err = write_header(hdr, hdr_span.value());
     if (write_err != core::error::ok)
     {

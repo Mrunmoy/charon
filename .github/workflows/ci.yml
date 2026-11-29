@@ -80,18 +80,22 @@ jobs:
           cmake --build build/bench --target charon_ram_report bench_charon_vs_lwip
           ./build/bench/benchmarks/charon_ram_report
 
-      - name: Build and test TLS backends (Mbed TLS 3.6 + wolfSSL 5.7) and TLS benchmark
+      - name: Build and test TLS backends (Mbed TLS 3.6 + wolfSSL 5.7), TLS benchmark, and NetLab M3
         run: |
           cmake -S . -B build/tls -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCHARON_BUILD_TESTS=ON \
             -DCHARON_BUILD_EXAMPLES=OFF \
             -DCHARON_BUILD_BENCHMARKS=ON \
+            -DCHARON_BUILD_NETLAB=ON \
             -DCHARON_ENABLE_MBEDTLS=ON \
             -DCHARON_ENABLE_WOLFSSL=ON
-          cmake --build build/tls --target test_tls test_tls_mbedtls test_tls_wolfssl test_tls_interop bench_tls
+          cmake --build build/tls --target test_tls test_tls_mbedtls test_tls_wolfssl test_tls_interop bench_tls charon_device
           python3 tools/check_no_alloc.py build/tls/src/tls/libcharon_tls_mbedtls.a build/tls/src/tls/libcharon_tls_wolfssl.a
           ctest --test-dir build/tls -R "tls_" --output-on-failure
+          python3 netlab/harness/run_m3_protocols.py \
+            --device-bin build/tls/netlab/charon_device \
+            --report-out build/tls/netlab_m3_report.json
 
       - name: Cross-compile ARM Cortex-M4F, verify no-alloc and report Thumb-2 footprint
         run: |

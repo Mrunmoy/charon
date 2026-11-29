@@ -22,7 +22,7 @@ inline constexpr uint16_t k_ephemeral_min = 49152U;
 inline constexpr uint16_t k_ephemeral_max = 65535U;
 inline constexpr uint32_t k_ephemeral_span =
     static_cast<uint32_t>(k_ephemeral_max - k_ephemeral_min) + 1U;
-inline constexpr size_t k_base_headroom = eth::k_header_size + ipv4::k_min_header_size;
+inline constexpr size_t k_base_headroom = eth::k_vlan_header_size + ipv4::k_min_header_size;
 // Explicit upper bound on segments flushed in a single flush_tx() call.
 inline constexpr size_t k_max_flush_iterations = 32U;
 
@@ -839,8 +839,10 @@ core::error tcp_layer::on_ipv4_payload(netif::network_interface& nif, const ipv4
         }
     }
 
-    // Process in-order payload and FIN.
-    bool send_ack = false;
+    // RFC 9293 Section 3.10.7.4: Unacceptable sequence numbers (including 0-byte zero-window
+    // persist probes and keepalive probes at seq == rcv_nxt - 1) MUST elicit an immediate ACK
+    // carrying current rcv_nxt and advertised window.
+    bool send_ack = !in_window;
     bool notify_fin = false;
     if (!seg_data.empty())
     {
