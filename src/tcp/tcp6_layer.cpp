@@ -18,6 +18,8 @@ namespace
 
 constexpr uint16_t k_ephemeral_min = 49152U;
 constexpr uint16_t k_ephemeral_max = 65535U;
+/// @brief Minimum acceptable peer MSS floor in bytes (RFC 879 / RFC 9293).
+constexpr uint16_t k_min_ipv6_mss = 88U;
 constexpr size_t k_tcp6_tx_headroom = eth::k_header_size + ipv6::k_header_size + k_max_header_size;
 
 [[nodiscard]] constexpr bool seq_lt(const uint32_t a, const uint32_t b) noexcept
@@ -38,9 +40,9 @@ constexpr size_t k_tcp6_tx_headroom = eth::k_header_size + ipv6::k_header_size +
 [[nodiscard]] uint16_t local_ipv6_mss(const netif::network_interface& nif) noexcept
 {
     const size_t overhead = ipv6::k_header_size + k_min_header_size;
-    if (nif.mtu() <= overhead + 88U)
+    if (nif.mtu() <= overhead + k_min_ipv6_mss)
     {
-        return k_default_ipv6_mss;
+        return k_min_ipv6_mss;
     }
     return static_cast<uint16_t>(nif.mtu() - overhead);
 }
@@ -174,6 +176,7 @@ core::result<connection_handle> tcp6_layer::connect(netif::network_interface& ni
     tcb& slot = m_tcbs[idx];
     const uint32_t isn =
         generate_isn(src_ip.value(), local_port, params.remote_ip, params.remote_port);
+    const uint16_t our_mss = local_ipv6_mss(nif);
     slot.state = tcp_state::syn_sent;
     slot.if_id = nif.id();
     slot.local_ip = src_ip.value();
@@ -184,9 +187,10 @@ core::result<connection_handle> tcp6_layer::connect(netif::network_interface& ni
     slot.snd_una = isn;
     slot.snd_nxt = isn + 1U;
     slot.snd_wnd = k_rx_window_size;
-    slot.peer_mss = k_default_ipv6_mss;
+    slot.peer_mss = std::min(k_default_ipv6_mss, our_mss);
     slot.rtt.reset();
-    slot.cc.reset(local_ipv6_mss(nif));
+    slot.cc.reset(slot.peer_mss);
+    slot.persist_interval_ms = m_cfg.persist_min_ms;
 
     header syn{};
     syn.src_port = local_port;
@@ -195,7 +199,7 @@ core::result<connection_handle> tcp6_layer::connect(netif::network_interface& ni
     syn.flags = k_flag_syn;
     syn.window = k_rx_window_size;
     syn.options.has_mss = true;
-    syn.options.mss = local_ipv6_mss(nif);
+    syn.options.mss = our_mss;
 
     const core::error tx_err =
         send_segment(nif, {slot.local_ip, slot.remote_ip}, syn, std::span<const uint8_t>{});
@@ -250,10 +254,14 @@ core::result<size_t> tcp6_layer::send(netif::network_interface& nif, const conne
     slot->tx_len += to_copy;
 
     const core::error flush_err = flush_tx(nif, handle.index);
-    if (flush_err != core::error::ok && !slot->rto_armed)
+    if (flush_err != core::error::ok)
     {
-        slot->rto_armed = true;
-        slot->rto_deadline_ms = m_clock.now_ms() + slot->rtt.rto_ms();
+        // Bytes are safely buffered in tx_buf; ensure RTO is armed for automatic retry.
+        if (!slot->rto_armed)
+        {
+            slot->rto_armed = true;
+            slot->rto_deadline_ms = m_clock.now_ms() + slot->rtt.rto_ms();
+        }
     }
     return to_copy;
 }
@@ -306,7 +314,10 @@ core::error tcp6_layer::abort(netif::network_interface& nif,
         const core::error tx_err =
             send_segment(nif, {slot->local_ip, slot->remote_ip}, rst, std::span<const uint8_t>{});
         release_slot(handle.index);
-        ++m_stats.tx_resets;
+        if (tx_err == core::error::ok)
+        {
+            ++m_stats.tx_resets;
+        }
         return tx_err;
     }
 
@@ -337,6 +348,38 @@ core::error tcp6_layer::service(netif::network_interface& nif) noexcept
             continue;
         }
 
+        if (slot.persist_armed && static_cast<int64_t>(now_ms - slot.persist_deadline_ms) >= 0)
+        {
+            if (slot.tx_len > 0U && slot.snd_wnd == 0U)
+            {
+                header probe{};
+                probe.src_port = slot.local_port;
+                probe.dst_port = slot.remote_port;
+                probe.seq_num = slot.snd_una - 1U;
+                probe.ack_num = slot.rcv_nxt;
+                probe.flags = k_flag_ack;
+                probe.window = k_rx_window_size;
+                const core::error tx_err = send_segment(nif, {slot.local_ip, slot.remote_ip}, probe,
+                                                        std::span<const uint8_t>{});
+                if (tx_err == core::error::ok)
+                {
+                    ++m_stats.tx_persist_probes;
+                }
+                else if (first_err == core::error::ok)
+                {
+                    first_err = tx_err;
+                }
+                slot.persist_interval_ms =
+                    std::min(slot.persist_interval_ms * 2U, m_cfg.persist_max_ms);
+                slot.persist_deadline_ms = now_ms + slot.persist_interval_ms;
+            }
+            else
+            {
+                slot.persist_armed = false;
+            }
+            continue;
+        }
+
         if (slot.rto_armed && static_cast<int64_t>(now_ms - slot.rto_deadline_ms) >= 0)
         {
             if (slot.retransmits >= m_cfg.max_retransmits)
@@ -352,7 +395,10 @@ core::error tcp6_layer::service(netif::network_interface& nif) noexcept
             }
 
             ++slot.retransmits;
+            slot.seg_retransmitted = true;
+            slot.rtt_timing = false;
             slot.rtt.backoff();
+            slot.cc.on_timeout(slot.snd_nxt - slot.snd_una, slot.snd_nxt);
             slot.rto_deadline_ms = now_ms + slot.rtt.rto_ms();
             ++m_stats.tx_retransmits;
 
@@ -410,6 +456,15 @@ core::error tcp6_layer::on_ipv6_payload(netif::network_interface& nif, const ipv
     {
         ++m_stats.rx_malformed;
         return core::error::invalid_argument;
+    }
+
+    // RFC 9293 / RFC 4291: TCP MUST only run between unicast addresses; never emit RST for
+    // multicast or unspecified source/destination addresses.
+    if (ip6_hdr.dst.is_multicast() || ip6_hdr.dst.is_unspecified() || ip6_hdr.src.is_multicast() ||
+        ip6_hdr.src.is_unspecified())
+    {
+        ++m_stats.rx_malformed;
+        return core::error::malformed_packet;
     }
 
     const core::result<header> parsed =
@@ -662,8 +717,13 @@ core::error tcp6_layer::send_rst_for_unmatched(netif::network_interface& nif,
                       (((seg.flags & k_flag_fin) != 0U) ? 1U : 0U);
         rst.flags = static_cast<uint8_t>(k_flag_rst | k_flag_ack);
     }
-    ++m_stats.tx_resets;
-    return send_segment(nif, {ip6_hdr.dst, ip6_hdr.src}, rst, std::span<const uint8_t>{});
+    const core::error tx_err =
+        send_segment(nif, {ip6_hdr.dst, ip6_hdr.src}, rst, std::span<const uint8_t>{});
+    if (tx_err == core::error::ok)
+    {
+        ++m_stats.tx_resets;
+    }
+    return tx_err;
 }
 
 core::error tcp6_layer::flush_tx(netif::network_interface& nif, const size_t idx) noexcept
@@ -671,13 +731,27 @@ core::error tcp6_layer::flush_tx(netif::network_interface& nif, const size_t idx
     tcb& slot = m_tcbs[idx];
     const uint32_t in_flight = slot.snd_nxt - slot.snd_una;
     const size_t unsent = (slot.tx_len > in_flight) ? (slot.tx_len - in_flight) : 0U;
+
+    // Arm zero-window persist timer if peer closed its receive window with unsent data pending.
+    if (slot.snd_wnd == 0U && unsent > 0U && in_flight == 0U)
+    {
+        if (!slot.persist_armed)
+        {
+            slot.persist_armed = true;
+            slot.persist_interval_ms = m_cfg.persist_min_ms;
+            slot.persist_deadline_ms = m_clock.now_ms() + slot.persist_interval_ms;
+        }
+        return core::error::ok;
+    }
+
     const uint32_t eff_wnd = std::min<uint32_t>(slot.snd_wnd, slot.cc.cwnd());
     const uint32_t wnd_avail = (eff_wnd > in_flight) ? (eff_wnd - in_flight) : 0U;
+    const uint16_t max_seg = std::min(slot.peer_mss, local_ipv6_mss(nif));
 
     size_t remaining = std::min<size_t>(unsent, wnd_avail);
     while (remaining > 0U)
     {
-        const size_t chunk = std::min<size_t>(remaining, slot.peer_mss);
+        const size_t chunk = std::min<size_t>(remaining, max_seg);
         const size_t ring_off = (slot.tx_head + (slot.snd_nxt - slot.snd_una)) % k_tx_buffer_size;
 
         core::result<core::packet_lease> lease =
@@ -742,6 +816,13 @@ core::error tcp6_layer::flush_tx(netif::network_interface& nif, const size_t idx
         }
         ++m_stats.tx_segments;
 
+        if (!slot.rtt_timing && !slot.seg_retransmitted)
+        {
+            slot.rtt_timing = true;
+            slot.rtt_seq = slot.snd_nxt;
+            slot.rtt_sent_ms = m_clock.now_ms();
+        }
+
         slot.snd_nxt += static_cast<uint32_t>(chunk);
         if (send_fin_now)
         {
@@ -800,6 +881,20 @@ core::error tcp6_layer::handle_listen(netif::network_interface& nif, const size_
         return core::error::ok;
     }
 
+    // Enforce per-listener half-open SYN-RCVD cap (SYN-flood defense).
+    uint8_t half_open = 0U;
+    for (const tcb& s : m_tcbs)
+    {
+        if (s.state == tcp_state::syn_received && s.local_port == seg.dst_port)
+        {
+            ++half_open;
+        }
+    }
+    if (half_open >= m_cfg.max_half_open)
+    {
+        return core::error::no_socket;
+    }
+
     const size_t child_idx = allocate_slot();
     if (child_idx >= k_max_connections)
     {
@@ -809,6 +904,10 @@ core::error tcp6_layer::handle_listen(netif::network_interface& nif, const size_
     const tcb& listener = m_tcbs[listen_idx];
     tcb& child = m_tcbs[child_idx];
     const uint32_t isn = generate_isn(ip6_hdr.dst, seg.dst_port, ip6_hdr.src, seg.src_port);
+    const uint16_t our_mss = local_ipv6_mss(nif);
+    const uint16_t negotiated_mss = seg.options.has_mss
+                                        ? std::clamp(seg.options.mss, k_min_ipv6_mss, our_mss)
+                                        : std::min(k_default_ipv6_mss, our_mss);
 
     child.state = tcp_state::syn_received;
     child.if_id = nif.id();
@@ -821,10 +920,10 @@ core::error tcp6_layer::handle_listen(netif::network_interface& nif, const size_
     child.snd_nxt = isn + 1U;
     child.snd_wnd = seg.window;
     child.rcv_nxt = seg.seq_num + 1U;
-    child.peer_mss =
-        (seg.options.has_mss && seg.options.mss >= 88U) ? seg.options.mss : k_default_ipv6_mss;
+    child.peer_mss = negotiated_mss;
     child.rtt.reset();
     child.cc.reset(child.peer_mss);
+    child.persist_interval_ms = m_cfg.persist_min_ms;
 
     header synack{};
     synack.src_port = child.local_port;
@@ -834,7 +933,7 @@ core::error tcp6_layer::handle_listen(netif::network_interface& nif, const size_
     synack.flags = static_cast<uint8_t>(k_flag_syn | k_flag_ack);
     synack.window = k_rx_window_size;
     synack.options.has_mss = true;
-    synack.options.mss = local_ipv6_mss(nif);
+    synack.options.mss = our_mss;
 
     const core::error tx_err =
         send_segment(nif, {child.local_ip, child.remote_ip}, synack, std::span<const uint8_t>{});
@@ -866,9 +965,13 @@ core::error tcp6_layer::handle_syn_sent(netif::network_interface& nif, const siz
             rst.dst_port = slot.remote_port;
             rst.seq_num = seg.ack_num;
             rst.flags = k_flag_rst;
-            ++m_stats.tx_resets;
-            return send_segment(nif, {slot.local_ip, slot.remote_ip}, rst,
-                                std::span<const uint8_t>{});
+            const core::error tx_err =
+                send_segment(nif, {slot.local_ip, slot.remote_ip}, rst, std::span<const uint8_t>{});
+            if (tx_err == core::error::ok)
+            {
+                ++m_stats.tx_resets;
+            }
+            return tx_err;
         }
     }
 
@@ -893,10 +996,12 @@ core::error tcp6_layer::handle_syn_sent(netif::network_interface& nif, const siz
         slot.snd_una = seg.ack_num;
         slot.rcv_nxt = seg.seq_num + 1U;
         slot.snd_wnd = seg.window;
-        if (seg.options.has_mss && seg.options.mss >= 88U)
+        const uint16_t our_mss = local_ipv6_mss(nif);
+        if (seg.options.has_mss)
         {
-            slot.peer_mss = seg.options.mss;
+            slot.peer_mss = std::clamp(seg.options.mss, k_min_ipv6_mss, our_mss);
         }
+        slot.cc.reset(slot.peer_mss);
         slot.rto_armed = false;
         slot.retransmits = 0U;
         slot.state = tcp_state::established;
@@ -934,6 +1039,19 @@ core::error tcp6_layer::handle_connected(netif::network_interface& nif, const si
     const uint16_t gen = slot.generation;
     const connection_handle handle{static_cast<uint16_t>(idx), gen};
 
+    auto send_challenge_ack = [&]() noexcept -> core::error
+    {
+        ++m_stats.rx_challenge_acks;
+        header ack{};
+        ack.src_port = slot.local_port;
+        ack.dst_port = slot.remote_port;
+        ack.seq_num = slot.snd_nxt;
+        ack.ack_num = slot.rcv_nxt;
+        ack.flags = k_flag_ack;
+        ack.window = k_rx_window_size;
+        return send_segment(nif, {slot.local_ip, slot.remote_ip}, ack, std::span<const uint8_t>{});
+    };
+
     // RFC 5961 Section 3.2: Exact-match RST resets; in-window non-exact RST elicits challenge ACK.
     if ((seg.flags & k_flag_rst) != 0U)
     {
@@ -951,18 +1069,15 @@ core::error tcp6_layer::handle_connected(netif::network_interface& nif, const si
         if (seq_gt(seg.seq_num, slot.rcv_nxt) &&
             seq_lt(seg.seq_num, slot.rcv_nxt + k_rx_window_size))
         {
-            ++m_stats.rx_challenge_acks;
-            header ack{};
-            ack.src_port = slot.local_port;
-            ack.dst_port = slot.remote_port;
-            ack.seq_num = slot.snd_nxt;
-            ack.ack_num = slot.rcv_nxt;
-            ack.flags = k_flag_ack;
-            ack.window = k_rx_window_size;
-            return send_segment(nif, {slot.local_ip, slot.remote_ip}, ack,
-                                std::span<const uint8_t>{});
+            return send_challenge_ack();
         }
         return core::error::ok;
+    }
+
+    // RFC 5961 Section 4.2: SYN in a synchronized state elicits a challenge ACK and is discarded.
+    if ((seg.flags & k_flag_syn) != 0U)
+    {
+        return send_challenge_ack();
     }
 
     if ((seg.flags & k_flag_ack) == 0U)
@@ -970,12 +1085,19 @@ core::error tcp6_layer::handle_connected(netif::network_interface& nif, const si
         return core::error::ok;
     }
 
+    // RFC 9293 Section 3.10.7.4 / RFC 5961 Section 5: ACK for unsent data (> snd_nxt) elicits
+    // an ACK and is discarded without accepting its payload.
+    if (seq_gt(seg.ack_num, slot.snd_nxt))
+    {
+        return send_challenge_ack();
+    }
+
     // Complete passive handshake in SYN-RECEIVED.
     if (slot.state == tcp_state::syn_received)
     {
         if (seg.ack_num != slot.snd_nxt)
         {
-            return core::error::ok;
+            return send_challenge_ack();
         }
         slot.snd_una = seg.ack_num;
         slot.snd_wnd = seg.window;
@@ -992,7 +1114,7 @@ core::error tcp6_layer::handle_connected(netif::network_interface& nif, const si
         }
     }
 
-    // Process ACK advancement.
+    // Process ACK advancement, RTT sampling (Karn's algorithm), and NewReno cwnd growth.
     if (seq_gt(seg.ack_num, slot.snd_una) && seq_leq(seg.ack_num, slot.snd_nxt))
     {
         const uint32_t acked = seg.ack_num - slot.snd_una;
@@ -1002,6 +1124,30 @@ core::error tcp6_layer::handle_connected(netif::network_interface& nif, const si
         slot.snd_una = seg.ack_num;
         slot.snd_wnd = seg.window;
         slot.retransmits = 0U;
+
+        if (slot.snd_wnd > 0U)
+        {
+            slot.persist_armed = false;
+        }
+
+        if (slot.rtt_timing && seq_gt(seg.ack_num, slot.rtt_seq))
+        {
+            if (!slot.seg_retransmitted)
+            {
+                const uint32_t sample_ms =
+                    static_cast<uint32_t>(m_clock.now_ms() - slot.rtt_sent_ms);
+                slot.rtt.update(sample_ms);
+            }
+            slot.rtt_timing = false;
+        }
+        slot.seg_retransmitted = false;
+        const cc_action action = slot.cc.on_new_ack(seg.ack_num, acked);
+        if (action == cc_action::fast_retransmit)
+        {
+            slot.snd_nxt = slot.snd_una;
+            slot.fin_sent = false;
+        }
+
         if (slot.snd_una == slot.snd_nxt)
         {
             slot.rto_armed = false;
@@ -1024,6 +1170,14 @@ core::error tcp6_layer::handle_connected(netif::network_interface& nif, const si
         else
         {
             slot.rto_deadline_ms = m_clock.now_ms() + slot.rtt.rto_ms();
+        }
+    }
+    else if (seg.ack_num == slot.snd_una)
+    {
+        slot.snd_wnd = seg.window;
+        if (slot.snd_wnd > 0U)
+        {
+            slot.persist_armed = false;
         }
     }
 
@@ -1050,12 +1204,30 @@ core::error tcp6_layer::handle_connected(netif::network_interface& nif, const si
         }
     }
 
-    // Handle peer FIN.
     const bool has_fin = (seg.flags & k_flag_fin) != 0U;
+
+    // RFC 9293 Section 3.10.7.4: Retransmitted duplicate FIN in TIME-WAIT / CLOSING / LAST-ACK
+    // (seq + data.size() + 1 == rcv_nxt) MUST be re-ACKed and restart the 2MSL TIME-WAIT timer.
+    if (has_fin && (seg.seq_num + static_cast<uint32_t>(data.size()) + 1U == slot.rcv_nxt))
+    {
+        if (slot.state == tcp_state::time_wait)
+        {
+            slot.time_wait_deadline_ms = m_clock.now_ms() + m_cfg.time_wait_ms;
+        }
+        header ack{};
+        ack.src_port = slot.local_port;
+        ack.dst_port = slot.remote_port;
+        ack.seq_num = slot.snd_nxt;
+        ack.ack_num = slot.rcv_nxt;
+        ack.flags = k_flag_ack;
+        ack.window = k_rx_window_size;
+        return send_segment(nif, {slot.local_ip, slot.remote_ip}, ack, std::span<const uint8_t>{});
+    }
+
+    // Handle fresh in-order peer FIN.
     if (has_fin && (seg.seq_num + static_cast<uint32_t>(data.size()) == slot.rcv_nxt))
     {
         ++slot.rcv_nxt;
-        need_ack = true;
 
         header ack{};
         ack.src_port = slot.local_port;
@@ -1079,7 +1251,7 @@ core::error tcp6_layer::handle_connected(netif::network_interface& nif, const si
                 slot.observer->on_tcp_closed(handle, core::error::ok);
             }
         }
-        else if (slot.state == tcp_state::fin_wait_2 || slot.state == tcp_state::time_wait)
+        else if (slot.state == tcp_state::fin_wait_2)
         {
             slot.state = tcp_state::time_wait;
             slot.time_wait_deadline_ms = m_clock.now_ms() + m_cfg.time_wait_ms;

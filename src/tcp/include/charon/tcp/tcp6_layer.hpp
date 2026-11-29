@@ -101,7 +101,10 @@ public:
     /// @param nif Outbound network interface.
     /// @param handle Active connection handle.
     /// @param data Bytes to append to the outbound TCP stream.
-    /// @return Number of bytes queued, or an error code.
+    /// @return Number of bytes queued (may be partial; if flushing fails after queueing, RTO is
+    ///         armed for retry and the queued count is returned to prevent caller duplication),
+    ///         @ref core::error::would_block if TX ring is full, @ref core::error::not_found if
+    ///         handle is stale, or @ref core::error::invalid_state.
     [[nodiscard]] core::result<size_t> send(netif::network_interface& nif, connection_handle handle,
                                             std::span<const uint8_t> data) noexcept;
 
@@ -119,7 +122,7 @@ public:
     [[nodiscard]] core::error abort(netif::network_interface& nif,
                                     connection_handle handle) noexcept;
 
-    /// @brief Service RTO retransmissions and TIME-WAIT expirations for @p nif.
+    /// @brief Service RTO retransmissions, persist probes, and TIME-WAIT expirations for @p nif.
     /// @param nif Network interface whose TCB timers are serviced.
     /// @return @ref core::error::ok or the first transmission error encountered.
     [[nodiscard]] core::error service(netif::network_interface& nif) noexcept;
@@ -164,6 +167,13 @@ private:
         bool rto_armed{false};
         core::timestamp_ms rto_deadline_ms{0};
         uint8_t retransmits{0};
+        bool persist_armed{false};
+        core::timestamp_ms persist_deadline_ms{0};
+        uint32_t persist_interval_ms{1000U};
+        bool rtt_timing{false};
+        uint32_t rtt_seq{0};
+        core::timestamp_ms rtt_sent_ms{0};
+        bool seg_retransmitted{false};
         core::timestamp_ms time_wait_deadline_ms{0};
     };
 

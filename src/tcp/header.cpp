@@ -131,40 +131,22 @@ namespace
     return n;
 }
 
-} // namespace
-
-// ── checksum & options helpers ───────────────────────────────
-
-uint16_t compute_ipv4_checksum(const ipv4_endpoints& endpoints,
-                               const std::span<const uint8_t> tcp_segment) noexcept
+[[nodiscard]] core::result<size_t>
+validate_header_len(const std::span<const uint8_t> tcp_segment) noexcept
 {
-    const uint32_t seed = ipv4::pseudo_header_sum(endpoints.src, endpoints.dst, ipv4::protocol::tcp,
-                                                  static_cast<uint16_t>(tcp_segment.size()));
-    return core::internet_checksum_seeded(seed, tcp_segment);
+    if (tcp_segment.size() < k_min_header_size ||
+        tcp_segment.size() > std::numeric_limits<uint16_t>::max())
+    {
+        return core::error::invalid_length;
+    }
+    const uint8_t data_offset_words = static_cast<uint8_t>(tcp_segment[12] >> 4U);
+    const size_t header_len = static_cast<size_t>(data_offset_words) * 4U;
+    if (header_len < k_min_header_size || header_len > tcp_segment.size())
+    {
+        return core::error::invalid_length;
+    }
+    return header_len;
 }
-
-uint16_t compute_ipv6_checksum(const ipv6_endpoints& endpoints,
-                               const std::span<const uint8_t> tcp_segment) noexcept
-{
-    core::checksum_accumulator acc;
-    ipv6::add_pseudo_header(acc, endpoints.src, endpoints.dst,
-                            static_cast<uint8_t>(ipv6::next_header::tcp),
-                            static_cast<uint32_t>(tcp_segment.size()));
-    acc.add_bytes(tcp_segment);
-    return acc.finalize();
-}
-
-size_t encoded_options_size(const tcp_options& opts) noexcept
-{
-    const size_t raw = raw_options_size(opts);
-    // Round up to a 4-byte boundary.
-    return (raw + 3U) & ~size_t{3U};
-}
-
-// ── segment header codec ─────────────────────────────────────
-
-namespace
-{
 
 [[nodiscard]] core::result<header> parse_header_verified(const std::span<const uint8_t> tcp_segment,
                                                          const size_t header_len) noexcept
@@ -196,7 +178,7 @@ namespace
 [[nodiscard]] core::result<size_t>
 write_header_fields(const header& hdr, const std::span<uint8_t> tcp_segment) noexcept
 {
-    const size_t opt_len = encoded_options_size(hdr.options);
+    const size_t opt_len = (raw_options_size(hdr.options) + 3U) & ~size_t{3U};
     if (opt_len > k_max_options_size)
     {
         return core::error::invalid_length;
@@ -277,52 +259,64 @@ write_header_fields(const header& hdr, const std::span<uint8_t> tcp_segment) noe
 
 } // namespace
 
+// ── checksum & options helpers ───────────────────────────────
+
+uint16_t compute_ipv4_checksum(const ipv4_endpoints& endpoints,
+                               const std::span<const uint8_t> tcp_segment) noexcept
+{
+    const uint32_t seed = ipv4::pseudo_header_sum(endpoints.src, endpoints.dst, ipv4::protocol::tcp,
+                                                  static_cast<uint16_t>(tcp_segment.size()));
+    return core::internet_checksum_seeded(seed, tcp_segment);
+}
+
+uint16_t compute_ipv6_checksum(const ipv6_endpoints& endpoints,
+                               const std::span<const uint8_t> tcp_segment) noexcept
+{
+    core::checksum_accumulator acc;
+    ipv6::add_pseudo_header(acc, endpoints.src, endpoints.dst,
+                            static_cast<uint8_t>(ipv6::next_header::tcp),
+                            static_cast<uint32_t>(tcp_segment.size()));
+    acc.add_bytes(tcp_segment);
+    return acc.finalize();
+}
+
+size_t encoded_options_size(const tcp_options& opts) noexcept
+{
+    const size_t raw = raw_options_size(opts);
+    // Round up to a 4-byte boundary.
+    return (raw + 3U) & ~size_t{3U};
+}
+
+// ── segment header codec ─────────────────────────────────────
+
 core::result<header> parse_header(const ipv4_endpoints& endpoints,
                                   const std::span<const uint8_t> tcp_segment) noexcept
 {
-    if (tcp_segment.size() < k_min_header_size ||
-        tcp_segment.size() > std::numeric_limits<uint16_t>::max())
+    const core::result<size_t> header_len = validate_header_len(tcp_segment);
+    if (!header_len.has_value())
     {
-        return core::error::invalid_length;
+        return header_len.err();
     }
-
-    const uint8_t data_offset_words = static_cast<uint8_t>(tcp_segment[12] >> 4U);
-    const size_t header_len = static_cast<size_t>(data_offset_words) * 4U;
-    if (header_len < k_min_header_size || header_len > tcp_segment.size())
-    {
-        return core::error::invalid_length;
-    }
-
     if (compute_ipv4_checksum(endpoints, tcp_segment) != 0U)
     {
         return core::error::bad_checksum;
     }
-
-    return parse_header_verified(tcp_segment, header_len);
+    return parse_header_verified(tcp_segment, header_len.value());
 }
 
 core::result<header> parse_header(const ipv6_endpoints& endpoints,
                                   const std::span<const uint8_t> tcp_segment) noexcept
 {
-    if (tcp_segment.size() < k_min_header_size ||
-        tcp_segment.size() > std::numeric_limits<uint16_t>::max())
+    const core::result<size_t> header_len = validate_header_len(tcp_segment);
+    if (!header_len.has_value())
     {
-        return core::error::invalid_length;
+        return header_len.err();
     }
-
-    const uint8_t data_offset_words = static_cast<uint8_t>(tcp_segment[12] >> 4U);
-    const size_t header_len = static_cast<size_t>(data_offset_words) * 4U;
-    if (header_len < k_min_header_size || header_len > tcp_segment.size())
-    {
-        return core::error::invalid_length;
-    }
-
     if (compute_ipv6_checksum(endpoints, tcp_segment) != 0U)
     {
         return core::error::bad_checksum;
     }
-
-    return parse_header_verified(tcp_segment, header_len);
+    return parse_header_verified(tcp_segment, header_len.value());
 }
 
 core::result<size_t> write_segment_header(const header& hdr, const ipv4_endpoints& endpoints,
