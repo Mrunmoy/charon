@@ -82,6 +82,8 @@ def wait_for_file(path: Path, timeout_s: float = 5.0) -> bool:
 
 def setup_isolated_bridge_topology() -> None:
     """Create isolated br0 <-> (tap0, veth0 <-> veth1) + VLAN 100 subinterface."""
+    for dev in (f"veth1.{VLAN_ID}", "veth1", "veth0", "tap0", "br0"):
+        run_cmd(["ip", "link", "del", dev], check=False)
     cmds = [
         ["ip", "link", "set", "lo", "up"],
         ["ip", "link", "add", "br0", "type", "bridge"],
@@ -855,8 +857,28 @@ def test_mqtt_via_mosquitto(device_bin: Path, tmp_dir: Path) -> dict[str, Any]:
     mosq_log = tmp_dir / "mosquitto.log"
     with mosq_log.open("w+", encoding="utf-8") as fp:
         mproc = subprocess.Popen([mosq_bin, "-c", str(conf)], stdout=fp, stderr=subprocess.STDOUT)
-        time.sleep(0.3)
         try:
+            deadline = time.monotonic() + 5.0
+            mosq_ready = False
+            while time.monotonic() < deadline:
+                if mproc.poll() is not None:
+                    fp.flush()
+                    log_tail = mosq_log.read_text(encoding="utf-8", errors="replace")[-500:]
+                    raise RuntimeError(
+                        f"mosquitto exited early (rc={mproc.returncode}): {log_tail.strip()}"
+                    )
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.settimeout(0.1)
+                try:
+                    s.connect((LINUX_IP, 1883))
+                    mosq_ready = True
+                    break
+                except OSError:
+                    time.sleep(0.05)
+                finally:
+                    s.close()
+            if not mosq_ready:
+                raise RuntimeError("mosquitto did not become ready on TCP port 1883 within 5s")
             rc, metrics, _ = run_charon_oneshot(
                 device_bin,
                 [

@@ -67,6 +67,11 @@ def run_cmd(cmd: list[str], timeout: float = 10.0) -> subprocess.CompletedProces
 
 
 def setup_isolated_tap(tap_name: str, linux_cidr: str) -> None:
+    # Remove stale virtual interfaces from prior runs in shared --in-netns containers.
+    for dev in ("veth1.100", "veth1", "veth0", tap_name, "br0"):
+        del_res = run_cmd(["ip", "link", "del", dev])
+        if del_res.returncode != 0 and "Cannot find device" not in del_res.stderr:
+            raise RuntimeError(f"Failed to clean up '{dev}': {del_res.stderr.strip()}")
     for cmd in (
         ["ip", "link", "set", "lo", "up"],
         ["ip", "tuntap", "add", "dev", tap_name, "mode", "tap"],

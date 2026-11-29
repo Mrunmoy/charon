@@ -7,20 +7,18 @@ Independent end-to-end interoperability, fault-injection, and validation laborat
 - **`harness/run_m1_interop.py`:** Launches inside a rootless Linux user + network namespace (`unshare -Unr`) with zero `sudo` and zero physical network attachment. Verifies ARP, ICMPv4 (64 B and fragmented 3000 B), UDP, and bidirectional/concurrent TCP against the real Linux kernel TCP/IP stack.
 - **`faults/netem.py` & `harness/run_m2_tcp_reliability.py`:** Two-hop isolated bridge topology (`veth1 <-> veth0 -- br0 -- tap0 <-> charon_device`) enabling independent directional `tc qdisc netem` faults (loss, duplication, reordering, jitter, asymmetric bandwidth caps, 100% blackhole, link flap) plus rapid short-lived cycles, 256 KiB bidirectional streaming, small-window RX stall, RST/half-close, and TCB exhaustion recovery.
 - **`harness/run_m3_protocols.py`:** Dual-stack IPv6 (NDP, ICMPv6 `ping -6`, UDPv6, TCPv6 32 KiB), IEEE 802.1Q VLAN 100 subinterface, DHCPv4 + DNS against real `dnsmasq`, mDNS/DNS-SD + IGMPv2 over real Linux multicast, HTTP/1.1 GET, SNTPv4 time sync, Mbed TLS 3.6.3 & wolfSSL 5.7.6 against real OpenSSL (encrypted echo + wrong-SNI rejection), and MQTT 3.1.1 QoS 1 against `mosquitto`.
+- **`docker/Dockerfile` & `run.py`:** Multi-stage reproducible Ubuntu 24.04 container with independent network peers (`dnsmasq`, `mosquitto`, `nginx-light`, `openssl`, `avahi-daemon`, `chrony`, `radvd`, `tcpdump`, `tshark`, `scapy`) and unified CLI. Runs with `--network=none --cap-add=NET_ADMIN --cap-add=NET_RAW --device=/dev/net/tun` (**no `--privileged`**, zero physical network exposure).
 
-## Quick Start
+## Quick Start (Host Rootless)
 ```bash
 cmake --preset host-debug
 cmake --build --preset host-debug --target charon_device
-python3 netlab/harness/run_m1_interop.py \
-  --device-bin build/host-debug/netlab/charon_device \
-  --report-out build/host-debug/netlab_m1_report.json
-python3 netlab/harness/run_m2_tcp_reliability.py \
-  --device-bin build/host-debug/netlab/charon_device \
-  --report-out build/host-debug/netlab_m2_report.json
-python3 netlab/harness/run_m3_protocols.py \
-  --device-bin build/host-debug/netlab/charon_device \
-  --report-out build/host-debug/netlab_m3_report.json
+python3 netlab/run.py --suite all --device-bin build/host-debug/netlab/charon_device
+```
+
+## Quick Start (Reproducible Docker — All Peers Including Mosquitto & Dual TLS)
+```bash
+python3 netlab/run.py --docker-build --suite all --artifacts-dir build/netlab-docker-artifacts
 ```
 
 ## Applicable RFC References
