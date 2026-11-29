@@ -18,44 +18,85 @@ namespace
 /// @brief Sum an even-aligned byte span into a 32-bit host-order 16-bit-word sum.
 [[nodiscard]] inline uint32_t sum_bytes_be(const uint8_t* ptr, size_t remaining) noexcept
 {
-    // RFC 1071 §2(B): 1's-complement addition is endian-independent. Summing 16-bit native words
-    // into two independent 32-bit accumulators in <= 64 KiB blocks (max 16384 * 0xFFFF per lane =
-    // 0x3FFFC000) cannot overflow uint32_t, breaks the loop-carried dependency chain for 4-lane
-    // SSE2 paddd on x86_64, and uses single-cycle 32-bit adds on ARM Cortex-M4.
-    constexpr size_t k_max_block_pairs = 16384U;
-
-    uint32_t acc = 0U;
-    size_t pairs_left = remaining >> 2U;
-    while (pairs_left > 0U)
+    uint16_t folded = 0U;
+    if constexpr (sizeof(size_t) == 8U)
     {
-        const size_t block_pairs =
-            (pairs_left > k_max_block_pairs) ? k_max_block_pairs : pairs_left;
-        uint32_t s0 = 0U;
-        uint32_t s1 = 0U;
-        for (size_t i = 0U; i < block_pairs; ++i)
+        // RFC 1071 §2(B): 1's-complement addition is endian-independent. On 64-bit hosts, summing
+        // 32-bit native words into two 64-bit accumulators needs zero carry branches (cannot
+        // overflow until >16 GiB per call) and maximizes throughput on 1460 B frames.
+        uint64_t s0 = 0ULL;
+        uint64_t s1 = 0ULL;
+        const size_t pairs = remaining >> 3U;
+        for (size_t i = 0U; i < pairs; ++i)
         {
-            uint16_t w0 = 0U;
-            uint16_t w1 = 0U;
-            std::memcpy(&w0, ptr + (i * 4U), 2U);
-            std::memcpy(&w1, ptr + (i * 4U) + 2U, 2U);
-            s0 += static_cast<uint32_t>(w0);
-            s1 += static_cast<uint32_t>(w1);
+            uint32_t w0 = 0U;
+            uint32_t w1 = 0U;
+            std::memcpy(&w0, ptr + (i * 8U), 4U);
+            std::memcpy(&w1, ptr + (i * 8U) + 4U, 4U);
+            s0 += static_cast<uint64_t>(w0);
+            s1 += static_cast<uint64_t>(w1);
         }
-        acc += static_cast<uint32_t>(detail::fold_to_u16(s0)) +
-               static_cast<uint32_t>(detail::fold_to_u16(s1));
-        ptr += block_pairs * 4U;
-        pairs_left -= block_pairs;
-    }
+        ptr += pairs * 8U;
+        size_t tail = remaining & 7U;
 
-    if ((remaining & 2U) != 0U)
+        uint64_t chunk_sum = s0 + s1;
+        if (tail >= 4U)
+        {
+            uint32_t word = 0U;
+            std::memcpy(&word, ptr, 4U);
+            chunk_sum += static_cast<uint64_t>(word);
+            ptr += 4U;
+            tail -= 4U;
+        }
+        if (tail >= 2U)
+        {
+            uint16_t half = 0U;
+            std::memcpy(&half, ptr, 2U);
+            chunk_sum += static_cast<uint64_t>(half);
+            ptr += 2U;
+        }
+        folded = detail::fold_to_u16(detail::fold_u64_to_u32(chunk_sum));
+    }
+    else
     {
-        uint16_t tail_word = 0U;
-        std::memcpy(&tail_word, ptr, 2U);
-        acc += static_cast<uint32_t>(tail_word);
-        ptr += 2U;
+        // On 32-bit targets (e.g. ARM Cortex-M4), summing 16-bit native words into two 32-bit
+        // accumulators in <= 64 KiB blocks avoids 64-bit register pairs and ADC chains while
+        // keeping max lane sum at 16384 * 0xFFFF = 0x3FFFC000 (cannot overflow uint32_t).
+        constexpr size_t k_max_block_pairs = 16384U;
+
+        uint32_t acc = 0U;
+        size_t pairs_left = remaining >> 2U;
+        while (pairs_left > 0U)
+        {
+            const size_t block_pairs =
+                (pairs_left > k_max_block_pairs) ? k_max_block_pairs : pairs_left;
+            uint32_t s0 = 0U;
+            uint32_t s1 = 0U;
+            for (size_t i = 0U; i < block_pairs; ++i)
+            {
+                uint16_t w0 = 0U;
+                uint16_t w1 = 0U;
+                std::memcpy(&w0, ptr + (i * 4U), 2U);
+                std::memcpy(&w1, ptr + (i * 4U) + 2U, 2U);
+                s0 += static_cast<uint32_t>(w0);
+                s1 += static_cast<uint32_t>(w1);
+            }
+            acc += static_cast<uint32_t>(detail::fold_to_u16(s0)) +
+                   static_cast<uint32_t>(detail::fold_to_u16(s1));
+            ptr += block_pairs * 4U;
+            pairs_left -= block_pairs;
+        }
+
+        if ((remaining & 2U) != 0U)
+        {
+            uint16_t tail_word = 0U;
+            std::memcpy(&tail_word, ptr, 2U);
+            acc += static_cast<uint32_t>(tail_word);
+            ptr += 2U;
+        }
+        folded = detail::fold_to_u16(acc);
     }
 
-    uint16_t folded = detail::fold_to_u16(acc);
     if constexpr (std::endian::native == std::endian::little)
     {
         folded = detail::swap16_checksum(folded);

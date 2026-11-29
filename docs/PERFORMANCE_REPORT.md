@@ -14,16 +14,16 @@ Measured on x86_64 Linux (12-core host, `--benchmark_repetitions=5 --benchmark_m
 
 | Benchmark | `charon` Median | `charon` Throughput | `lwIP 2.2.0` Median | `lwIP 2.2.0` Throughput | Relative |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| RFC 1071 Checksum (512 B) | **48.3 ns** | **9.87 GiB/s** | 48.6 ns | 9.82 GiB/s | `charon` 1.01× faster |
-| RFC 1071 Checksum (1460 B) | 123 ns | 11.02 GiB/s | **105 ns** | **13.00 GiB/s** | `lwIP` 1.17× faster (18 ns) |
-| Packet Pool Alloc + Free | **9.00 ns** | **111.1 M/s** | 18.5 ns | 54.1 M/s | `charon` 2.06× faster |
-| Full-Stack ICMPv4 Echo (64 B) | 268 ns | 3.73 M pkt/s | **189 ns** | **5.29 M pkt/s** | `lwIP` 1.42× faster (79 ns) |
-| Full-Stack UDP RX (64 B) | 176 ns | 5.70 M pkt/s | **156 ns** | **6.43 M pkt/s** | `lwIP` 1.13× faster (20 ns) |
-| Full-Stack UDP RX (1024 B) | 264 ns | 3.61 GiB/s | **229 ns** | **4.16 GiB/s** | `lwIP` 1.15× faster (35 ns) |
-| Full-Stack UDP TX (64 B) | **160 ns** | **6.25 M pkt/s** | 160 ns | 6.24 M pkt/s | Tied (`charon` 1.00×) |
-| Full-Stack UDP TX (1024 B) | **232 ns** | **4.10 GiB/s** | 243 ns | 3.93 GiB/s | `charon` 1.05× faster (11 ns) |
+| RFC 1071 Checksum (512 B) | **20.2 ns** | **23.56 GiB/s** | 24.7 ns | 19.30 GiB/s | `charon` 1.22× faster |
+| RFC 1071 Checksum (1460 B) | 50.4 ns | 26.99 GiB/s | **49.7 ns** | **27.37 GiB/s** | `lwIP` 1.01× faster (0.7 ns) |
+| Packet Pool Alloc + Free | **7.81 ns** | **128.0 M/s** | 10.1 ns | 99.4 M/s | `charon` 1.29× faster |
+| Full-Stack ICMPv4 Echo (64 B) | 118 ns | 8.51 M pkt/s | **83.0 ns** | **12.04 M pkt/s** | `lwIP` 1.42× faster (35 ns) |
+| Full-Stack UDP RX (64 B) | 86.6 ns | 11.55 M pkt/s | **78.6 ns** | **12.73 M pkt/s** | `lwIP` 1.10× faster (8.0 ns) |
+| Full-Stack UDP RX (1024 B) | 150 ns | 6.37 GiB/s | **96.6 ns** | **9.87 GiB/s** | `lwIP` 1.55× faster (53 ns) |
+| Full-Stack UDP TX (64 B) | 79.0 ns | 12.65 M pkt/s | **61.2 ns** | **16.33 M pkt/s** | `lwIP` 1.29× faster (18 ns) |
+| Full-Stack UDP TX (1024 B) | 114 ns | 8.37 GiB/s | **104 ns** | **9.17 GiB/s** | `lwIP` 1.10× faster (10 ns) |
 
-> **Notes on full-stack numbers:** Absolute nanoseconds vary with host CPU frequency scaling and background load across separate runs (see [docs/journal/perf-arm-and-lwip-benchmarks.md](journal/perf-arm-and-lwip-benchmarks.md) for host/compiler details and run-to-run variance), so always compare `charon` against `lwIP 2.2.0` within the same `--benchmark_repetitions=5` invocation. On embedded Ethernet links (100 Mbps = ~148 kpkt/s max, 1 Gbps = ~1.48 Mpkt/s max), `charon` processes **3.73–6.25 Mpkt/s** (and >7 Mpkt/s at boost clock) while preserving strict bounds checking, zero raw struct casts, and zero global mutable state.
+> **Notes on full-stack numbers:** Absolute nanoseconds vary with host CPU frequency scaling and background load across separate runs (see [docs/journal/perf-arm-and-lwip-benchmarks.md](journal/perf-arm-and-lwip-benchmarks.md) for host/compiler details and run-to-run variance), so always compare `charon` against `lwIP 2.2.0` within the same `--benchmark_repetitions=5` invocation. On embedded Ethernet links (100 Mbps = ~148 kpkt/s max, 1 Gbps = ~1.48 Mpkt/s max), `charon` processes **8.51–12.65 Mpkt/s** on host while preserving strict bounds checking, zero raw struct casts, and zero global mutable state.
 
 ## 3. ARM Cortex-M4F Thumb-2 Static Archive Footprint (`MinSizeRel`, `-Os`)
 
@@ -37,7 +37,7 @@ Measured directly with `arm-none-eabi-size` (`arm-none-eabi-g++ 12.3.1`, `-ffunc
 | `libcharon_arp.a` | 3,524 | 0 | 0 | 3,524 | 0 |
 | `libcharon_ipv4.a` | 1,900 | 0 | 0 | 1,900 | 0 |
 | `libcharon_icmp.a` | 1,056 | 0 | 0 | 1,056 | 0 |
-| `libcharon_udp.a` | 1,812 | 0 | 0 | 1,812 | 0 |
+| `libcharon_udp.a` | 1,814 | 0 | 0 | 1,814 | 0 |
 | `libcharon_acd.a` | 1,178 | 0 | 0 | 1,178 | 0 |
 | `libcharon_dhcp.a` | 3,706 | 0 | 0 | 3,706 | 0 |
 | `libcharon_dns.a` | 3,838 | 0 | 0 | 3,838 | 0 |
@@ -47,7 +47,7 @@ Measured directly with `arm-none-eabi-size` (`arm-none-eabi-g++ 12.3.1`, `-ffunc
 | `libcharon_igmp.a` | 1,476 | 0 | 0 | 1,476 | 0 |
 | `libcharon_sntp.a` | 1,600 | 0 | 0 | 1,600 | 0 |
 | `libcharon_http.a` | 2,613 | 0 | 0 | 2,613 | 0 |
-| **Total (16 archives, ARM Cortex-M4F `-Os`)** | **41,668** | **0** | **0** | **41,668** | **0** |
+| **Total (16 archives, ARM Cortex-M4F `-Os`)** | **41,670** | **0** | **0** | **41,670** | **0** |
 
 ## 4. Why Library Static RAM is `0 B` — Caller-Owned Instance RAM (`sizeof`)
 

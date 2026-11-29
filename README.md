@@ -22,13 +22,14 @@ Full measured tables (all 16 ARM Cortex-M4F archives, caller-owned instance `siz
 
 | Metric (5-run median, `-O3`) | `charon` | `lwIP 2.2.0` (`NO_SYS=1`) | Relative |
 | :--- | ---: | ---: | :--- |
-| **ARM Cortex-M4F Flash** (`-Os`, 16 dual-stack libs) | **41,668 B (40.7 KiB)** | — | Measured via `arm-none-eabi-size` |
+| **ARM Cortex-M4F Flash** (`-Os`, 16 dual-stack libs) | **41,670 B (40.7 KiB)** | — | Measured via `arm-none-eabi-size` |
 | **ARM Cortex-M4F Library Static RAM** (`.data + .bss`) | **0 B** *(caller-owned)* | Global pools in `.bss` | Host x86_64 PIE adds 480 B `.data` |
-| **Packet Pool Alloc + Free** | **9.00 ns (111.1 M/s)** | 18.5 ns (54.1 M/s) | `charon` 2.06× faster |
-| **RFC 1071 Checksum (512 B)** | **48.3 ns (9.87 GiB/s)** | 48.6 ns (9.82 GiB/s) | `charon` 1.01× faster |
-| **UDP TX 1024 B (Eth+IPv4+ARP+UDP)** | **232 ns (4.10 GiB/s)** | 243 ns (3.93 GiB/s) | `charon` 1.05× faster (11 ns) |
-| **UDP RX 1024 B (Eth+IPv4+UDP)** | 264 ns (3.61 GiB/s) | **229 ns (4.16 GiB/s)** | `lwIP` 1.15× faster (35 ns) |
-| **ICMPv4 Echo 64 B (full stack)** | 268 ns (3.73 M pkt/s) | **189 ns (5.29 M pkt/s)** | `lwIP` 1.42× faster (79 ns) |
+| **Packet Pool Alloc + Free** | **7.81 ns (128.0 M/s)** | 10.1 ns (99.4 M/s) | `charon` 1.29× faster |
+| **RFC 1071 Checksum (512 B)** | **20.2 ns (23.56 GiB/s)** | 24.7 ns (19.30 GiB/s) | `charon` 1.22× faster |
+| **RFC 1071 Checksum (1460 B)** | 50.4 ns (26.99 GiB/s) | **49.7 ns (27.37 GiB/s)** | `lwIP` 1.01× faster (0.7 ns) |
+| **UDP TX 1024 B (Eth+IPv4+ARP+UDP)** | 114 ns (8.37 GiB/s) | **104 ns (9.17 GiB/s)** | `lwIP` 1.10× faster (10 ns) |
+| **UDP RX 64 B (Eth+IPv4+UDP)** | 86.6 ns (11.55 M pkt/s) | **78.6 ns (12.73 M pkt/s)** | `lwIP` 1.10× faster (8.0 ns) |
+| **ICMPv4 Echo 64 B (full stack)** | 118 ns (8.51 M pkt/s) | **83.0 ns (12.04 M pkt/s)** | `lwIP` 1.42× faster (35 ns) |
 
 ## Architecture Overview
 

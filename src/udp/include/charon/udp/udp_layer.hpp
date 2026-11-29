@@ -95,6 +95,7 @@ class udp_layer final : public ipv4::protocol_handler
 public:
     /// @brief Fixed compile-time capacity of the bound UDP endpoint table.
     static constexpr size_t k_max_endpoints = 8U;
+    static_assert(k_max_endpoints <= 255U, "Endpoint index metadata uses uint8_t");
 
     // ── construction ─────────────────────────────────────────
 
@@ -179,8 +180,6 @@ private:
     [[nodiscard]] datagram_observer* find_observer(uint16_t dst_port,
                                                    netif::ipv4_address dst_ip) const noexcept;
 
-    static_assert(k_max_endpoints <= 255U, "Endpoint index metadata uses uint8_t");
-
     ipv4::ipv4_layer& m_ipv4;
     pal::entropy_source* m_entropy{nullptr};
     std::array<endpoint_entry, k_max_endpoints> m_endpoints{};
@@ -189,6 +188,8 @@ private:
     uint8_t m_bound_count{0U};
     uint8_t m_exact_ip_count{0U};
     uint8_t m_active_limit{0U};
+    /// @brief Valid index of the sole bound endpoint only when @ref m_bound_count == 1;
+    ///        otherwise holds the last occupied slot index and must not be read for dispatch.
     uint8_t m_single_idx{0U};
 };
 

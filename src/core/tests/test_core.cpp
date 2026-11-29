@@ -14,10 +14,12 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <limits>
 #include <utility>
+#include <vector>
 
 namespace
 {
@@ -432,18 +434,26 @@ TEST(core_checksum, internet_checksum_seeded_matches_accumulator_and_handles_lar
                   acc.finalize());
     }
 
-    // Exercise the > 64 KiB multi-block accumulation path (70,001 bytes = 17,500 pairs + 1 byte).
+    // Exercise the > 64 KiB multi-block accumulation path (70,001 bytes) against an independent
+    // byte-pair RFC 1071 reference calculation.
     std::vector<uint8_t> large(70001U, 0xFEU);
     large[0] = 0x12U;
     large[32768] = 0x34U;
     large[70000] = 0x56U;
-    charon::core::checksum_accumulator ref_acc;
-    for (size_t offset = 0U; offset < large.size(); offset += 4096U)
+    uint32_t ref_sum = 0U;
+    for (size_t i = 0U; i + 1U < large.size(); i += 2U)
     {
-        const size_t chunk = std::min<size_t>(4096U, large.size() - offset);
-        ref_acc.add_bytes(std::span<const uint8_t>(large.data() + offset, chunk));
+        ref_sum += (static_cast<uint32_t>(large[i]) << 8U) | static_cast<uint32_t>(large[i + 1U]);
+        ref_sum = (ref_sum & 0xFFFFU) + (ref_sum >> 16U);
     }
-    EXPECT_EQ(charon::core::internet_checksum(large), ref_acc.finalize());
+    if ((large.size() & 1U) != 0U)
+    {
+        ref_sum += static_cast<uint32_t>(large.back()) << 8U;
+        ref_sum = (ref_sum & 0xFFFFU) + (ref_sum >> 16U);
+    }
+    ref_sum = (ref_sum & 0xFFFFU) + (ref_sum >> 16U);
+    const uint16_t expected_large = static_cast<uint16_t>(~ref_sum);
+    EXPECT_EQ(charon::core::internet_checksum(large), expected_large);
 }
 
 // ── ring_buffer ──────────────────────────────────────────────

@@ -98,7 +98,7 @@ core::error write_header(const header& hdr, const std::span<uint8_t> out) noexce
                          static_cast<uint32_t>(hdr.flags_fragment) + static_cast<uint32_t>(w4) +
                          (hdr.src.value >> 16U) + (hdr.src.value & 0xFFFFU) +
                          (hdr.dst.value >> 16U) + (hdr.dst.value & 0xFFFFU);
-    core::store_be16(h.subspan<10U, 2U>(), static_cast<uint16_t>(~core::detail::fold_to_u16(sum)));
+    core::store_be16(h.subspan<10U, 2U>(), core::finalize_word_sum(sum));
     return core::error::ok;
 }
 

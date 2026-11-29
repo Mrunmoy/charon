@@ -505,6 +505,18 @@ TEST(udp_layer, endpoint_metadata_single_wildcard_and_unbind_transitions)
     EXPECT_EQ(rec_a.count, 2U);
     EXPECT_EQ(rec_b.count, 1U);
 
+    // Bind an exact-IP endpoint alongside the wildcard on port 6001: exact-IP must win
+    // (m_exact_ip_count == 1), then unbind it so m_exact_ip_count returns to 0 and wildcard wins.
+    datagram_recorder rec_exact;
+    ASSERT_TRUE(udp.bind({6001U, local_ip, rec_exact}).has_value());
+    EXPECT_EQ(send_to_port(6001U), charon::core::error::ok);
+    EXPECT_EQ(rec_exact.count, 1U);
+    EXPECT_EQ(rec_b.count, 1U);
+    ASSERT_EQ(udp.unbind(6001U, local_ip), charon::core::error::ok);
+    EXPECT_EQ(send_to_port(6001U), charon::core::error::ok);
+    EXPECT_EQ(rec_exact.count, 1U);
+    EXPECT_EQ(rec_b.count, 2U);
+
     // Unbind first slot (index 0): remaining endpoint is at index 1 -> single-endpoint O(1)
     // path must track index 1 cleanly!
     ASSERT_EQ(udp.unbind(6000U), charon::core::error::ok);
@@ -512,11 +524,11 @@ TEST(udp_layer, endpoint_metadata_single_wildcard_and_unbind_transitions)
     EXPECT_EQ(rec_a.count, 2U);
     EXPECT_EQ(udp.stats().rx_no_port, 3U);
     EXPECT_EQ(send_to_port(6001U), charon::core::error::ok);
-    EXPECT_EQ(rec_b.count, 2U);
+    EXPECT_EQ(rec_b.count, 3U);
 
     // Unbind last remaining endpoint -> back to 0 bound endpoints.
     ASSERT_EQ(udp.unbind(6001U), charon::core::error::ok);
     EXPECT_EQ(send_to_port(6001U), charon::core::error::ok);
-    EXPECT_EQ(rec_b.count, 2U);
+    EXPECT_EQ(rec_b.count, 3U);
     EXPECT_EQ(udp.stats().rx_no_port, 4U);
 }

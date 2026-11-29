@@ -12,14 +12,29 @@
 namespace charon::udp
 {
 
+// ── file-local ───────────────────────────────────────────────
+
+namespace
+{
+
+[[nodiscard]] constexpr uint32_t pseudo_header_sum(const ipv4_endpoints& endpoints,
+                                                   const uint16_t udp_len) noexcept
+{
+    return (endpoints.src.value >> 16U) + (endpoints.src.value & 0xFFFFU) +
+           (endpoints.dst.value >> 16U) + (endpoints.dst.value & 0xFFFFU) +
+           static_cast<uint32_t>(ipv4::protocol::udp) + static_cast<uint32_t>(udp_len);
+}
+
+} // namespace
+
+// ── codec ────────────────────────────────────────────────────
+
 uint16_t compute_ipv4_checksum(const ipv4_pseudo_header& pseudo,
                                const std::span<const uint8_t> udp_segment) noexcept
 {
-    const uint32_t seed = (pseudo.src.value >> 16U) + (pseudo.src.value & 0xFFFFU) +
-                          (pseudo.dst.value >> 16U) + (pseudo.dst.value & 0xFFFFU) +
-                          static_cast<uint32_t>(ipv4::protocol::udp) +
-                          static_cast<uint32_t>(pseudo.udp_length);
-    return core::internet_checksum_seeded(seed, udp_segment);
+    const ipv4_endpoints endpoints{pseudo.src, pseudo.dst};
+    return core::internet_checksum_seeded(pseudo_header_sum(endpoints, pseudo.udp_length),
+                                          udp_segment);
 }
 
 core::result<header> parse_header(const ipv4_endpoints& endpoints,
@@ -47,10 +62,8 @@ core::result<header> parse_header(const ipv4_endpoints& endpoints,
         // Fold pseudo-header (6 words) + already-loaded UDP header (4 words) in registers
         // (max 10 * 0xFFFF = 0x9FFF6) so we only read the payload span from memory.
         const uint32_t seed =
-            (endpoints.src.value >> 16U) + (endpoints.src.value & 0xFFFFU) +
-            (endpoints.dst.value >> 16U) + (endpoints.dst.value & 0xFFFFU) +
-            static_cast<uint32_t>(ipv4::protocol::udp) + (static_cast<uint32_t>(hdr.length) * 2U) +
-            static_cast<uint32_t>(hdr.src_port) + static_cast<uint32_t>(hdr.dst_port) +
+            pseudo_header_sum(endpoints, hdr.length) + static_cast<uint32_t>(hdr.src_port) +
+            static_cast<uint32_t>(hdr.dst_port) + static_cast<uint32_t>(hdr.length) +
             static_cast<uint32_t>(hdr.checksum);
         const std::span<const uint8_t> payload =
             udp_segment.subspan(k_header_size, static_cast<size_t>(hdr.length) - k_header_size);
@@ -79,11 +92,8 @@ core::error write_segment_header(const port_pair& ports, const ipv4_endpoints& e
 
     // Fold pseudo-header (6 words) + UDP header (3 non-zero words; checksum field is 0) in
     // registers (max 9 * 0xFFFF = 0x8FFF7) so we only read the payload span from memory.
-    const uint32_t seed = (endpoints.src.value >> 16U) + (endpoints.src.value & 0xFFFFU) +
-                          (endpoints.dst.value >> 16U) + (endpoints.dst.value & 0xFFFFU) +
-                          static_cast<uint32_t>(ipv4::protocol::udp) +
-                          (static_cast<uint32_t>(seg_len) * 2U) + static_cast<uint32_t>(ports.src) +
-                          static_cast<uint32_t>(ports.dst);
+    const uint32_t seed = pseudo_header_sum(endpoints, seg_len) + static_cast<uint32_t>(ports.src) +
+                          static_cast<uint32_t>(ports.dst) + static_cast<uint32_t>(seg_len);
     uint16_t csum = core::internet_checksum_seeded(seed, udp_segment.subspan(k_header_size));
     // RFC 768: If the computed checksum is zero, it is transmitted as all ones (0xFFFF).
     if (csum == 0U)

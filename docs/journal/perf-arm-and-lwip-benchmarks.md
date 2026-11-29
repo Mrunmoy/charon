@@ -50,19 +50,18 @@ Keeping the clean runtime-polymorphic SOLID architecture was chosen over moving 
 - **O(1) L2/L3 handler fast paths:** Added cached pointers for IPv4 in `eth::ethernet_layer` (`m_ipv4_handler`) and ICMP/TCP/UDP in `ipv4::ipv4_layer` (unified through `cached_slot()`), plus unicast-first ordering in `ipv4_layer::accept_destination`.
 - **Results & run-to-run variance:** On the same host under lower background load and higher turbo clock than the PR #20 run, both `charon` and `lwIP 2.2.0` measured faster in absolute nanoseconds (e.g., lwIP's 1460 B checksum moved from 142 ns to 51.9 ns while `charon` moved from 101 ns to 54.0 ns). Comparing within the same 5-run invocation, `charon` reached **142 ns (7.06 M pkt/s)** on full-stack ICMPv4 Echo (within 36 ns of lwIP's 106 ns), **78.5 / 137 ns** on UDP TX 64 B / 1024 B (within 11–21 ns of lwIP), **129 ns** on UDP RX 1024 B (within 27 ns of lwIP), and **7.98 ns** on Packet Pool alloc+free (**1.30× faster than lwIP**), at **42,134 B (`41.1 KiB`)** ARM Cortex-M4F flash and **0 B** static RAM with **102/102** tests passing.
 
-## Beating lwIP on UDP TX, Packet Pool & 512 B Checksum + 40.7 KiB ARM Flash (PR #23)
+## Netif Inlining, Seeded Checksums & O(1) UDP Lookup — 40.7 KiB ARM Flash (PR #23)
 
 ### Changes
-- **Inlined trivial `netif::network_interface` observers & `transmit()`** (`network_interface.hpp`): Eliminated 11 cross-TU calls per ICMPv4 Echo and 6–8 per UDP RX/TX while shrinking ARM Cortex-M4F flash by **466 B** (`42,134 B` → **`41,668 B` / `40.7 KiB`**).
-- **Dual 32-bit accumulator checksum loop & `core::internet_checksum_seeded`** (`checksum.hpp`, `checksum.cpp`): Switched the inner checksum loop to two independent 32-bit accumulators over 16-bit words in ≤ 64 KiB blocks (unlocking 4-lane SSE2 `paddd` on x86_64 and single-cycle 32-bit adds on ARM Cortex-M4F) and added a seeded one-shot helper avoiding `checksum_accumulator` setup on UDP RX/TX.
-- **Single-fold IPv4 header checksum & header-seeded UDP RX/TX** (`ipv4/header.cpp`, `udp/header.cpp`): Replaced 8 sequential folds in `ipv4::write_header` with a single 9-word `uint32_t` sum + 1 fold, and folded already-in-register UDP header words into the checksum seed on both TX and RX so the 8-byte UDP header is never re-read from memory.
+- **Inlined trivial `netif::network_interface` observers & `transmit()`** (`network_interface.hpp`): Eliminated 11 cross-TU calls per ICMPv4 Echo and 6–8 per UDP RX/TX while shrinking ARM Cortex-M4F flash by **464 B** (`42,134 B` → **`41,670 B` / `40.7 KiB`**).
+- **Architecture-specialized checksum loop & `core::internet_checksum_seeded`** (`checksum.hpp`, `checksum.cpp`): Kept the 32-bit-load / dual-64-bit-accumulator loop on 64-bit hosts (`if constexpr (sizeof(size_t) == 8U)`) while using a compact dual-32-bit-accumulator ≤ 64 KiB block loop on 32-bit targets (ARM Cortex-M4F), and added public `core::finalize_word_sum` and `core::internet_checksum_seeded` helpers.
+- **Single-fold IPv4 header checksum & header-seeded UDP RX/TX** (`ipv4/header.cpp`, `udp/header.cpp`): Replaced 8 sequential folds in `ipv4::write_header` with a single 9-word `uint32_t` sum + `core::finalize_word_sum`, and factored a file-local `pseudo_header_sum` in `udp/header.cpp` so already-in-register UDP header words are folded into the checksum seed on both TX and RX without re-reading the 8-byte header from memory.
 - **Const-correct O(1) `udp_layer::find_observer` & ICMP echo-first dispatch** (`udp_layer.hpp`, `udp_layer.cpp`, `icmp_layer.cpp`): Tracked `m_bound_count`, `m_exact_ip_count`, `m_active_limit`, and `m_single_idx` (+8 B in `sizeof(udp_layer)` → 192 B) for O(1) single-endpoint lookup and wildcard-only short-circuiting while keeping `find_observer` strictly `const noexcept`; moved `echo_request`/`echo_reply` checks ahead of the 5 deprecated ICMP type checks.
 
 ### Measured Impact (same host/compilers as PR #22, 5-run CPU medians)
-- **Packet Pool Alloc + Free:** `charon 9.00 ns` vs `lwIP 18.5 ns` — **`charon` 2.06× faster**.
-- **RFC 1071 Checksum (512 B):** `charon 48.3 ns` vs `lwIP 48.6 ns` — **`charon` faster**.
-- **Full-Stack UDP TX (64 B / 1024 B):** `charon 160 / 232 ns` vs `lwIP 160 / 243 ns` — **tied on 64 B, `charon` 1.05× faster on 1024 B**.
-- **Full-Stack UDP RX (64 B / 1024 B):** `charon 176 / 264 ns` vs `lwIP 156 / 229 ns` — within **13–15%** (down from 26–49% in PR #22).
-- **ARM Cortex-M4F Flash:** **`41,668 B` (`40.7 KiB`)**, **0 B** static RAM, **0** forbidden symbols across 16 archives, **104/104** tests passing under Debug + ASan/UBSan.
-
-
+- **Packet Pool Alloc + Free:** `charon 7.81 ns` vs `lwIP 10.1 ns` — **`charon` 1.29× faster**.
+- **RFC 1071 Checksum (512 B / 1460 B):** `charon 20.2 / 50.4 ns` vs `lwIP 24.7 / 49.7 ns` — **`charon` 1.22× faster on 512 B**, **within 0.7 ns (1.4%) on 1460 B**.
+- **Full-Stack UDP TX (64 B / 1024 B):** `charon 79.0 / 114 ns` vs `lwIP 61.2 / 104 ns` — within **10 ns (10%) on 1024 B** (down from 18% in PR #22).
+- **Full-Stack UDP RX (64 B / 1024 B):** `charon 86.6 / 150 ns` vs `lwIP 78.6 / 96.6 ns` — within **8.0 ns (10%) on 64 B** (down from 49% in PR #22).
+- **Full-Stack ICMPv4 Echo (64 B):** `charon 118 ns (8.51 M pkt/s)` vs `lwIP 83.0 ns` — down from `142 ns` in PR #22.
+- **ARM Cortex-M4F Flash:** **`41,670 B` (`40.7 KiB`)**, **0 B** static RAM, **0** forbidden symbols across 16 archives, **104/104** tests passing under Debug + ASan/UBSan.
