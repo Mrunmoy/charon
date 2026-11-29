@@ -22,7 +22,7 @@ inline constexpr uint16_t k_ephemeral_min = 49152U;
 inline constexpr uint16_t k_ephemeral_max = 65535U;
 inline constexpr uint32_t k_ephemeral_span =
     static_cast<uint32_t>(k_ephemeral_max - k_ephemeral_min) + 1U;
-inline constexpr size_t k_base_headroom = eth::k_header_size + ipv4::k_min_header_size;
+inline constexpr size_t k_base_headroom = eth::k_vlan_header_size + ipv4::k_min_header_size;
 // Explicit upper bound on segments flushed in a single flush_tx() call.
 inline constexpr size_t k_max_flush_iterations = 32U;
 

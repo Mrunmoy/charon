@@ -325,7 +325,9 @@ core::error arp_layer::on_eth_payload(netif::network_interface& nif,
     if (for_us && pkt.op == opcode::request)
     {
         core::error reply_err = core::error::ok;
-        if (payload->headroom() >= eth::k_header_size && payload->length() >= k_packet_size)
+        const size_t needed_headroom =
+            m_eth.vlan_enabled() ? eth::k_vlan_header_size : eth::k_header_size;
+        if (payload->headroom() >= needed_headroom && payload->length() >= k_packet_size)
         {
             reply_err = payload->trim(k_packet_size);
             if (reply_err == core::error::ok)
@@ -336,7 +338,7 @@ core::error arp_layer::on_eth_payload(netif::network_interface& nif,
         else
         {
             core::result<core::packet_lease> lease =
-                core::acquire_packet(nif.allocator(), eth::k_header_size);
+                core::acquire_packet(nif.allocator(), eth::k_vlan_header_size);
             if (!lease)
             {
                 reply_err = lease.err();
@@ -433,7 +435,7 @@ core::error arp_layer::send_request(netif::network_interface& nif,
                                     const netif::ipv4_address target_ip) noexcept
 {
     core::result<core::packet_lease> lease =
-        core::acquire_packet(nif.allocator(), eth::k_header_size);
+        core::acquire_packet(nif.allocator(), eth::k_vlan_header_size);
     if (!lease)
     {
         return lease.err();

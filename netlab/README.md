@@ -6,6 +6,7 @@ Independent end-to-end interoperability, fault-injection, and validation laborat
 - **`device/charon_device.cpp`:** Standalone native C++20 virtual embedded device (`-fno-exceptions -fno-rtti`, zero heap allocation inside all `charon` protocol layers) bound to a Linux TAP interface via [`charon::pal::linux_adapter::linux_tap_driver`](../src/pal/include/charon/pal/linux_platform.hpp). All application traffic under test flows exclusively through `charon`.
 - **`harness/run_m1_interop.py`:** Launches inside a rootless Linux user + network namespace (`unshare -Unr`) with zero `sudo` and zero physical network attachment. Verifies ARP, ICMPv4 (64 B and fragmented 3000 B), UDP, and bidirectional/concurrent TCP against the real Linux kernel TCP/IP stack.
 - **`faults/netem.py` & `harness/run_m2_tcp_reliability.py`:** Two-hop isolated bridge topology (`veth1 <-> veth0 -- br0 -- tap0 <-> charon_device`) enabling independent directional `tc qdisc netem` faults (loss, duplication, reordering, jitter, asymmetric bandwidth caps, 100% blackhole, link flap) plus rapid short-lived cycles, 256 KiB bidirectional streaming, small-window RX stall, RST/half-close, and TCB exhaustion recovery.
+- **`harness/run_m3_protocols.py`:** Dual-stack IPv6 (NDP, ICMPv6 `ping -6`, UDPv6, TCPv6 32 KiB), IEEE 802.1Q VLAN 100 subinterface, DHCPv4 + DNS against real `dnsmasq`, mDNS/DNS-SD + IGMPv2 over real Linux multicast, HTTP/1.1 GET, SNTPv4 time sync, Mbed TLS 3.6.3 & wolfSSL 5.7.6 against real OpenSSL (encrypted echo + wrong-SNI rejection), and MQTT 3.1.1 QoS 1 against `mosquitto`.
 
 ## Quick Start
 ```bash
@@ -17,11 +18,16 @@ python3 netlab/harness/run_m1_interop.py \
 python3 netlab/harness/run_m2_tcp_reliability.py \
   --device-bin build/host-debug/netlab/charon_device \
   --report-out build/host-debug/netlab_m2_report.json
+python3 netlab/harness/run_m3_protocols.py \
+  --device-bin build/host-debug/netlab/charon_device \
+  --report-out build/host-debug/netlab_m3_report.json
 ```
 
 ## Applicable RFC References
-- [RFC 826](https://www.rfc-editor.org/rfc/rfc826.txt) (ARP)
+- [RFC 826](https://www.rfc-editor.org/rfc/rfc826.txt) (ARP) & IEEE 802.1Q (VLAN)
 - [RFC 791](https://www.rfc-editor.org/rfc/rfc791.txt) & [RFC 815](https://www.rfc-editor.org/rfc/rfc815.txt) (IPv4 & Fragment Reassembly)
-- [RFC 792](https://www.rfc-editor.org/rfc/rfc792.txt) (ICMPv4)
-- [RFC 768](https://www.rfc-editor.org/rfc/rfc768.txt) (UDP)
-- [RFC 9293](https://www.rfc-editor.org/rfc/rfc9293.txt) (TCP)
+- [RFC 792](https://www.rfc-editor.org/rfc/rfc792.txt) (ICMPv4) & [RFC 2236](https://www.rfc-editor.org/rfc/rfc2236.txt) (IGMPv2)
+- [RFC 8200](https://www.rfc-editor.org/rfc/rfc8200.txt) (IPv6), [RFC 4443](https://www.rfc-editor.org/rfc/rfc4443.txt) (ICMPv6), [RFC 4861](https://www.rfc-editor.org/rfc/rfc4861.txt) (NDP)
+- [RFC 768](https://www.rfc-editor.org/rfc/rfc768.txt) (UDP) & [RFC 9293](https://www.rfc-editor.org/rfc/rfc9293.txt) (TCP)
+- [RFC 2131](https://www.rfc-editor.org/rfc/rfc2131.txt) (DHCPv4), [RFC 1035](https://www.rfc-editor.org/rfc/rfc1035.txt) (DNS), [RFC 6762](https://www.rfc-editor.org/rfc/rfc6762.txt)/[6763](https://www.rfc-editor.org/rfc/rfc6763.txt) (mDNS/DNS-SD)
+- [RFC 4330](https://www.rfc-editor.org/rfc/rfc4330.txt) (SNTPv4), [RFC 9112](https://www.rfc-editor.org/rfc/rfc9112.txt) (HTTP/1.1), [RFC 8446](https://www.rfc-editor.org/rfc/rfc8446.txt) (TLS 1.3), OASIS MQTT v3.1.1

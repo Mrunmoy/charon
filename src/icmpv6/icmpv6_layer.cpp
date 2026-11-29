@@ -14,7 +14,7 @@ namespace charon::icmpv6
 namespace
 {
 
-inline constexpr size_t k_tx_headroom = eth::k_header_size + ipv6::k_header_size;
+inline constexpr size_t k_tx_headroom = eth::k_vlan_header_size + ipv6::k_header_size;
 
 } // namespace
 

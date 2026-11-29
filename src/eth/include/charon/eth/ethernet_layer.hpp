@@ -83,11 +83,23 @@ public:
     /// @brief Return true if promiscuous RX mode is enabled.
     [[nodiscard]] bool promiscuous() const noexcept;
 
+    /// @brief Return true if default IEEE 802.1Q VLAN tagging and RX filtering is enabled.
+    [[nodiscard]] bool vlan_enabled() const noexcept;
+
+    /// @brief Return the configured default IEEE 802.1Q VLAN tag.
+    [[nodiscard]] vlan_tag vlan() const noexcept;
+
     // ── configuration ────────────────────────────────────────
 
     /// @brief Enable or disable promiscuous mode (accept all valid frames regardless of MAC).
     /// @param enabled True to accept all destination MACs and reflected frames.
     void set_promiscuous(bool enabled) noexcept;
+
+    /// @brief Enable or disable default IEEE 802.1Q VLAN tagging on TX and VID filtering on RX.
+    /// @param enabled True to tag untagged TX frames with @p tag and drop non-matching RX frames.
+    /// @param tag IEEE 802.1Q tag to apply/match (`vid` in 1..4094, `pcp` in 0..7 when enabled).
+    /// @return @ref core::error::ok or @ref core::error::invalid_argument on out-of-range VID/PCP.
+    [[nodiscard]] core::error set_vlan(bool enabled, vlan_tag tag = {}) noexcept;
 
     /// @brief Register @p handler for @p type.
     /// @param type EtherType to bind.
@@ -107,16 +119,15 @@ public:
     /// @brief Process one raw Ethernet frame received on @p nif.
     /// @param nif Receiving network interface.
     /// @param frame Owned packet buffer containing the raw Layer-2 frame.
-    /// @return @ref core::error::ok on delivery or benign MAC filter drop, or an error code.
-    /// @note Accepts local unicast, broadcast, and all multicast destinations (per-group multicast
-    ///       filtering is deferred to Milestone 7 IGMP/MLD).
+    /// @return @ref core::error::ok on delivery or benign MAC/VLAN filter drop, or an error code.
     [[nodiscard]] core::error on_rx(netif::network_interface& nif,
                                     core::packet_lease frame) noexcept;
 
     /// @brief Encapsulate @p payload in an Ethernet II header and transmit on @p nif.
     /// @param nif Outbound network interface.
-    /// @param params Destination MAC and EtherType.
-    /// @param payload Owned packet buffer with at least @ref k_header_size bytes of headroom.
+    /// @param params Destination MAC, EtherType, and optional explicit 802.1Q tag.
+    /// @param payload Owned packet buffer with at least @ref k_header_size (or @ref
+    ///                k_vlan_header_size when VLAN tagging is active) bytes of headroom.
     /// @return @ref core::error::ok or the underlying headroom/interface error.
     [[nodiscard]] core::error transmit(netif::network_interface& nif, const tx_params& params,
                                        core::packet_lease payload) noexcept;
@@ -140,6 +151,8 @@ private:
     ethertype_handler* m_ipv4_handler{nullptr};
     ethertype_handler* m_arp_handler{nullptr};
     ethernet_stats m_stats{};
+    vlan_tag m_vlan{};
+    bool m_vlan_enabled{false};
     bool m_promiscuous{false};
 };
 

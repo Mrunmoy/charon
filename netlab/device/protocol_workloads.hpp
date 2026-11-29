@@ -1,0 +1,879 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Mrunmoy <mrunmoy@gmail.com>
+
+/// @file protocol_workloads.hpp
+/// @brief Zero-allocation NetLab workloads for IPv6, DHCP, DNS, SNTP, HTTP, MQTT, and TLS.
+
+#pragma once
+
+#include "charon/core/error.hpp"
+#include "charon/dhcp/dhcp_client.hpp"
+#include "charon/dns/dns_resolver.hpp"
+#include "charon/http/codec.hpp"
+#include "charon/mqtt/mqtt_client.hpp"
+#include "charon/netif/address.hpp"
+#include "charon/netif/network_interface.hpp"
+#include "charon/sntp/sntp_client.hpp"
+#include "charon/tcp/tcp6_layer.hpp"
+#include "charon/tcp/tcp_layer.hpp"
+#include "charon/udp/udp6_layer.hpp"
+
+#if defined(CHARON_NETLAB_HAS_MBEDTLS) || defined(CHARON_NETLAB_HAS_WOLFSSL)
+#include "charon/tls/tcp_tls_transport.hpp"
+#include "charon/tls/tls_credentials.hpp"
+#include "charon/tls/tls_session.hpp"
+#endif
+#if defined(CHARON_NETLAB_HAS_MBEDTLS)
+#include "charon/tls/mbedtls_session.hpp"
+#endif
+#if defined(CHARON_NETLAB_HAS_WOLFSSL)
+#include "charon/tls/wolfssl_session.hpp"
+#endif
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <span>
+#include <string_view>
+
+namespace charon::netlab
+{
+
+[[nodiscard]] inline uint8_t deterministic_byte(const uint32_t seed, const uint32_t offset) noexcept
+{
+    uint32_t x = seed ^ (offset * 2654435761U);
+    x ^= x >> 16U;
+    x *= 0x7FEB352DU;
+    x ^= x >> 15U;
+    return static_cast<uint8_t>(x & 0xFFU);
+}
+
+// ── UDP/IPv6 Echo Workload ───────────────────────────────────────────────────
+
+class udp6_echo_workload final : public udp::datagram6_observer
+{
+public:
+    udp6_echo_workload(udp::udp6_layer& udp6, netif::network_interface& nif) noexcept
+        : m_udp6(udp6)
+        , m_nif(nif)
+    {
+    }
+
+    uint64_t rx_datagrams{0U};
+    uint64_t rx_bytes{0U};
+    uint64_t tx_datagrams{0U};
+    uint64_t tx_errors{0U};
+
+    void on_udp6_datagram(const udp::datagram6_info& info,
+                          const std::span<const uint8_t> payload) noexcept override
+    {
+        ++rx_datagrams;
+        rx_bytes += payload.size();
+        const core::error err =
+            m_udp6.send(m_nif, {info.dst_port, info.src_ip, info.src_port}, payload);
+        if (err == core::error::ok)
+        {
+            ++tx_datagrams;
+        }
+        else
+        {
+            ++tx_errors;
+        }
+    }
+
+private:
+    udp::udp6_layer& m_udp6;
+    netif::network_interface& m_nif;
+};
+
+// ── TCP/IPv6 Echo Workload ───────────────────────────────────────────────────
+
+class tcp6_echo_workload final : public tcp::tcp_observer
+{
+public:
+    static constexpr size_t k_max_conns = tcp::tcp6_layer::k_max_connections;
+    static constexpr size_t k_pending_cap = 16384U;
+    static constexpr size_t k_pause_threshold = k_pending_cap / 2U;
+    static constexpr size_t k_resume_threshold = k_pending_cap / 4U;
+
+    static_assert(k_pending_cap >= 2U * tcp::tcp6_layer::k_rx_window_size,
+                  "k_pending_cap must exceed twice k_rx_window_size for flow-control headroom");
+
+    tcp6_echo_workload(tcp::tcp6_layer& tcp6, netif::network_interface& nif) noexcept
+        : m_tcp6(tcp6)
+        , m_nif(nif)
+    {
+    }
+
+    uint64_t accepted_conns{0U};
+    uint64_t closed_conns{0U};
+    uint64_t rx_bytes{0U};
+    uint64_t tx_bytes{0U};
+    uint64_t overflow_drops{0U};
+    uint64_t slot_exhausted{0U};
+    uint64_t send_errors{0U};
+    uint64_t pause_errors{0U};
+    uint64_t close_errors{0U};
+
+    void on_tcp_connected(const tcp::connection_handle handle) noexcept override
+    {
+        ++accepted_conns;
+        conn_slot* const slot = allocate_slot(handle);
+        if (slot == nullptr)
+        {
+            ++slot_exhausted;
+        }
+    }
+
+    void on_tcp_data(const tcp::connection_handle handle,
+                     const std::span<const uint8_t> data) noexcept override
+    {
+        rx_bytes += data.size();
+        conn_slot* const slot = find_slot(handle);
+        if (slot == nullptr)
+        {
+            ++slot_exhausted;
+            return;
+        }
+
+        const size_t free_space = k_pending_cap - slot->len;
+        const size_t to_copy = std::min(free_space, data.size());
+        if (to_copy < data.size())
+        {
+            overflow_drops += (data.size() - to_copy);
+        }
+        for (size_t i = 0U; i < to_copy; ++i)
+        {
+            slot->buf[(slot->head + slot->len + i) % k_pending_cap] = data[i];
+        }
+        slot->len += to_copy;
+        drain_slot(*slot);
+
+        if (!slot->rx_paused && slot->len >= k_pause_threshold)
+        {
+            if (m_tcp6.set_recv_paused(m_nif, slot->handle, true) == core::error::ok)
+            {
+                slot->rx_paused = true;
+            }
+            else
+            {
+                ++pause_errors;
+            }
+        }
+    }
+
+    void on_tcp_closed(const tcp::connection_handle handle,
+                       const core::error reason) noexcept override
+    {
+        ++closed_conns;
+        conn_slot* const slot = find_slot(handle);
+        if (slot == nullptr)
+        {
+            return;
+        }
+        if (reason != core::error::ok)
+        {
+            slot->active = false;
+            return;
+        }
+        slot->peer_closed = true;
+        drain_slot(*slot);
+        if (slot->len == 0U)
+        {
+            if (m_tcp6.close(m_nif, slot->handle) != core::error::ok)
+            {
+                ++close_errors;
+            }
+            slot->active = false;
+        }
+    }
+
+    void service() noexcept
+    {
+        for (conn_slot& slot : m_slots)
+        {
+            if (!slot.active)
+            {
+                continue;
+            }
+            drain_slot(slot);
+            if (slot.rx_paused && slot.len <= k_resume_threshold)
+            {
+                if (m_tcp6.set_recv_paused(m_nif, slot.handle, false) == core::error::ok)
+                {
+                    slot.rx_paused = false;
+                }
+                else
+                {
+                    ++pause_errors;
+                }
+            }
+            if (slot.peer_closed && slot.len == 0U)
+            {
+                if (m_tcp6.close(m_nif, slot.handle) != core::error::ok)
+                {
+                    ++close_errors;
+                }
+                slot.active = false;
+            }
+        }
+    }
+
+private:
+    struct conn_slot
+    {
+        bool active{false};
+        bool peer_closed{false};
+        bool rx_paused{false};
+        tcp::connection_handle handle{};
+        std::array<uint8_t, k_pending_cap> buf{};
+        size_t head{0U};
+        size_t len{0U};
+    };
+
+    [[nodiscard]] conn_slot* find_slot(const tcp::connection_handle handle) noexcept
+    {
+        for (conn_slot& s : m_slots)
+        {
+            if (s.active && s.handle.index == handle.index &&
+                s.handle.generation == handle.generation)
+            {
+                return &s;
+            }
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] conn_slot* allocate_slot(const tcp::connection_handle handle) noexcept
+    {
+        if (conn_slot* const existing = find_slot(handle); existing != nullptr)
+        {
+            return existing;
+        }
+        for (conn_slot& s : m_slots)
+        {
+            if (!s.active)
+            {
+                s.active = true;
+                s.peer_closed = false;
+                s.rx_paused = false;
+                s.handle = handle;
+                s.head = 0U;
+                s.len = 0U;
+                return &s;
+            }
+        }
+        return nullptr;
+    }
+
+    void drain_slot(conn_slot& slot) noexcept
+    {
+        while (slot.len > 0U)
+        {
+            const size_t contiguous = std::min(slot.len, k_pending_cap - slot.head);
+            const std::span<const uint8_t> chunk{slot.buf.data() + slot.head, contiguous};
+            const core::result<size_t> sent = m_tcp6.send(m_nif, slot.handle, chunk);
+            if (!sent.has_value())
+            {
+                if (sent.err() != core::error::would_block && sent.err() != core::error::no_buffer)
+                {
+                    ++send_errors;
+                }
+                break;
+            }
+            if (sent.value() == 0U)
+            {
+                break;
+            }
+            tx_bytes += sent.value();
+            slot.head = (slot.head + sent.value()) % k_pending_cap;
+            slot.len -= sent.value();
+        }
+    }
+
+    tcp::tcp6_layer& m_tcp6;
+    netif::network_interface& m_nif;
+    std::array<conn_slot, k_max_conns> m_slots{};
+};
+
+// ── DHCPv4 Observer ──────────────────────────────────────────────────────────
+
+class dhcp_workload_observer final : public dhcp::dhcp_observer
+{
+public:
+    bool bound{false};
+    bool lost{false};
+    uint32_t renew_count{0U};
+    dhcp::lease_info last_lease{};
+
+    void on_dhcp_event(const dhcp::dhcp_event event,
+                       const dhcp::lease_info& lease) noexcept override
+    {
+        if (event == dhcp::dhcp_event::lease_bound)
+        {
+            bound = true;
+            lost = false;
+            last_lease = lease;
+        }
+        else if (event == dhcp::dhcp_event::lease_renewed)
+        {
+            ++renew_count;
+            last_lease = lease;
+        }
+        else if (event == dhcp::dhcp_event::lease_lost)
+        {
+            bound = false;
+            lost = true;
+            last_lease = {};
+        }
+    }
+};
+
+// ── DNS Observer ─────────────────────────────────────────────────────────────
+
+class dns_workload_observer final : public dns::resolve_observer
+{
+public:
+    bool done{false};
+    core::error status{core::error::ok};
+    netif::ipv4_address resolved_ip{};
+    uint8_t address_count{0U};
+
+    void on_dns_result(const std::string_view /*hostname*/,
+                       const dns::resolve_result& result) noexcept override
+    {
+        done = true;
+        status = result.status;
+        address_count = result.address_count;
+        if (result.address_count > 0U)
+        {
+            resolved_ip = result.addresses[0];
+        }
+    }
+};
+
+// ── SNTP Observer ────────────────────────────────────────────────────────────
+
+class sntp_workload_observer final : public sntp::sntp_observer
+{
+public:
+    bool done{false};
+    bool synced{false};
+    core::error err{core::error::ok};
+    uint64_t unix_time_ms{0U};
+    uint32_t rtt_ms{0U};
+    uint8_t stratum{0U};
+
+    void on_sntp_sync(const sntp::sync_result& res) noexcept override
+    {
+        done = true;
+        synced = true;
+        err = core::error::ok;
+        unix_time_ms = res.unix_time_ms;
+        rtt_ms = res.round_trip_ms;
+        stratum = res.stratum;
+    }
+
+    void on_sntp_error(const core::error e) noexcept override
+    {
+        done = true;
+        synced = false;
+        err = e;
+    }
+};
+
+// ── HTTP/1.1 GET Client Workload ─────────────────────────────────────────────
+
+class http_get_workload final : public tcp::tcp_observer
+{
+public:
+    http_get_workload(tcp::tcp_layer& tcp, netif::network_interface& nif,
+                      const std::string_view host, const std::string_view target) noexcept
+        : m_tcp(tcp)
+        , m_nif(nif)
+        , m_host(host)
+        , m_target(target)
+    {
+    }
+
+    bool done{false};
+    bool ok{false};
+    uint16_t status_code{0U};
+    size_t body_bytes{0U};
+    uint32_t body_fnv1a{2166136261U};
+
+    [[nodiscard]] core::error start(const netif::ipv4_address ip, const uint16_t port) noexcept
+    {
+        const core::result<tcp::connection_handle> res =
+            m_tcp.connect(m_nif, {ip, port, 0U, *this});
+        if (!res.has_value())
+        {
+            done = true;
+            return res.err();
+        }
+        m_handle = res.value();
+        return core::error::ok;
+    }
+
+    void on_tcp_connected(const tcp::connection_handle handle) noexcept override
+    {
+        m_handle = handle;
+        const std::array<http::header_view, 1U> hdrs{{{"Connection", "close"}}};
+        http::request req{};
+        req.meth = http::method::get;
+        req.target = m_target;
+        req.host = m_host;
+        req.headers = hdrs;
+
+        std::array<uint8_t, 512U> req_buf{};
+        const core::result<size_t> n = http::write_request(req, req_buf);
+        if (!n.has_value())
+        {
+            done = true;
+            return;
+        }
+        const core::result<size_t> sent =
+            m_tcp.send(m_nif, m_handle, std::span<const uint8_t>{req_buf.data(), n.value()});
+        if (!sent.has_value() || sent.value() != n.value())
+        {
+            done = true;
+        }
+    }
+
+    void on_tcp_data(const tcp::connection_handle /*handle*/,
+                     const std::span<const uint8_t> data) noexcept override
+    {
+        const size_t space = m_rx.size() - m_rx_len;
+        const size_t copy_n = std::min(space, data.size());
+        std::memcpy(m_rx.data() + m_rx_len, data.data(), copy_n);
+        m_rx_len += copy_n;
+        try_parse();
+    }
+
+    void on_tcp_closed(const tcp::connection_handle /*handle*/,
+                       const core::error /*reason*/) noexcept override
+    {
+        try_parse();
+        if (!done && m_headers_parsed && (!m_has_cl || body_bytes >= m_expected_cl))
+        {
+            ok = (status_code == 200U);
+        }
+        done = true;
+    }
+
+private:
+    void try_parse() noexcept
+    {
+        if (!m_headers_parsed)
+        {
+            const core::result<http::response_view> resp =
+                http::parse_response(std::span<const uint8_t>{m_rx.data(), m_rx_len});
+            if (!resp.has_value())
+            {
+                return;
+            }
+            m_headers_parsed = true;
+            status_code = resp.value().status_code;
+            m_has_cl = resp.value().has_content_length;
+            m_expected_cl = resp.value().content_length;
+            m_body_offset = resp.value().header_bytes;
+        }
+
+        while (m_hashed_up_to < (m_rx_len - m_body_offset))
+        {
+            const uint8_t b = m_rx[m_body_offset + m_hashed_up_to];
+            body_fnv1a ^= b;
+            body_fnv1a *= 16777619U;
+            ++m_hashed_up_to;
+            ++body_bytes;
+        }
+
+        if (m_has_cl && body_bytes >= m_expected_cl)
+        {
+            ok = (status_code == 200U);
+            done = true;
+            if (m_tcp.close(m_nif, m_handle) != core::error::ok)
+            {
+                // Connection may already be closing from peer.
+            }
+        }
+    }
+
+    tcp::tcp_layer& m_tcp;
+    netif::network_interface& m_nif;
+    std::string_view m_host{};
+    std::string_view m_target{};
+    tcp::connection_handle m_handle{};
+    std::array<uint8_t, 4096U> m_rx{};
+    size_t m_rx_len{0U};
+    size_t m_body_offset{0U};
+    size_t m_hashed_up_to{0U};
+    size_t m_expected_cl{0U};
+    bool m_headers_parsed{false};
+    bool m_has_cl{false};
+};
+
+// ── MQTT 3.1.1 QoS 1 Echo Workload ───────────────────────────────────────────
+
+class mqtt_echo_workload final : public mqtt::mqtt_observer
+{
+public:
+    static constexpr std::string_view k_topic = "charon/netlab/echo";
+    static constexpr std::string_view k_payload = "charon-netlab-mqtt-qos1-verified";
+
+    mqtt_echo_workload() noexcept = default;
+
+    void set_client(mqtt::mqtt_client& client) noexcept
+    {
+        m_client = &client;
+    }
+
+    bool done{false};
+    bool ok{false};
+    bool connected{false};
+    bool subscribed{false};
+    bool published{false};
+    bool received_match{false};
+
+    void on_mqtt_connected(const bool /*session_present*/) noexcept override
+    {
+        connected = true;
+        if (m_client == nullptr ||
+            !m_client->subscribe(k_topic, mqtt::qos::at_least_once).has_value())
+        {
+            done = true;
+        }
+    }
+
+    void on_mqtt_message(const mqtt::publish_packet& msg) noexcept override
+    {
+        if (msg.topic == k_topic && msg.payload.size() == k_payload.size() &&
+            std::memcmp(msg.payload.data(), k_payload.data(), k_payload.size()) == 0)
+        {
+            received_match = true;
+            ok = true;
+            if (m_client != nullptr && m_client->disconnect() != core::error::ok)
+            {
+                // Best-effort clean disconnect.
+            }
+            done = true;
+        }
+    }
+
+    void on_mqtt_suback(const uint16_t /*packet_id*/, const uint8_t return_code) noexcept override
+    {
+        if (return_code == 0x80U || m_client == nullptr)
+        {
+            done = true;
+            return;
+        }
+        subscribed = true;
+        const std::span<const uint8_t> bytes{reinterpret_cast<const uint8_t*>(k_payload.data()),
+                                             k_payload.size()};
+        if (m_client->publish(k_topic, bytes, mqtt::qos::at_least_once).has_value())
+        {
+            published = true;
+        }
+        else
+        {
+            done = true;
+        }
+    }
+
+    void on_mqtt_puback(const uint16_t /*packet_id*/) noexcept override {}
+
+    void on_mqtt_unsuback(const uint16_t /*packet_id*/) noexcept override {}
+
+    void on_mqtt_disconnected(const core::error /*reason*/) noexcept override
+    {
+        done = true;
+    }
+
+private:
+    mqtt::mqtt_client* m_client{nullptr};
+};
+
+#if defined(CHARON_NETLAB_HAS_MBEDTLS) || defined(CHARON_NETLAB_HAS_WOLFSSL)
+
+// ── TLS Client Echo Workload (Mbed TLS 3.6 / wolfSSL 5.7) ────────────────────
+
+class tls_echo_workload final : public tcp::tcp_observer, public tls::tls_observer
+{
+public:
+    tls_echo_workload(tcp::tcp_layer& tcp, netif::network_interface& nif, const uint32_t seed,
+                      const uint32_t target_bytes) noexcept
+        : m_tcp(tcp)
+        , m_nif(nif)
+        , m_transport(tcp, nif)
+        , m_seed(seed)
+        , m_target_bytes(target_bytes)
+    {
+    }
+
+    bool done{false};
+    bool ok{false};
+    bool handshake_complete{false};
+    core::error last_error{core::error::ok};
+    uint32_t sent_bytes{0U};
+    uint32_t verified_bytes{0U};
+    uint32_t mismatch_count{0U};
+
+    [[nodiscard]] core::error start(const netif::ipv4_address ip, const uint16_t port,
+                                    const std::string_view backend, const std::string_view sni,
+                                    const std::span<const uint8_t> ca_pem) noexcept
+    {
+        m_sni = sni;
+        tls::tls_credentials creds{};
+        creds.ca_cert_pem =
+            std::string_view{reinterpret_cast<const char*>(ca_pem.data()), ca_pem.size()};
+
+        if (backend == "mbedtls")
+        {
+#if defined(CHARON_NETLAB_HAS_MBEDTLS)
+            m_use_wolfssl = false;
+            const core::error cerr = m_mbedtls.set_credentials(creds);
+            if (cerr != core::error::ok)
+            {
+                last_error = cerr;
+                done = true;
+                return cerr;
+            }
+            const core::error berr = m_mbedtls.bind({m_transport, *this});
+            if (berr != core::error::ok)
+            {
+                last_error = berr;
+                done = true;
+                return berr;
+            }
+            m_session = &m_mbedtls;
+#else
+            last_error = core::error::not_supported;
+            done = true;
+            return last_error;
+#endif
+        }
+        else if (backend == "wolfssl")
+        {
+#if defined(CHARON_NETLAB_HAS_WOLFSSL)
+            m_use_wolfssl = true;
+            const core::error cerr = m_wolfssl.set_credentials(creds);
+            if (cerr != core::error::ok)
+            {
+                last_error = cerr;
+                done = true;
+                return cerr;
+            }
+            const core::error berr = m_wolfssl.bind({m_transport, *this});
+            if (berr != core::error::ok)
+            {
+                last_error = berr;
+                done = true;
+                return berr;
+            }
+            m_session = &m_wolfssl;
+#else
+            last_error = core::error::not_supported;
+            done = true;
+            return last_error;
+#endif
+        }
+        else
+        {
+            last_error = core::error::invalid_argument;
+            done = true;
+            return last_error;
+        }
+
+        const core::result<tcp::connection_handle> res =
+            m_tcp.connect(m_nif, {ip, port, 0U, *this});
+        if (!res.has_value())
+        {
+            last_error = res.err();
+            done = true;
+            return res.err();
+        }
+        m_handle = res.value();
+        m_transport.set_handle(m_handle);
+        return core::error::ok;
+    }
+
+    void on_tcp_connected(const tcp::connection_handle handle) noexcept override
+    {
+        m_handle = handle;
+        m_transport.set_handle(handle);
+        if (m_session == nullptr)
+        {
+            done = true;
+            return;
+        }
+        tls::tls_config tcfg{};
+        tcfg.server_name = m_sni;
+        tcfg.verify_peer = true;
+        const core::error herr = m_session->start_handshake(tcfg);
+        if (herr != core::error::ok)
+        {
+            last_error = herr;
+            done = true;
+        }
+    }
+
+    void on_tcp_data(const tcp::connection_handle /*handle*/,
+                     const std::span<const uint8_t> data) noexcept override
+    {
+        if (m_session == nullptr || done)
+        {
+            return;
+        }
+        const core::error ferr = m_session->feed_ciphertext(data);
+        if (ferr != core::error::ok && last_error == core::error::ok)
+        {
+            last_error = ferr;
+            done = true;
+        }
+    }
+
+    void on_tcp_closed(const tcp::connection_handle /*handle*/,
+                       const core::error reason) noexcept override
+    {
+        if (!ok && last_error == core::error::ok && reason != core::error::ok)
+        {
+            last_error = reason;
+        }
+        done = true;
+    }
+
+    void on_tls_connected() noexcept override
+    {
+        handshake_complete = true;
+        pump_plaintext();
+    }
+
+    void on_tls_data(const std::span<const uint8_t> plaintext) noexcept override
+    {
+        for (const uint8_t b : plaintext)
+        {
+            const uint8_t expected = deterministic_byte(m_seed, verified_bytes);
+            if (b != expected)
+            {
+                ++mismatch_count;
+            }
+            ++verified_bytes;
+        }
+        if (verified_bytes >= m_target_bytes && !m_close_sent)
+        {
+            m_close_sent = true;
+            ok = (mismatch_count == 0U);
+            if (m_session != nullptr)
+            {
+                const core::error cn = m_session->close_notify();
+                if (cn != core::error::ok && last_error == core::error::ok)
+                {
+                    last_error = cn;
+                }
+            }
+            if (m_tcp.close(m_nif, m_handle) != core::error::ok)
+            {
+                // Best-effort TCP FIN after TLS close_notify.
+            }
+            done = true;
+        }
+    }
+
+    void on_tls_closed(const core::error reason) noexcept override
+    {
+        if (!ok && last_error == core::error::ok)
+        {
+            last_error = reason;
+        }
+        done = true;
+    }
+
+    void service() noexcept
+    {
+        if (done || m_session == nullptr)
+        {
+            return;
+        }
+        core::error serr = core::error::ok;
+        if (m_use_wolfssl)
+        {
+#if defined(CHARON_NETLAB_HAS_WOLFSSL)
+            serr = m_wolfssl.service();
+#endif
+        }
+        else
+        {
+#if defined(CHARON_NETLAB_HAS_MBEDTLS)
+            serr = m_mbedtls.service();
+#endif
+        }
+        if (serr != core::error::ok && last_error == core::error::ok)
+        {
+            last_error = serr;
+            done = true;
+            return;
+        }
+        if (handshake_complete && sent_bytes < m_target_bytes)
+        {
+            pump_plaintext();
+        }
+    }
+
+private:
+    void pump_plaintext() noexcept
+    {
+        if (m_session == nullptr)
+        {
+            return;
+        }
+        std::array<uint8_t, 512U> buf{};
+        while (sent_bytes < m_target_bytes)
+        {
+            const size_t n = std::min(buf.size(), static_cast<size_t>(m_target_bytes - sent_bytes));
+            for (size_t i = 0U; i < n; ++i)
+            {
+                buf[i] = deterministic_byte(m_seed, sent_bytes + static_cast<uint32_t>(i));
+            }
+            const core::result<size_t> written =
+                m_session->write_plaintext(std::span<const uint8_t>{buf.data(), n});
+            if (!written.has_value())
+            {
+                if (written.err() != core::error::would_block &&
+                    written.err() != core::error::no_buffer)
+                {
+                    last_error = written.err();
+                    done = true;
+                }
+                break;
+            }
+            if (written.value() == 0U)
+            {
+                break;
+            }
+            sent_bytes += static_cast<uint32_t>(written.value());
+        }
+    }
+
+    tcp::tcp_layer& m_tcp;
+    netif::network_interface& m_nif;
+    tls::tcp_ciphertext_transport m_transport;
+#if defined(CHARON_NETLAB_HAS_MBEDTLS)
+    tls::mbedtls_session m_mbedtls{tls::tls_role::client};
+#endif
+#if defined(CHARON_NETLAB_HAS_WOLFSSL)
+    tls::wolfssl_session m_wolfssl{tls::tls_role::client};
+#endif
+    tls::tls_session* m_session{nullptr};
+    bool m_use_wolfssl{false};
+    std::string_view m_sni{};
+    tcp::connection_handle m_handle{};
+    uint32_t m_seed{0U};
+    uint32_t m_target_bytes{0U};
+    bool m_close_sent{false};
+};
+
+#endif // defined(CHARON_NETLAB_HAS_MBEDTLS) || defined(CHARON_NETLAB_HAS_WOLFSSL)
+
+} // namespace charon::netlab

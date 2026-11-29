@@ -16,7 +16,7 @@ namespace charon::icmp
 namespace
 {
 
-inline constexpr size_t k_tx_headroom = eth::k_header_size + ipv4::k_min_header_size;
+inline constexpr size_t k_tx_headroom = eth::k_vlan_header_size + ipv4::k_min_header_size;
 
 [[nodiscard]] constexpr bool is_deprecated_type(const uint8_t type) noexcept
 {
