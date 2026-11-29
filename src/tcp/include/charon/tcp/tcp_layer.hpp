@@ -217,6 +217,22 @@ public:
     [[nodiscard]] core::error abort(netif::network_interface& nif,
                                     connection_handle handle) noexcept;
 
+    /// @brief Pause or resume inbound receive window advertisement for flow-control backpressure.
+    /// @param nif Network interface used to transmit an immediate window-update ACK on resume.
+    /// @param handle Connection handle to pause or resume.
+    /// @param paused When true, advertises a zero receive window (RFC 9293 §3.10.7.4: inbound
+    ///               payload segments are not delivered and elicit a window=0 ACK); when false,
+    ///               restores the receive window and transmits a window-update ACK.
+    /// @note Pausing snaps RCV.WND to 0 immediately rather than letting an in-flight window drain;
+    ///       any already-in-flight segments from the peer are dropped without delivery and cleanly
+    ///       retransmitted by the peer once resumed. Calling resume outside @c established or
+    ///       @c close_wait clears the flag without emitting an ACK. If transmitting the resume ACK
+    ///       fails, @c rx_paused remains true so the caller can retry. The flag resets when the
+    ///       TCB is recycled.
+    /// @return @ref core::error::ok, @ref core::error::not_found, or a transmission error.
+    [[nodiscard]] core::error set_recv_paused(netif::network_interface& nif,
+                                              connection_handle handle, bool paused) noexcept;
+
     /// @brief Service RTO retransmissions, persist probes, and TIME-WAIT expirations for @p nif.
     /// @param nif Network interface whose TCB timers are serviced.
     /// @return @ref core::error::ok or the first transmission error encountered.
@@ -253,6 +269,7 @@ private:
         uint32_t snd_wl2{0};
         uint32_t rcv_nxt{0};
         uint16_t peer_mss{k_default_mss};
+        bool rx_paused{false};
 
         // Static TX ring buffer: holds bytes from snd_una to snd_una + tx_len.
         std::array<uint8_t, k_tx_buffer_size> tx_buf{};

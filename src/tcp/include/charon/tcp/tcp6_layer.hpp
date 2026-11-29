@@ -122,6 +122,15 @@ public:
     [[nodiscard]] core::error abort(netif::network_interface& nif,
                                     connection_handle handle) noexcept;
 
+    /// @brief Pause or resume inbound receive window advertisement for flow-control backpressure.
+    /// @param nif Network interface used to transmit an immediate window-update ACK on resume.
+    /// @param handle Connection handle to pause or resume.
+    /// @param paused When true, advertises RCV.WND=0 (RFC 9293 §3.10.7.4); when false, restores
+    ///               the receive window and transmits an immediate window-update ACK.
+    /// @return @ref core::error::ok, @ref core::error::not_found, or a transmission error.
+    [[nodiscard]] core::error set_recv_paused(netif::network_interface& nif,
+                                              connection_handle handle, bool paused) noexcept;
+
     /// @brief Service RTO retransmissions, persist probes, and TIME-WAIT expirations for @p nif.
     /// @param nif Network interface whose TCB timers are serviced.
     /// @return @ref core::error::ok or the first transmission error encountered.
@@ -155,6 +164,7 @@ private:
         uint32_t snd_wnd{0};
         uint32_t rcv_nxt{0};
         uint16_t peer_mss{k_default_ipv6_mss};
+        bool rx_paused{false};
 
         std::array<uint8_t, k_tx_buffer_size> tx_buf{};
         size_t tx_head{0};

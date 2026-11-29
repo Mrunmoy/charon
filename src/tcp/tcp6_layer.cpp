@@ -325,6 +325,39 @@ core::error tcp6_layer::abort(netif::network_interface& nif,
     return core::error::ok;
 }
 
+core::error tcp6_layer::set_recv_paused(netif::network_interface& nif,
+                                        const connection_handle handle, const bool paused) noexcept
+{
+    tcb* const slot = lookup_handle(handle);
+    if (slot == nullptr)
+    {
+        return core::error::not_found;
+    }
+
+    const bool was_paused = slot->rx_paused;
+    slot->rx_paused = paused;
+    if (was_paused && !paused &&
+        (slot->state == tcp_state::established || slot->state == tcp_state::fin_wait_1 ||
+         slot->state == tcp_state::fin_wait_2 || slot->state == tcp_state::close_wait))
+    {
+        header ack{};
+        ack.src_port = slot->local_port;
+        ack.dst_port = slot->remote_port;
+        ack.seq_num = slot->snd_nxt;
+        ack.ack_num = slot->rcv_nxt;
+        ack.flags = k_flag_ack;
+        ack.window = k_rx_window_size;
+        const core::error tx_err =
+            send_segment(nif, {slot->local_ip, slot->remote_ip}, ack, std::span<const uint8_t>{});
+        if (tx_err != core::error::ok)
+        {
+            slot->rx_paused = true;
+            return tx_err;
+        }
+    }
+    return core::error::ok;
+}
+
 core::error tcp6_layer::service(netif::network_interface& nif) noexcept
 {
     const core::timestamp_ms now_ms = m_clock.now_ms();
@@ -358,7 +391,7 @@ core::error tcp6_layer::service(netif::network_interface& nif) noexcept
                 probe.seq_num = slot.snd_una - 1U;
                 probe.ack_num = slot.rcv_nxt;
                 probe.flags = k_flag_ack;
-                probe.window = k_rx_window_size;
+                probe.window = slot.rx_paused ? static_cast<uint16_t>(0U) : k_rx_window_size;
                 const core::error tx_err = send_segment(nif, {slot.local_ip, slot.remote_ip}, probe,
                                                         std::span<const uint8_t>{});
                 if (tx_err == core::error::ok)
@@ -783,7 +816,7 @@ core::error tcp6_layer::flush_tx(netif::network_interface& nif, const size_t idx
         seg.seq_num = slot.snd_nxt;
         seg.ack_num = slot.rcv_nxt;
         seg.flags = static_cast<uint8_t>(k_flag_ack | k_flag_psh);
-        seg.window = k_rx_window_size;
+        seg.window = slot.rx_paused ? static_cast<uint16_t>(0U) : k_rx_window_size;
 
         const bool send_fin_now = slot.fin_queued && !slot.fin_sent && (chunk == unsent);
         if (send_fin_now)
@@ -845,7 +878,7 @@ core::error tcp6_layer::flush_tx(netif::network_interface& nif, const size_t idx
         fin.seq_num = slot.snd_nxt;
         fin.ack_num = slot.rcv_nxt;
         fin.flags = static_cast<uint8_t>(k_flag_fin | k_flag_ack);
-        fin.window = k_rx_window_size;
+        fin.window = slot.rx_paused ? static_cast<uint16_t>(0U) : k_rx_window_size;
 
         const core::error tx_err =
             send_segment(nif, {slot.local_ip, slot.remote_ip}, fin, std::span<const uint8_t>{});
@@ -1048,7 +1081,7 @@ core::error tcp6_layer::handle_connected(netif::network_interface& nif, const si
         ack.seq_num = slot.snd_nxt;
         ack.ack_num = slot.rcv_nxt;
         ack.flags = k_flag_ack;
-        ack.window = k_rx_window_size;
+        ack.window = slot.rx_paused ? static_cast<uint16_t>(0U) : k_rx_window_size;
         return send_segment(nif, {slot.local_ip, slot.remote_ip}, ack, std::span<const uint8_t>{});
     };
 
@@ -1181,11 +1214,17 @@ core::error tcp6_layer::handle_connected(netif::network_interface& nif, const si
         }
     }
 
-    // Deliver contiguous in-order data; emit dup-ACK on out-of-order gap.
+    // Deliver contiguous in-order data; emit dup-ACK on out-of-order gap or while paused.
     bool need_ack = false;
     if (!data.empty())
     {
-        if (seg.seq_num == slot.rcv_nxt)
+        if (slot.rx_paused)
+        {
+            // RFC 9293 Section 3.10.7.4: reject payload while receive window is zero and
+            // re-advertise window = 0 so the peer pauses and retransmits on resume.
+            need_ack = true;
+        }
+        else if (seg.seq_num == slot.rcv_nxt)
         {
             slot.rcv_nxt += static_cast<uint32_t>(data.size());
             need_ack = true;
@@ -1220,7 +1259,7 @@ core::error tcp6_layer::handle_connected(netif::network_interface& nif, const si
         ack.seq_num = slot.snd_nxt;
         ack.ack_num = slot.rcv_nxt;
         ack.flags = k_flag_ack;
-        ack.window = k_rx_window_size;
+        ack.window = slot.rx_paused ? static_cast<uint16_t>(0U) : k_rx_window_size;
         return send_segment(nif, {slot.local_ip, slot.remote_ip}, ack, std::span<const uint8_t>{});
     }
 
@@ -1235,7 +1274,7 @@ core::error tcp6_layer::handle_connected(netif::network_interface& nif, const si
         ack.seq_num = slot.snd_nxt;
         ack.ack_num = slot.rcv_nxt;
         ack.flags = k_flag_ack;
-        ack.window = k_rx_window_size;
+        ack.window = slot.rx_paused ? static_cast<uint16_t>(0U) : k_rx_window_size;
         const core::error tx_err =
             send_segment(nif, {slot.local_ip, slot.remote_ip}, ack, std::span<const uint8_t>{});
         if (tx_err != core::error::ok)
@@ -1271,7 +1310,7 @@ core::error tcp6_layer::handle_connected(netif::network_interface& nif, const si
         ack.seq_num = slot.snd_nxt;
         ack.ack_num = slot.rcv_nxt;
         ack.flags = k_flag_ack;
-        ack.window = k_rx_window_size;
+        ack.window = slot.rx_paused ? static_cast<uint16_t>(0U) : k_rx_window_size;
         return send_segment(nif, {slot.local_ip, slot.remote_ip}, ack, std::span<const uint8_t>{});
     }
 

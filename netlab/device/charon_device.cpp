@@ -240,6 +240,11 @@ class tcp_echo_workload final : public charon::tcp::tcp_observer
 public:
     static constexpr size_t k_max_conns = 8U;
     static constexpr size_t k_pending_cap = 16384U;
+    static_assert(k_pending_cap >= 2U * charon::tcp::tcp_layer::k_rx_window_size,
+                  "k_pending_cap must exceed twice the TCP receive window");
+    static constexpr size_t k_pause_threshold =
+        k_pending_cap - charon::tcp::tcp_layer::k_rx_window_size;
+    static constexpr size_t k_resume_threshold = k_pending_cap / 2U;
 
     tcp_echo_workload(charon::tcp::tcp_layer& tcp, charon::netif::network_interface& nif) noexcept
         : m_tcp(tcp)
@@ -254,6 +259,7 @@ public:
     uint64_t overflow_drops{0U};
     uint64_t slot_exhausted{0U};
     uint64_t send_errors{0U};
+    uint64_t pause_errors{0U};
 
     void on_tcp_connected(const charon::tcp::connection_handle handle) noexcept override
     {
@@ -274,6 +280,7 @@ public:
         s->head = 0U;
         s->len = 0U;
         s->peer_closed = false;
+        s->rx_paused = false;
     }
 
     void on_tcp_data(const charon::tcp::connection_handle handle,
@@ -322,6 +329,18 @@ public:
             {
                 s->buf[(s->head + s->len) % k_pending_cap] = data[off + i];
                 ++s->len;
+            }
+        }
+
+        if (!s->rx_paused && s->len >= k_pause_threshold)
+        {
+            if (m_tcp.set_recv_paused(m_nif, handle, true) == charon::core::error::ok)
+            {
+                s->rx_paused = true;
+            }
+            else
+            {
+                ++pause_errors;
             }
         }
     }
@@ -386,6 +405,7 @@ private:
     {
         bool in_use{false};
         bool peer_closed{false};
+        bool rx_paused{false};
         charon::tcp::connection_handle handle{};
         std::array<uint8_t, k_pending_cap> buf{};
         size_t head{0U};
@@ -450,6 +470,17 @@ private:
             s.head = (s.head + sent.value()) % k_pending_cap;
             s.len -= sent.value();
             tx_bytes += sent.value();
+        }
+        if (s.in_use && s.rx_paused && s.len <= k_resume_threshold)
+        {
+            if (m_tcp.set_recv_paused(m_nif, s.handle, false) == charon::core::error::ok)
+            {
+                s.rx_paused = false;
+            }
+            else
+            {
+                ++pause_errors;
+            }
         }
     }
 
@@ -808,6 +839,7 @@ write_metrics(const std::string_view path, const device_config& cfg,
         "    \"overflow_drops\": %llu,\n"
         "    \"slot_exhausted\": %llu,\n"
         "    \"send_errors\": %llu,\n"
+        "    \"pause_errors\": %llu,\n"
         "    \"close_errors\": %llu\n"
         "  },\n"
         "  \"tcp_stats\": {\n"
@@ -845,6 +877,7 @@ write_metrics(const std::string_view path, const device_config& cfg,
         static_cast<unsigned long long>(tcp_echo.overflow_drops),
         static_cast<unsigned long long>(tcp_echo.slot_exhausted),
         static_cast<unsigned long long>(tcp_echo.send_errors),
+        static_cast<unsigned long long>(tcp_echo.pause_errors),
         static_cast<unsigned long long>(tcp_echo.close_errors()), tcp_st.rx_segments,
         tcp_st.tx_segments, tcp_st.tx_retransmits, tcp_st.rx_bad_checksum,
         cfg.has_tcp_client ? "true" : "false", tcp_client.connected ? "true" : "false",
