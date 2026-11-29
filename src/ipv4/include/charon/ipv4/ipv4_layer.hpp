@@ -140,7 +140,12 @@ public:
     /// @param params Destination IP, protocol, TTL, and DF flag (when DF=false and payload exceeds
     ///               MTU, fragments automatically into 8-byte-aligned IPv4 fragments).
     /// @param payload Owned packet buffer with headroom >= Ethernet + IPv4 header size (34 bytes).
-    /// @return @ref core::error::ok if sent or queued for ARP, @ref core::error::unreachable if
+    /// @note For fragmented unicast TX, the next-hop MAC is resolved up front before sending any
+    ///       fragment; if ARP is unresolved, returns @ref core::error::would_block without sending
+    ///       partial fragments. If packet-pool or L2 TX fails mid-sequence, earlier fragments may
+    ///       already have been transmitted.
+    /// @return @ref core::error::ok if sent or queued for ARP, @ref core::error::would_block if
+    ///         fragmented unicast TX awaits ARP resolution, @ref core::error::unreachable if
     ///         off-subnet with no gateway, or an underlying headroom/ARP/Ethernet error.
     [[nodiscard]] core::error transmit(netif::network_interface& nif, const tx_params& params,
                                        core::packet_lease payload) noexcept;
@@ -157,6 +162,19 @@ public:
                                              core::packet_lease payload) noexcept override;
 
 private:
+    enum class delivery_kind : uint8_t
+    {
+        unicast = 0U,
+        broadcast,
+        multicast,
+    };
+
+    struct l2_route
+    {
+        delivery_kind kind{delivery_kind::unicast};
+        netif::ipv4_address next_hop{};
+    };
+
     struct handler_entry
     {
         uint8_t proto{0};
@@ -165,14 +183,14 @@ private:
 
     // ── helpers ──────────────────────────────────────────────
 
+    [[nodiscard]] core::error dispatch_payload(netif::network_interface& nif, const header& hdr,
+                                               core::packet_lease payload) noexcept;
     [[nodiscard]] core::error send_encapsulated(netif::network_interface& nif,
-                                                netif::ipv4_address dst,
-                                                netif::ipv4_address next_hop, bool is_bcast,
-                                                bool is_mcast, core::packet_lease packet) noexcept;
+                                                netif::ipv4_address dst, const l2_route& route,
+                                                core::packet_lease packet) noexcept;
     [[nodiscard]] core::error transmit_fragmented(netif::network_interface& nif,
-                                                  const tx_params& params,
-                                                  netif::ipv4_address next_hop, bool is_bcast,
-                                                  bool is_mcast, size_t max_datagram,
+                                                  const tx_params& params, const l2_route& route,
+                                                  size_t max_datagram,
                                                   std::span<const uint8_t> data) noexcept;
     [[nodiscard]] bool accept_destination(const netif::network_interface& nif,
                                           netif::ipv4_address dst) const noexcept;

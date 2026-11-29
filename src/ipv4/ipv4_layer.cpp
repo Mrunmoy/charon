@@ -121,25 +121,29 @@ core::error ipv4_layer::transmit(netif::network_interface& nif, const tx_params&
         return core::error::unreachable;
     }
 
-    // Determine next-hop IP for unicast routing before mutating the packet buffer.
-    netif::ipv4_address next_hop = params.dst;
-    if (!is_bcast && !is_mcast)
+    // Determine L2 delivery kind and next-hop IP before mutating the packet buffer.
+    l2_route route{delivery_kind::unicast, params.dst};
+    if (is_bcast)
     {
-        if (cfg.netmask.is_unspecified() || !cfg.address.same_subnet(params.dst, cfg.netmask))
+        route.kind = delivery_kind::broadcast;
+    }
+    else if (is_mcast)
+    {
+        route.kind = delivery_kind::multicast;
+    }
+    else if (cfg.netmask.is_unspecified() || !cfg.address.same_subnet(params.dst, cfg.netmask))
+    {
+        if (cfg.gateway.is_unspecified())
         {
-            if (cfg.gateway.is_unspecified())
-            {
-                ++m_stats.tx_errors;
-                return core::error::unreachable;
-            }
-            next_hop = cfg.gateway;
+            ++m_stats.tx_errors;
+            return core::error::unreachable;
         }
+        route.next_hop = cfg.gateway;
     }
 
     if (total_len > max_datagram)
     {
-        return transmit_fragmented(nif, params, next_hop, is_bcast, is_mcast, max_datagram,
-                                   payload->data());
+        return transmit_fragmented(nif, params, route, max_datagram, payload->data());
     }
 
     core::result<std::span<uint8_t>> hdr_span = payload->prepend(k_min_header_size);
@@ -167,7 +171,7 @@ core::error ipv4_layer::transmit(netif::network_interface& nif, const tx_params&
         return write_err;
     }
 
-    return send_encapsulated(nif, params.dst, next_hop, is_bcast, is_mcast, std::move(payload));
+    return send_encapsulated(nif, params.dst, route, std::move(payload));
 }
 
 // ── ethertype_handler interface ──────────────────────────────
@@ -213,58 +217,7 @@ core::error ipv4_layer::on_eth_payload(netif::network_interface& nif,
         return core::error::ok;
     }
 
-    if (hdr.is_fragment())
-    {
-        if (m_reassembler == nullptr)
-        {
-            ++m_stats.rx_fragments_dropped;
-            return core::error::unsupported_protocol;
-        }
-
-        const core::error trim_err = payload->trim(hdr.total_length);
-        if (trim_err != core::error::ok)
-        {
-            ++m_stats.rx_malformed;
-            return trim_err;
-        }
-        const core::error pull_err = payload->pull(hdr.ihl_bytes);
-        if (pull_err != core::error::ok)
-        {
-            ++m_stats.rx_malformed;
-            return pull_err;
-        }
-
-        core::result<core::packet_lease> reassembled =
-            m_reassembler->feed(nif, hdr, payload->data());
-        if (!reassembled.has_value())
-        {
-            if (reassembled.err() == core::error::would_block)
-            {
-                return core::error::ok;
-            }
-            ++m_stats.rx_fragments_dropped;
-            return reassembled.err();
-        }
-
-        ++m_stats.rx_reassembled;
-        header full_hdr = hdr;
-        full_hdr.ihl_bytes = k_min_header_size;
-        full_hdr.flags_fragment = 0U;
-        full_hdr.total_length =
-            static_cast<uint16_t>(k_min_header_size + reassembled.value()->length());
-
-        protocol_handler* const handler = find_handler(full_hdr.proto);
-        if (handler == nullptr)
-        {
-            ++m_stats.rx_unhandled;
-            return core::error::unsupported_protocol;
-        }
-
-        ++m_stats.rx_dispatched;
-        return handler->on_ipv4_payload(nif, full_hdr, std::move(reassembled.value()));
-    }
-
-    // Trim any trailing Ethernet minimum-frame padding beyond IPv4 total_length.
+    // Trim any trailing Ethernet minimum-frame padding beyond IPv4 total_length and strip header.
     const core::error trim_err = payload->trim(hdr.total_length);
     if (trim_err != core::error::ok)
     {
@@ -279,7 +232,40 @@ core::error ipv4_layer::on_eth_payload(netif::network_interface& nif,
         return pull_err;
     }
 
-    protocol_handler* handler = find_handler(hdr.proto);
+    if (hdr.is_fragment())
+    {
+        if (m_reassembler == nullptr)
+        {
+            ++m_stats.rx_fragments_dropped;
+            return core::error::unsupported_protocol;
+        }
+
+        core::result<reassembled_datagram> reassembled =
+            m_reassembler->feed(nif, hdr, payload->data());
+        if (!reassembled.has_value())
+        {
+            if (reassembled.err() == core::error::would_block)
+            {
+                return core::error::ok;
+            }
+            ++m_stats.rx_fragments_dropped;
+            return reassembled.err();
+        }
+
+        ++m_stats.rx_reassembled;
+        return dispatch_payload(nif, reassembled.value().hdr,
+                                std::move(reassembled.value().payload));
+    }
+
+    return dispatch_payload(nif, hdr, std::move(payload));
+}
+
+// ── helpers ──────────────────────────────────────────────────
+
+core::error ipv4_layer::dispatch_payload(netif::network_interface& nif, const header& hdr,
+                                         core::packet_lease payload) noexcept
+{
+    protocol_handler* const handler = find_handler(hdr.proto);
     if (handler == nullptr)
     {
         ++m_stats.rx_unhandled;
@@ -290,14 +276,11 @@ core::error ipv4_layer::on_eth_payload(netif::network_interface& nif,
     return handler->on_ipv4_payload(nif, hdr, std::move(payload));
 }
 
-// ── helpers ──────────────────────────────────────────────────
-
 core::error ipv4_layer::send_encapsulated(netif::network_interface& nif,
-                                          const netif::ipv4_address dst,
-                                          const netif::ipv4_address next_hop, const bool is_bcast,
-                                          const bool is_mcast, core::packet_lease packet) noexcept
+                                          const netif::ipv4_address dst, const l2_route& route,
+                                          core::packet_lease packet) noexcept
 {
-    if (is_bcast)
+    if (route.kind == delivery_kind::broadcast)
     {
         const eth::tx_params eth_tx{netif::mac_address::broadcast(), eth::ethertype::ipv4};
         const core::error tx_err = m_eth.transmit(nif, eth_tx, std::move(packet));
@@ -310,7 +293,7 @@ core::error ipv4_layer::send_encapsulated(netif::network_interface& nif,
         return core::error::ok;
     }
 
-    if (is_mcast)
+    if (route.kind == delivery_kind::multicast)
     {
         const eth::tx_params eth_tx{multicast_mac_for(dst), eth::ethertype::ipv4};
         const core::error tx_err = m_eth.transmit(nif, eth_tx, std::move(packet));
@@ -323,7 +306,7 @@ core::error ipv4_layer::send_encapsulated(netif::network_interface& nif,
         return core::error::ok;
     }
 
-    const core::result<netif::mac_address> resolved = m_arp.resolve(nif, next_hop);
+    const core::result<netif::mac_address> resolved = m_arp.resolve(nif, route.next_hop);
     if (resolved)
     {
         const eth::tx_params eth_tx{resolved.value(), eth::ethertype::ipv4};
@@ -340,7 +323,7 @@ core::error ipv4_layer::send_encapsulated(netif::network_interface& nif,
     if (resolved.err() == core::error::would_block)
     {
         const core::error q_err =
-            m_arp.enqueue_pending(nif, {next_hop, eth::ethertype::ipv4, std::move(packet)});
+            m_arp.enqueue_pending(nif, {route.next_hop, eth::ethertype::ipv4, std::move(packet)});
         if (q_err != core::error::ok)
         {
             ++m_stats.tx_errors;
@@ -355,8 +338,7 @@ core::error ipv4_layer::send_encapsulated(netif::network_interface& nif,
 }
 
 core::error ipv4_layer::transmit_fragmented(netif::network_interface& nif, const tx_params& params,
-                                            const netif::ipv4_address next_hop, const bool is_bcast,
-                                            const bool is_mcast, const size_t max_datagram,
+                                            const l2_route& route, const size_t max_datagram,
                                             const std::span<const uint8_t> data) noexcept
 {
     if (max_datagram < k_min_header_size + 8U)
@@ -365,9 +347,35 @@ core::error ipv4_layer::transmit_fragmented(netif::network_interface& nif, const
         return core::error::invalid_length;
     }
 
+    // Resolve the L2 destination MAC once before emitting any fragments so an unresolved unicast
+    // peer triggers ARP without partially queuing/transmitting an incomplete fragment set.
+    netif::mac_address dst_mac{};
+    if (route.kind == delivery_kind::broadcast)
+    {
+        dst_mac = netif::mac_address::broadcast();
+    }
+    else if (route.kind == delivery_kind::multicast)
+    {
+        dst_mac = multicast_mac_for(params.dst);
+    }
+    else
+    {
+        const core::result<netif::mac_address> resolved = m_arp.resolve(nif, route.next_hop);
+        if (!resolved.has_value())
+        {
+            if (resolved.err() != core::error::would_block)
+            {
+                ++m_stats.tx_errors;
+            }
+            return resolved.err();
+        }
+        dst_mac = resolved.value();
+    }
+
     const size_t max_frag_payload = ((max_datagram - k_min_header_size) / 8U) * 8U;
     const uint16_t frag_id = m_next_id++;
     const netif::ipv4_address src_ip = nif.ipv4().address;
+    const eth::tx_params eth_tx{dst_mac, eth::ethertype::ipv4};
 
     size_t offset = 0U;
     while (offset < data.size())
@@ -418,12 +426,13 @@ core::error ipv4_layer::transmit_fragmented(netif::network_interface& nif, const
             return write_err;
         }
 
-        const core::error tx_err = send_encapsulated(nif, params.dst, next_hop, is_bcast, is_mcast,
-                                                     std::move(frag_lease.value()));
+        const core::error tx_err = m_eth.transmit(nif, eth_tx, std::move(frag_lease.value()));
         if (tx_err != core::error::ok)
         {
+            ++m_stats.tx_errors;
             return tx_err;
         }
+        ++m_stats.tx_sent;
         ++m_stats.tx_fragments;
         offset += chunk;
     }

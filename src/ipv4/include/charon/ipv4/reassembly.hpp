@@ -28,6 +28,13 @@ struct reassembly_config
     uint32_t timeout_ms{30000U}; ///< Maximum age of an incomplete datagram in milliseconds.
 };
 
+/// @brief Completed IPv4 datagram returned by @ref fragment_reassembler::feed.
+struct reassembled_datagram
+{
+    header hdr{};               ///< Reassembled header derived from the offset-0 fragment.
+    core::packet_lease payload; ///< Owned buffer containing the full reassembled L4 payload.
+};
+
 /// @brief Cumulative IPv4 fragment reassembly counters.
 struct reassembly_stats
 {
@@ -35,14 +42,18 @@ struct reassembly_stats
     uint32_t datagrams_reassembled{0U};        ///< Complete datagrams successfully reassembled.
     uint32_t fragments_dropped_malformed{0U};  ///< Fragments dropped for invalid length/alignment.
     uint32_t fragments_dropped_overlap{0U};    ///< Fragments/slots dropped on byte overlap.
-    uint32_t fragments_dropped_table_full{0U}; ///< Fragments dropped when all slots are busy.
     uint32_t fragments_dropped_oversize{0U};   ///< Fragments exceeding @ref k_max_datagram_size.
+    uint32_t fragments_dropped_hole_limit{0U}; ///< Slots dropped when @ref k_max_holes is exceeded.
+    uint32_t datagrams_dropped_no_buffer{0U};  ///< Completed datagrams dropped on pool exhaustion.
+    uint32_t slots_evicted{0U};                ///< Oldest active slots evicted under slot pressure.
     uint32_t reassembly_timeouts{0U};          ///< Incomplete datagram slots evicted on timeout.
 };
 
 /// @brief Zero-allocation RFC 815 hole-list IPv4 fragment reassembler.
 /// @note Rejects any overlapping or conflicting fragment (discarding the entire in-progress
 ///       datagram) to defend against Teardrop and ambiguous-overlap evasion attacks.
+/// @note Callers should invoke @ref expire_timeouts periodically from the stack's main service
+///       tick so stale incomplete datagrams are reclaimed even when no new fragments arrive.
 class fragment_reassembler
 {
 public:
@@ -86,9 +97,12 @@ public:
     ///            core::packet_lease).
     /// @param hdr Decoded IPv4 header of the fragment.
     /// @param frag_payload IPv4 payload slice (IPv4 header already stripped, Ethernet pad trimmed).
-    /// @return Completed @ref core::packet_lease containing the full reassembled L4 payload,
-    ///         @ref core::error::would_block if buffered and still incomplete, or an error code.
-    [[nodiscard]] core::result<core::packet_lease>
+    /// @return Completed @ref reassembled_datagram containing the offset-0 header and full L4
+    ///         payload, @ref core::error::would_block if buffered and still incomplete,
+    ///         @ref core::error::invalid_length if the fragment exceeds @ref k_max_datagram_size,
+    ///         @ref core::error::malformed_packet on alignment/overlap error, or
+    ///         @ref core::error::no_buffer on hole-table or packet-pool exhaustion.
+    [[nodiscard]] core::result<reassembled_datagram>
     feed(netif::network_interface& nif, const header& hdr,
          std::span<const uint8_t> frag_payload) noexcept;
 
@@ -107,6 +121,8 @@ private:
         netif::ipv4_address dst{};
         uint16_t identification{0U};
         uint8_t proto{0U};
+        uint8_t first_dscp_ecn{0U};
+        uint8_t first_ttl{k_default_ttl};
         bool have_final{false};
         uint16_t total_length{0U};
         core::timestamp_ms created_ms{0U};

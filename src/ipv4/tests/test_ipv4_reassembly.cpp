@@ -139,13 +139,11 @@ struct reasm_node
     }
 };
 
-std::vector<uint8_t> build_fragment_frame(const std::array<uint8_t, 6> dst_mac,
-                                          const std::array<uint8_t, 6> src_mac,
-                                          const charon::netif::ipv4_address src_ip,
-                                          const charon::netif::ipv4_address dst_ip,
-                                          const uint16_t id, const uint16_t offset_bytes,
-                                          const bool more_frags,
-                                          const std::span<const uint8_t> body)
+std::vector<uint8_t> build_fragment_frame(
+    const std::array<uint8_t, 6> dst_mac, const std::array<uint8_t, 6> src_mac,
+    const charon::netif::ipv4_address src_ip, const charon::netif::ipv4_address dst_ip,
+    const uint16_t id, const uint16_t offset_bytes, const bool more_frags,
+    const std::span<const uint8_t> body, const uint8_t ttl = 64U, const uint8_t dscp_ecn = 0U)
 {
     std::vector<uint8_t> frame(
         charon::eth::k_header_size + charon::ipv4::k_min_header_size + body.size(), 0U);
@@ -155,11 +153,12 @@ std::vector<uint8_t> build_fragment_frame(const std::array<uint8_t, 6> dst_mac,
 
     charon::ipv4::header h{};
     h.ihl_bytes = charon::ipv4::k_min_header_size;
+    h.dscp_ecn = dscp_ecn;
     h.total_length = static_cast<uint16_t>(charon::ipv4::k_min_header_size + body.size());
     h.identification = id;
     h.flags_fragment = static_cast<uint16_t>((more_frags ? charon::ipv4::k_flag_mf : 0U) |
                                              static_cast<uint16_t>(offset_bytes / 8U));
-    h.ttl = 64U;
+    h.ttl = ttl;
     h.proto = static_cast<uint8_t>(charon::ipv4::protocol::udp);
     h.src = src_ip;
     h.dst = dst_ip;
@@ -189,7 +188,7 @@ charon::core::error inject_frame(reasm_node& n, const std::span<const uint8_t> r
 
 } // namespace
 
-TEST(ipv4_reassembly, out_of_order_three_fragment_reassembly_through_ipv4_layer)
+TEST(ipv4_reassembly, out_of_order_three_fragment_reassembly_preserves_offset0_header)
 {
     charon::pal::mock::mock_clock clk{1000U};
     const charon::netif::ipv4_address local_ip =
@@ -204,15 +203,17 @@ TEST(ipv4_reassembly, out_of_order_three_fragment_reassembly_through_ipv4_layer)
         full[i] = static_cast<uint8_t>(i + 1U);
     }
 
+    // Give offset-0 fragment distinct TTL (42) and DSCP/ECN (0x28) to verify RFC 791/815 header
+    // derivation even when f1 completes the datagram last.
     const std::vector<uint8_t> f0 =
         build_fragment_frame(k_mac_a, k_mac_b, peer_ip, local_ip, 0x1111U, 0U, true,
-                             std::span<const uint8_t>(full).subspan(0U, 24U));
+                             std::span<const uint8_t>(full).subspan(0U, 24U), 42U, 0x28U);
     const std::vector<uint8_t> f1 =
         build_fragment_frame(k_mac_a, k_mac_b, peer_ip, local_ip, 0x1111U, 24U, true,
-                             std::span<const uint8_t>(full).subspan(24U, 16U));
+                             std::span<const uint8_t>(full).subspan(24U, 16U), 64U, 0x00U);
     const std::vector<uint8_t> f2 =
         build_fragment_frame(k_mac_a, k_mac_b, peer_ip, local_ip, 0x1111U, 40U, false,
-                             std::span<const uint8_t>(full).subspan(40U, 13U));
+                             std::span<const uint8_t>(full).subspan(40U, 13U), 64U, 0x00U);
 
     // Deliver out of order: f2 (final), f0 (first), f1 (middle).
     EXPECT_EQ(inject_frame(n, f2), charon::core::error::ok);
@@ -226,11 +227,13 @@ TEST(ipv4_reassembly, out_of_order_three_fragment_reassembly_through_ipv4_layer)
     ASSERT_EQ(n.sink.rx_count, 1U);
     EXPECT_EQ(n.reasm.active_slots(), 0U);
     EXPECT_EQ(n.ipv4.stats().rx_reassembled, 1U);
+    EXPECT_EQ(n.sink.last_hdr.ttl, 42U);
+    EXPECT_EQ(n.sink.last_hdr.dscp_ecn, 0x28U);
     EXPECT_EQ(n.sink.last_payload.size(), full.size());
     EXPECT_TRUE(std::equal(full.begin(), full.end(), n.sink.last_payload.begin()));
 }
 
-TEST(ipv4_reassembly, tx_fragmentation_and_rx_reassembly_over_small_mtu)
+TEST(ipv4_reassembly, tx_fragmentation_broadcast_round_trip_and_unresolved_unicast_guard)
 {
     charon::pal::mock::mock_clock clk{1000U};
     const charon::netif::ipv4_address ip_a =
@@ -242,18 +245,24 @@ TEST(ipv4_reassembly, tx_fragmentation_and_rx_reassembly_over_small_mtu)
     reasm_node a{clk, k_mac_a, ip_a, 300U};
     reasm_node b{clk, k_mac_b, ip_b, 1500U};
 
-    // Prime ARP via broadcast or direct transmit.
-    charon::core::result<charon::core::packet_lease> lease =
-        charon::core::acquire_packet(a.nif.allocator());
-    ASSERT_TRUE(lease.has_value());
-    charon::core::result<std::span<uint8_t>> body = lease.value()->append(700U);
-    ASSERT_TRUE(body.has_value());
-    for (size_t i = 0U; i < 700U; ++i)
+    // 1. Fragmented unicast TX to an unresolved peer returns would_block with 0 IPv4 fragments
+    //    sent (only the ARP request is emitted).
     {
-        body.value()[i] = static_cast<uint8_t>((i * 7U) & 0xFFU);
+        charon::core::result<charon::core::packet_lease> u_lease =
+            charon::core::acquire_packet(a.nif.allocator());
+        ASSERT_TRUE(u_lease.has_value());
+        ASSERT_TRUE(u_lease.value()->append(700U).has_value());
+        EXPECT_EQ(a.ipv4.transmit(a.nif, {ip_b, charon::ipv4::protocol::udp, 64U, 0U, false},
+                                  std::move(u_lease.value())),
+                  charon::core::error::would_block);
+        EXPECT_EQ(a.ipv4.stats().tx_fragments, 0U);
+        // Drain the ARP request emitted by arp_layer::resolve().
+        charon::pal::mock::captured_frame arp_req{};
+        ASSERT_TRUE(a.drv.pop_tx(arp_req));
+        EXPECT_EQ(a.drv.tx_pending(), 0U);
     }
 
-    // With DF=true, 700 B payload over 300 B MTU must fail with invalid_length.
+    // 2. With DF=true, 700 B payload over 300 B MTU must fail with invalid_length.
     {
         charon::core::result<charon::core::packet_lease> df_lease =
             charon::core::acquire_packet(a.nif.allocator());
@@ -266,7 +275,17 @@ TEST(ipv4_reassembly, tx_fragmentation_and_rx_reassembly_over_small_mtu)
                   charon::core::error::invalid_length);
     }
 
-    // With DF=false, broadcast 700 B payload fragments cleanly into 3 packets (272 + 272 + 156).
+    // 3. With DF=false, broadcast 700 B payload fragments cleanly into 3 packets (272 + 272 + 156).
+    charon::core::result<charon::core::packet_lease> lease =
+        charon::core::acquire_packet(a.nif.allocator());
+    ASSERT_TRUE(lease.has_value());
+    charon::core::result<std::span<uint8_t>> body = lease.value()->append(700U);
+    ASSERT_TRUE(body.has_value());
+    for (size_t i = 0U; i < 700U; ++i)
+    {
+        body.value()[i] = static_cast<uint8_t>((i * 7U) & 0xFFU);
+    }
+
     ASSERT_EQ(a.ipv4.transmit(a.nif,
                               {charon::netif::ipv4_address::broadcast(),
                                charon::ipv4::protocol::udp, 64U, 0U, false},
@@ -290,7 +309,7 @@ TEST(ipv4_reassembly, tx_fragmentation_and_rx_reassembly_over_small_mtu)
     }
 }
 
-TEST(ipv4_reassembly, overlap_malformed_and_oversize_attacks_rejected)
+TEST(ipv4_reassembly, overlap_duplicate_hole_limit_malformed_and_oversize_rejected)
 {
     charon::pal::mock::mock_clock clk{1000U};
     const charon::netif::ipv4_address local_ip =
@@ -299,9 +318,11 @@ TEST(ipv4_reassembly, overlap_malformed_and_oversize_attacks_rejected)
         charon::netif::ipv4_address::from_octets(10U, 0U, 4U, 2U);
     reasm_node n{clk, k_mac_a, local_ip};
 
-    // 1. Overlapping fragment (Teardrop): [0, 24) then [16, 32) -> slot discarded.
     const std::array<uint8_t, 24U> b0{};
     const std::array<uint8_t, 16U> b1{};
+    const std::array<uint8_t, 8U> b8{};
+
+    // 1. Partial byte overlap (Teardrop): [0, 24) then [16, 32) -> slot discarded.
     EXPECT_EQ(inject_frame(n, build_fragment_frame(k_mac_a, k_mac_b, peer_ip, local_ip, 0x2222U, 0U,
                                                    true, b0)),
               charon::core::error::ok);
@@ -309,33 +330,67 @@ TEST(ipv4_reassembly, overlap_malformed_and_oversize_attacks_rejected)
                                                    16U, false, b1)),
               charon::core::error::malformed_packet);
     EXPECT_EQ(n.reasm.active_slots(), 0U);
-    EXPECT_EQ(n.reasm.stats().fragments_dropped_overlap, 1U);
 
-    // 2. Forged final fragment ending before already-received bytes: [48, 64) then MF=0 [16, 32).
+    // 2. Exact duplicate fragment: [0, 16) twice -> overlap reject.
+    EXPECT_EQ(inject_frame(n, build_fragment_frame(k_mac_a, k_mac_b, peer_ip, local_ip, 0x2223U, 0U,
+                                                   true, b1)),
+              charon::core::error::ok);
+    EXPECT_EQ(inject_frame(n, build_fragment_frame(k_mac_a, k_mac_b, peer_ip, local_ip, 0x2223U, 0U,
+                                                   true, b1)),
+              charon::core::error::malformed_packet);
+
+    // 3. Forged final fragment ending before already-received bytes: [48, 64) then MF=0 [16, 32).
     EXPECT_EQ(inject_frame(n, build_fragment_frame(k_mac_a, k_mac_b, peer_ip, local_ip, 0x3333U,
                                                    48U, true, b1)),
               charon::core::error::ok);
     EXPECT_EQ(inject_frame(n, build_fragment_frame(k_mac_a, k_mac_b, peer_ip, local_ip, 0x3333U,
                                                    16U, false, b1)),
               charon::core::error::malformed_packet);
-    EXPECT_EQ(n.reasm.active_slots(), 0U);
-    EXPECT_EQ(n.reasm.stats().fragments_dropped_overlap, 2U);
 
-    // 3. Non-final fragment with length not a multiple of 8 bytes (13 B with MF=1) -> malformed.
+    // 4. Duplicate final fragment (have_final already set) -> overlap reject.
+    EXPECT_EQ(inject_frame(n, build_fragment_frame(k_mac_a, k_mac_b, peer_ip, local_ip, 0x3334U,
+                                                   32U, false, b1)),
+              charon::core::error::ok);
+    EXPECT_EQ(inject_frame(n, build_fragment_frame(k_mac_a, k_mac_b, peer_ip, local_ip, 0x3334U,
+                                                   16U, false, b1)),
+              charon::core::error::malformed_packet);
+
+    // 5. Non-final fragment extending past already-recorded total_length -> overlap reject.
+    EXPECT_EQ(inject_frame(n, build_fragment_frame(k_mac_a, k_mac_b, peer_ip, local_ip, 0x3335U,
+                                                   32U, false, b1)),
+              charon::core::error::ok);
+    EXPECT_EQ(inject_frame(n, build_fragment_frame(k_mac_a, k_mac_b, peer_ip, local_ip, 0x3335U,
+                                                   48U, true, b1)),
+              charon::core::error::malformed_packet);
+    EXPECT_EQ(n.reasm.stats().fragments_dropped_overlap, 5U);
+
+    // 6. Hole-table exhaustion (> k_max_holes = 8 disjoint holes).
+    for (uint16_t k = 1U; k <= 7U; ++k)
+    {
+        EXPECT_EQ(inject_frame(n, build_fragment_frame(k_mac_a, k_mac_b, peer_ip, local_ip, 0x3336U,
+                                                       static_cast<uint16_t>(k * 16U), true, b8)),
+                  charon::core::error::ok);
+    }
+    EXPECT_EQ(inject_frame(n, build_fragment_frame(k_mac_a, k_mac_b, peer_ip, local_ip, 0x3336U,
+                                                   128U, true, b8)),
+              charon::core::error::no_buffer);
+    EXPECT_EQ(n.reasm.stats().fragments_dropped_hole_limit, 1U);
+
+    // 7. Non-final fragment with length not a multiple of 8 bytes (13 B with MF=1) -> malformed.
     const std::array<uint8_t, 13U> unaligned{};
     EXPECT_EQ(inject_frame(n, build_fragment_frame(k_mac_a, k_mac_b, peer_ip, local_ip, 0x4444U, 0U,
                                                    true, unaligned)),
               charon::core::error::malformed_packet);
     EXPECT_EQ(n.reasm.stats().fragments_dropped_malformed, 1U);
 
-    // 4. Oversize fragment extending past k_max_datagram_size (offset 1496 + 16 = 1512 > 1500).
+    // 8. Oversize fragment extending past k_max_datagram_size -> invalid_length.
     EXPECT_EQ(inject_frame(n, build_fragment_frame(k_mac_a, k_mac_b, peer_ip, local_ip, 0x5555U,
                                                    1496U, false, b1)),
-              charon::core::error::no_buffer);
+              charon::core::error::invalid_length);
     EXPECT_EQ(n.reasm.stats().fragments_dropped_oversize, 1U);
 }
 
-TEST(ipv4_reassembly, timeout_eviction_and_table_full_bounds)
+TEST(ipv4_reassembly, oldest_slot_eviction_timeout_and_pool_exhaustion_stats)
 {
     charon::pal::mock::mock_clock clk{1000U};
     const charon::netif::ipv4_address local_ip =
@@ -347,23 +402,51 @@ TEST(ipv4_reassembly, timeout_eviction_and_table_full_bounds)
     const std::array<uint8_t, 16U> chunk{};
     for (uint16_t id = 1U; id <= charon::ipv4::fragment_reassembler::k_max_slots; ++id)
     {
+        clk.advance_ms(10U);
         EXPECT_EQ(inject_frame(n, build_fragment_frame(k_mac_a, k_mac_b, peer_ip, local_ip, id, 0U,
                                                        true, chunk)),
                   charon::core::error::ok);
     }
     EXPECT_EQ(n.reasm.active_slots(), charon::ipv4::fragment_reassembler::k_max_slots);
 
-    // 5th concurrent incomplete datagram returns table_full.
-    EXPECT_EQ(inject_frame(n, build_fragment_frame(k_mac_a, k_mac_b, peer_ip, local_ip, 99U, 0U,
-                                                   true, chunk)),
-              charon::core::error::table_full);
-    EXPECT_EQ(n.reasm.stats().fragments_dropped_table_full, 1U);
-
-    // Advance clock past timeout_ms (5000 ms) -> slots expire automatically on next feed.
-    clk.advance_ms(5000U);
+    // 5th concurrent incomplete datagram evicts the oldest slot (id=1) instead of DoS-pinning.
+    clk.advance_ms(10U);
     EXPECT_EQ(inject_frame(n, build_fragment_frame(k_mac_a, k_mac_b, peer_ip, local_ip, 99U, 0U,
                                                    true, chunk)),
               charon::core::error::ok);
+    EXPECT_EQ(n.reasm.stats().slots_evicted, 1U);
+    EXPECT_EQ(n.reasm.active_slots(), charon::ipv4::fragment_reassembler::k_max_slots);
+
+    // Advance clock past timeout_ms (5000 ms) -> all 4 stale slots expire on expire_timeouts().
+    clk.advance_ms(5000U);
+    EXPECT_EQ(n.reasm.expire_timeouts(), charon::ipv4::fragment_reassembler::k_max_slots);
     EXPECT_EQ(n.reasm.stats().reassembly_timeouts, charon::ipv4::fragment_reassembler::k_max_slots);
-    EXPECT_EQ(n.reasm.active_slots(), 1U);
+    EXPECT_EQ(n.reasm.active_slots(), 0U);
+
+    // Pool exhaustion on completion increments datagrams_dropped_no_buffer.
+    charon::ipv4::header h0{};
+    h0.identification = 0x7777U;
+    h0.flags_fragment = charon::ipv4::k_flag_mf;
+    h0.proto = static_cast<uint8_t>(charon::ipv4::protocol::udp);
+    h0.src = peer_ip;
+    h0.dst = local_ip;
+    EXPECT_EQ(n.reasm.feed(n.nif, h0, chunk).err(), charon::core::error::would_block);
+
+    // Exhaust all 32 packet pool leases.
+    std::vector<charon::core::packet_lease> held;
+    while (true)
+    {
+        charon::core::result<charon::core::packet_lease> l =
+            charon::core::acquire_packet(n.nif.allocator());
+        if (!l.has_value())
+        {
+            break;
+        }
+        held.push_back(std::move(l.value()));
+    }
+
+    charon::ipv4::header h1 = h0;
+    h1.flags_fragment = static_cast<uint16_t>(16U / 8U);
+    EXPECT_EQ(n.reasm.feed(n.nif, h1, chunk).err(), charon::core::error::no_buffer);
+    EXPECT_EQ(n.reasm.stats().datagrams_dropped_no_buffer, 1U);
 }

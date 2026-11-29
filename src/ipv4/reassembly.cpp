@@ -56,7 +56,7 @@ size_t fragment_reassembler::expire_timeouts() noexcept
     return expired;
 }
 
-core::result<core::packet_lease>
+core::result<reassembled_datagram>
 fragment_reassembler::feed(netif::network_interface& nif, const header& hdr,
                            const std::span<const uint8_t> frag_payload) noexcept
 {
@@ -81,16 +81,11 @@ fragment_reassembler::feed(netif::network_interface& nif, const header& hdr,
     if (frag_last > k_max_datagram_size)
     {
         ++m_stats.fragments_dropped_oversize;
-        return core::error::no_buffer;
+        return core::error::invalid_length;
     }
 
     const core::timestamp_ms now_ms = m_clock.now_ms();
     slot* const s = find_or_allocate_slot(nif.id(), hdr, now_ms);
-    if (s == nullptr)
-    {
-        ++m_stats.fragments_dropped_table_full;
-        return core::error::table_full;
-    }
 
     // If final fragment already arrived, a second final fragment or any byte past total_length
     // is an overlap/conflict attack -> discard entire slot.
@@ -123,14 +118,25 @@ fragment_reassembler::feed(netif::network_interface& nif, const header& hdr,
     }
 
     const hole matched = s->holes[match_idx];
-    const bool has_left = (frag_first > matched.first);
-    const bool has_right = (frag_last < matched.last);
 
-    // If splitting this hole creates 2 holes (+1 net), ensure capacity exists before mutating.
+    // If this is the final fragment (MF == 0), verify no bytes were already received beyond
+    // frag_last: the matched hole must reach k_max_datagram_size (so no data exists past it).
+    if (!more_frags && matched.last != k_max_datagram_size)
+    {
+        clear_slot(*s);
+        ++m_stats.fragments_dropped_overlap;
+        return core::error::malformed_packet;
+    }
+
+    const bool has_left = (frag_first > matched.first);
+    // For the final fragment (MF == 0), the tail [frag_last, k_max_datagram_size) is pruned
+    // immediately and does NOT create a right sub-hole.
+    const bool has_right = more_frags && (frag_last < matched.last);
+
     if (has_left && has_right && s->hole_count >= k_max_holes)
     {
         clear_slot(*s);
-        ++m_stats.fragments_dropped_oversize;
+        ++m_stats.fragments_dropped_hole_limit;
         return core::error::no_buffer;
     }
 
@@ -150,42 +156,22 @@ fragment_reassembler::feed(netif::network_interface& nif, const header& hdr,
     }
     else
     {
-        // Hole completely filled: swap-remove.
         s->holes[match_idx] = s->holes[s->hole_count - 1U];
         --s->hole_count;
     }
 
-    // Copy fragment payload bytes into the static reassembly buffer.
+    // Record offset-0 fragment header fields per RFC 791 / RFC 815.
+    if (frag_first == 0U)
+    {
+        s->first_dscp_ecn = hdr.dscp_ecn;
+        s->first_ttl = hdr.ttl;
+    }
+
     std::copy(frag_payload.begin(), frag_payload.end(),
               s->data.begin() + static_cast<std::ptrdiff_t>(frag_first));
 
-    // If this is the final fragment (MF == 0), record total_length and prune/clamp holes beyond it.
     if (!more_frags)
     {
-        // Verify no previously received bytes existed beyond frag_last: if any hole ends at
-        // k_max_datagram_size and starts at frag_last, all bytes >= frag_last were empty.
-        // If there is NO hole covering [frag_last, k_max_datagram_size) when frag_last < max,
-        // then bytes already arrived past this final fragment -> overlap!
-        if (frag_last < k_max_datagram_size)
-        {
-            bool tail_empty = false;
-            for (size_t i = 0U; i < s->hole_count; ++i)
-            {
-                if (s->holes[i].first == frag_last && s->holes[i].last == k_max_datagram_size)
-                {
-                    tail_empty = true;
-                    s->holes[i] = s->holes[s->hole_count - 1U];
-                    --s->hole_count;
-                    break;
-                }
-            }
-            if (!tail_empty)
-            {
-                clear_slot(*s);
-                ++m_stats.fragments_dropped_overlap;
-                return core::error::malformed_packet;
-            }
-        }
         s->have_final = true;
         s->total_length = static_cast<uint16_t>(frag_last);
     }
@@ -200,6 +186,7 @@ fragment_reassembler::feed(netif::network_interface& nif, const header& hdr,
     if (!out_lease.has_value())
     {
         clear_slot(*s);
+        ++m_stats.datagrams_dropped_no_buffer;
         return out_lease.err();
     }
 
@@ -207,14 +194,27 @@ fragment_reassembler::feed(netif::network_interface& nif, const header& hdr,
     if (!dst.has_value())
     {
         clear_slot(*s);
+        ++m_stats.datagrams_dropped_no_buffer;
         return dst.err();
     }
 
     std::copy(s->data.begin(), s->data.begin() + static_cast<std::ptrdiff_t>(s->total_length),
               dst.value().begin());
+
+    header full_hdr{};
+    full_hdr.ihl_bytes = k_min_header_size;
+    full_hdr.dscp_ecn = s->first_dscp_ecn;
+    full_hdr.total_length = static_cast<uint16_t>(k_min_header_size + s->total_length);
+    full_hdr.identification = s->identification;
+    full_hdr.flags_fragment = 0U;
+    full_hdr.ttl = s->first_ttl;
+    full_hdr.proto = s->proto;
+    full_hdr.src = s->src;
+    full_hdr.dst = s->dst;
+
     clear_slot(*s);
     ++m_stats.datagrams_reassembled;
-    return std::move(out_lease.value());
+    return reassembled_datagram{full_hdr, std::move(out_lease.value())};
 }
 
 // ── internal helpers ─────────────────────────────────────────
@@ -232,6 +232,9 @@ fragment_reassembler::find_or_allocate_slot(const core::interface_id if_id, cons
                                             const core::timestamp_ms now_ms) noexcept
 {
     slot* free_slot = nullptr;
+    slot* oldest_slot = &m_slots[0];
+    core::timestamp_ms oldest_age = 0U;
+
     for (slot& s : m_slots)
     {
         if (s.active)
@@ -241,6 +244,12 @@ fragment_reassembler::find_or_allocate_slot(const core::interface_id if_id, cons
             {
                 return &s;
             }
+            const core::timestamp_ms age = now_ms - s.created_ms;
+            if (age >= oldest_age)
+            {
+                oldest_age = age;
+                oldest_slot = &s;
+            }
         }
         else if (free_slot == nullptr)
         {
@@ -248,23 +257,26 @@ fragment_reassembler::find_or_allocate_slot(const core::interface_id if_id, cons
         }
     }
 
+    slot* const chosen = (free_slot != nullptr) ? free_slot : oldest_slot;
     if (free_slot == nullptr)
     {
-        return nullptr;
+        ++m_stats.slots_evicted;
     }
 
-    free_slot->active = true;
-    free_slot->if_id = if_id;
-    free_slot->src = hdr.src;
-    free_slot->dst = hdr.dst;
-    free_slot->identification = hdr.identification;
-    free_slot->proto = hdr.proto;
-    free_slot->have_final = false;
-    free_slot->total_length = 0U;
-    free_slot->created_ms = now_ms;
-    free_slot->holes[0] = hole{0U, static_cast<uint16_t>(k_max_datagram_size)};
-    free_slot->hole_count = 1U;
-    return free_slot;
+    chosen->active = true;
+    chosen->if_id = if_id;
+    chosen->src = hdr.src;
+    chosen->dst = hdr.dst;
+    chosen->identification = hdr.identification;
+    chosen->proto = hdr.proto;
+    chosen->first_dscp_ecn = hdr.dscp_ecn;
+    chosen->first_ttl = hdr.ttl;
+    chosen->have_final = false;
+    chosen->total_length = 0U;
+    chosen->created_ms = now_ms;
+    chosen->holes[0] = hole{0U, static_cast<uint16_t>(k_max_datagram_size)};
+    chosen->hole_count = 1U;
+    return chosen;
 }
 
 } // namespace charon::ipv4
