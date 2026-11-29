@@ -17,3 +17,13 @@ charon_add_test_executable(test_tcp_engine
         charon::ipv4
         charon::tcp
 )
+
+charon_add_test_executable(test_tcp6
+    SOURCES
+        test_tcp6.cpp
+    DEPS
+        charon::eth
+        charon::icmpv6
+        charon::ipv6
+        charon::tcp
+)

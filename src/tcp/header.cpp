@@ -6,6 +6,7 @@
 #include "charon/core/byte_order.hpp"
 #include "charon/core/checksum.hpp"
 #include "charon/ipv4/header.hpp"
+#include "charon/ipv6/header.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -142,6 +143,17 @@ uint16_t compute_ipv4_checksum(const ipv4_endpoints& endpoints,
     return core::internet_checksum_seeded(seed, tcp_segment);
 }
 
+uint16_t compute_ipv6_checksum(const ipv6_endpoints& endpoints,
+                               const std::span<const uint8_t> tcp_segment) noexcept
+{
+    core::checksum_accumulator acc;
+    ipv6::add_pseudo_header(acc, endpoints.src, endpoints.dst,
+                            static_cast<uint8_t>(ipv6::next_header::tcp),
+                            static_cast<uint32_t>(tcp_segment.size()));
+    acc.add_bytes(tcp_segment);
+    return acc.finalize();
+}
+
 size_t encoded_options_size(const tcp_options& opts) noexcept
 {
     const size_t raw = raw_options_size(opts);
@@ -151,27 +163,12 @@ size_t encoded_options_size(const tcp_options& opts) noexcept
 
 // ── segment header codec ─────────────────────────────────────
 
-core::result<header> parse_header(const ipv4_endpoints& endpoints,
-                                  const std::span<const uint8_t> tcp_segment) noexcept
+namespace
 {
-    if (tcp_segment.size() < k_min_header_size ||
-        tcp_segment.size() > std::numeric_limits<uint16_t>::max())
-    {
-        return core::error::invalid_length;
-    }
 
-    const uint8_t data_offset_words = static_cast<uint8_t>(tcp_segment[12] >> 4U);
-    const size_t header_len = static_cast<size_t>(data_offset_words) * 4U;
-    if (header_len < k_min_header_size || header_len > tcp_segment.size())
-    {
-        return core::error::invalid_length;
-    }
-
-    if (compute_ipv4_checksum(endpoints, tcp_segment) != 0U)
-    {
-        return core::error::bad_checksum;
-    }
-
+[[nodiscard]] core::result<header> parse_header_verified(const std::span<const uint8_t> tcp_segment,
+                                                         const size_t header_len) noexcept
+{
     header hdr{};
     hdr.src_port = core::load_be16(tcp_segment.subspan<0U, 2U>());
     hdr.dst_port = core::load_be16(tcp_segment.subspan<2U, 2U>());
@@ -196,8 +193,8 @@ core::result<header> parse_header(const ipv4_endpoints& endpoints,
     return hdr;
 }
 
-core::result<size_t> write_segment_header(const header& hdr, const ipv4_endpoints& endpoints,
-                                          const std::span<uint8_t> tcp_segment) noexcept
+[[nodiscard]] core::result<size_t>
+write_header_fields(const header& hdr, const std::span<uint8_t> tcp_segment) noexcept
 {
     const size_t opt_len = encoded_options_size(hdr.options);
     if (opt_len > k_max_options_size)
@@ -275,9 +272,83 @@ core::result<size_t> write_segment_header(const header& hdr, const ipv4_endpoint
         }
     }
 
+    return header_len;
+}
+
+} // namespace
+
+core::result<header> parse_header(const ipv4_endpoints& endpoints,
+                                  const std::span<const uint8_t> tcp_segment) noexcept
+{
+    if (tcp_segment.size() < k_min_header_size ||
+        tcp_segment.size() > std::numeric_limits<uint16_t>::max())
+    {
+        return core::error::invalid_length;
+    }
+
+    const uint8_t data_offset_words = static_cast<uint8_t>(tcp_segment[12] >> 4U);
+    const size_t header_len = static_cast<size_t>(data_offset_words) * 4U;
+    if (header_len < k_min_header_size || header_len > tcp_segment.size())
+    {
+        return core::error::invalid_length;
+    }
+
+    if (compute_ipv4_checksum(endpoints, tcp_segment) != 0U)
+    {
+        return core::error::bad_checksum;
+    }
+
+    return parse_header_verified(tcp_segment, header_len);
+}
+
+core::result<header> parse_header(const ipv6_endpoints& endpoints,
+                                  const std::span<const uint8_t> tcp_segment) noexcept
+{
+    if (tcp_segment.size() < k_min_header_size ||
+        tcp_segment.size() > std::numeric_limits<uint16_t>::max())
+    {
+        return core::error::invalid_length;
+    }
+
+    const uint8_t data_offset_words = static_cast<uint8_t>(tcp_segment[12] >> 4U);
+    const size_t header_len = static_cast<size_t>(data_offset_words) * 4U;
+    if (header_len < k_min_header_size || header_len > tcp_segment.size())
+    {
+        return core::error::invalid_length;
+    }
+
+    if (compute_ipv6_checksum(endpoints, tcp_segment) != 0U)
+    {
+        return core::error::bad_checksum;
+    }
+
+    return parse_header_verified(tcp_segment, header_len);
+}
+
+core::result<size_t> write_segment_header(const header& hdr, const ipv4_endpoints& endpoints,
+                                          const std::span<uint8_t> tcp_segment) noexcept
+{
+    const core::result<size_t> header_len = write_header_fields(hdr, tcp_segment);
+    if (!header_len.has_value())
+    {
+        return header_len.err();
+    }
     const uint16_t csum = compute_ipv4_checksum(endpoints, tcp_segment);
     core::store_be16(tcp_segment.subspan<16U, 2U>(), csum);
-    return header_len;
+    return header_len.value();
+}
+
+core::result<size_t> write_segment_header(const header& hdr, const ipv6_endpoints& endpoints,
+                                          const std::span<uint8_t> tcp_segment) noexcept
+{
+    const core::result<size_t> header_len = write_header_fields(hdr, tcp_segment);
+    if (!header_len.has_value())
+    {
+        return header_len.err();
+    }
+    const uint16_t csum = compute_ipv6_checksum(endpoints, tcp_segment);
+    core::store_be16(tcp_segment.subspan<16U, 2U>(), csum);
+    return header_len.value();
 }
 
 } // namespace charon::tcp

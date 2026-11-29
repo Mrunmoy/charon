@@ -8,9 +8,11 @@ charon_add_module(charon_tcp
         header.cpp
         rtt.cpp
         tcp_layer.cpp
+        tcp6_layer.cpp
     PUBLIC_DEPS
         charon::core
         charon::ipv4
+        charon::ipv6
         charon::netif
         charon::pal
     PRIVATE_DEPS
