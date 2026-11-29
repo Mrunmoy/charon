@@ -68,6 +68,8 @@ def run_cmd(cmd: list[str], timeout: float = 10.0) -> subprocess.CompletedProces
 
 def setup_isolated_bridge_topology() -> None:
     """Create isolated br0(tap0 + veth0) <-> veth1(10.77.1.1/24) inside the netns."""
+    for dev in ("veth1.100", "veth1", "veth0", "tap0", "br0"):
+        run_cmd(["ip", "link", "del", dev])
     for cmd in (
         ["ip", "link", "set", "lo", "up"],
         ["ip", "link", "add", "br0", "type", "bridge"],

@@ -67,6 +67,8 @@ def run_cmd(cmd: list[str], timeout: float = 10.0) -> subprocess.CompletedProces
 
 
 def setup_isolated_tap(tap_name: str, linux_cidr: str) -> None:
+    for dev in ("veth1.100", "veth1", "veth0", tap_name, "br0"):
+        run_cmd(["ip", "link", "del", dev])
     for cmd in (
         ["ip", "link", "set", "lo", "up"],
         ["ip", "tuntap", "add", "dev", tap_name, "mode", "tap"],
