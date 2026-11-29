@@ -78,11 +78,15 @@ struct ipv4_stats
     uint32_t rx_bad_checksum{0};      ///< Datagrams dropped for invalid header checksum.
     uint32_t rx_filtered{0};          ///< Datagrams dropped for non-matching destination IP.
     uint32_t rx_unhandled{0};         ///< Valid datagrams with no registered protocol handler.
-    uint32_t rx_fragments_dropped{0}; ///< Fragmented datagrams dropped (reassembly not enabled).
-    uint32_t tx_sent{0};              ///< Datagrams transmitted immediately over Ethernet.
+    uint32_t rx_fragments_dropped{0}; ///< Fragmented datagrams dropped (disabled or rejected).
+    uint32_t rx_reassembled{0};       ///< Fragmented datagrams successfully reassembled.
+    uint32_t tx_sent{0};              ///< Datagrams/fragments transmitted immediately over L2.
+    uint32_t tx_fragments{0};         ///< Outbound IPv4 fragments generated when DF=0.
     uint32_t tx_queued_arp{0};        ///< Datagrams queued in ARP pending buffer awaiting MAC.
     uint32_t tx_errors{0};            ///< Outbound encapsulation, routing, or TX failures.
 };
+
+class fragment_reassembler;
 
 /// @brief Layer-3 IPv4 packet processor and transmitter with static protocol dispatch table.
 class ipv4_layer final : public eth::ethertype_handler
@@ -125,11 +129,16 @@ public:
     /// @param filter Pointer to filter (may be nullptr to detach; must outlive layer).
     void set_multicast_filter(const multicast_filter* filter) noexcept;
 
+    /// @brief Attach or detach an RFC 815 IPv4 fragment reassembler.
+    /// @param reassembler Pointer to reassembler (may be nullptr to drop all fragments).
+    void set_reassembler(fragment_reassembler* reassembler) noexcept;
+
     // ── data path ────────────────────────────────────────────
 
     /// @brief Encapsulate @p payload in an IPv4 header, resolve next-hop L2 MAC, and transmit.
     /// @param nif Outbound network interface.
-    /// @param params Destination IP, protocol, TTL, and DF flag.
+    /// @param params Destination IP, protocol, TTL, and DF flag (when DF=false and payload exceeds
+    ///               MTU, fragments automatically into 8-byte-aligned IPv4 fragments).
     /// @param payload Owned packet buffer with headroom >= Ethernet + IPv4 header size (34 bytes).
     /// @return @ref core::error::ok if sent or queued for ARP, @ref core::error::unreachable if
     ///         off-subnet with no gateway, or an underlying headroom/ARP/Ethernet error.
@@ -156,6 +165,15 @@ private:
 
     // ── helpers ──────────────────────────────────────────────
 
+    [[nodiscard]] core::error send_encapsulated(netif::network_interface& nif,
+                                                netif::ipv4_address dst,
+                                                netif::ipv4_address next_hop, bool is_bcast,
+                                                bool is_mcast, core::packet_lease packet) noexcept;
+    [[nodiscard]] core::error transmit_fragmented(netif::network_interface& nif,
+                                                  const tx_params& params,
+                                                  netif::ipv4_address next_hop, bool is_bcast,
+                                                  bool is_mcast, size_t max_datagram,
+                                                  std::span<const uint8_t> data) noexcept;
     [[nodiscard]] bool accept_destination(const netif::network_interface& nif,
                                           netif::ipv4_address dst) const noexcept;
     [[nodiscard]] protocol_handler** cached_slot(uint8_t proto) noexcept;
@@ -165,6 +183,7 @@ private:
     eth::ethernet_layer& m_eth;
     arp::arp_layer& m_arp;
     const multicast_filter* m_multicast_filter{nullptr};
+    fragment_reassembler* m_reassembler{nullptr};
     std::array<handler_entry, k_max_handlers> m_handlers{};
     protocol_handler* m_icmp_handler{nullptr};
     protocol_handler* m_tcp_handler{nullptr};

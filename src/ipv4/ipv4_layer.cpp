@@ -3,6 +3,8 @@
 
 #include "charon/ipv4/ipv4_layer.hpp"
 
+#include "charon/ipv4/reassembly.hpp"
+
 #include <algorithm>
 #include <utility>
 
@@ -83,6 +85,11 @@ void ipv4_layer::set_multicast_filter(const multicast_filter* const filter) noex
     m_multicast_filter = filter;
 }
 
+void ipv4_layer::set_reassembler(fragment_reassembler* const reassembler) noexcept
+{
+    m_reassembler = reassembler;
+}
+
 // ── data path ────────────────────────────────────────────────
 
 core::error ipv4_layer::transmit(netif::network_interface& nif, const tx_params& params,
@@ -96,7 +103,7 @@ core::error ipv4_layer::transmit(netif::network_interface& nif, const tx_params&
 
     const size_t max_datagram = std::min<size_t>(nif.mtu(), eth::k_max_payload_size);
     const size_t total_len = k_min_header_size + payload->length();
-    if (total_len > max_datagram)
+    if (total_len > max_datagram && params.dont_fragment)
     {
         ++m_stats.tx_errors;
         return core::error::invalid_length;
@@ -129,6 +136,12 @@ core::error ipv4_layer::transmit(netif::network_interface& nif, const tx_params&
         }
     }
 
+    if (total_len > max_datagram)
+    {
+        return transmit_fragmented(nif, params, next_hop, is_bcast, is_mcast, max_datagram,
+                                   payload->data());
+    }
+
     core::result<std::span<uint8_t>> hdr_span = payload->prepend(k_min_header_size);
     if (!hdr_span)
     {
@@ -154,61 +167,7 @@ core::error ipv4_layer::transmit(netif::network_interface& nif, const tx_params&
         return write_err;
     }
 
-    if (is_bcast)
-    {
-        const eth::tx_params eth_tx{netif::mac_address::broadcast(), eth::ethertype::ipv4};
-        const core::error tx_err = m_eth.transmit(nif, eth_tx, std::move(payload));
-        if (tx_err != core::error::ok)
-        {
-            ++m_stats.tx_errors;
-            return tx_err;
-        }
-        ++m_stats.tx_sent;
-        return core::error::ok;
-    }
-
-    if (is_mcast)
-    {
-        const eth::tx_params eth_tx{multicast_mac_for(params.dst), eth::ethertype::ipv4};
-        const core::error tx_err = m_eth.transmit(nif, eth_tx, std::move(payload));
-        if (tx_err != core::error::ok)
-        {
-            ++m_stats.tx_errors;
-            return tx_err;
-        }
-        ++m_stats.tx_sent;
-        return core::error::ok;
-    }
-
-    const core::result<netif::mac_address> resolved = m_arp.resolve(nif, next_hop);
-    if (resolved)
-    {
-        const eth::tx_params eth_tx{resolved.value(), eth::ethertype::ipv4};
-        const core::error tx_err = m_eth.transmit(nif, eth_tx, std::move(payload));
-        if (tx_err != core::error::ok)
-        {
-            ++m_stats.tx_errors;
-            return tx_err;
-        }
-        ++m_stats.tx_sent;
-        return core::error::ok;
-    }
-
-    if (resolved.err() == core::error::would_block)
-    {
-        const core::error q_err =
-            m_arp.enqueue_pending(nif, {next_hop, eth::ethertype::ipv4, std::move(payload)});
-        if (q_err != core::error::ok)
-        {
-            ++m_stats.tx_errors;
-            return q_err;
-        }
-        ++m_stats.tx_queued_arp;
-        return core::error::ok;
-    }
-
-    ++m_stats.tx_errors;
-    return resolved.err();
+    return send_encapsulated(nif, params.dst, next_hop, is_bcast, is_mcast, std::move(payload));
 }
 
 // ── ethertype_handler interface ──────────────────────────────
@@ -256,8 +215,53 @@ core::error ipv4_layer::on_eth_payload(netif::network_interface& nif,
 
     if (hdr.is_fragment())
     {
-        ++m_stats.rx_fragments_dropped;
-        return core::error::unsupported_protocol;
+        if (m_reassembler == nullptr)
+        {
+            ++m_stats.rx_fragments_dropped;
+            return core::error::unsupported_protocol;
+        }
+
+        const core::error trim_err = payload->trim(hdr.total_length);
+        if (trim_err != core::error::ok)
+        {
+            ++m_stats.rx_malformed;
+            return trim_err;
+        }
+        const core::error pull_err = payload->pull(hdr.ihl_bytes);
+        if (pull_err != core::error::ok)
+        {
+            ++m_stats.rx_malformed;
+            return pull_err;
+        }
+
+        core::result<core::packet_lease> reassembled =
+            m_reassembler->feed(nif, hdr, payload->data());
+        if (!reassembled.has_value())
+        {
+            if (reassembled.err() == core::error::would_block)
+            {
+                return core::error::ok;
+            }
+            ++m_stats.rx_fragments_dropped;
+            return reassembled.err();
+        }
+
+        ++m_stats.rx_reassembled;
+        header full_hdr = hdr;
+        full_hdr.ihl_bytes = k_min_header_size;
+        full_hdr.flags_fragment = 0U;
+        full_hdr.total_length =
+            static_cast<uint16_t>(k_min_header_size + reassembled.value()->length());
+
+        protocol_handler* const handler = find_handler(full_hdr.proto);
+        if (handler == nullptr)
+        {
+            ++m_stats.rx_unhandled;
+            return core::error::unsupported_protocol;
+        }
+
+        ++m_stats.rx_dispatched;
+        return handler->on_ipv4_payload(nif, full_hdr, std::move(reassembled.value()));
     }
 
     // Trim any trailing Ethernet minimum-frame padding beyond IPv4 total_length.
@@ -287,6 +291,145 @@ core::error ipv4_layer::on_eth_payload(netif::network_interface& nif,
 }
 
 // ── helpers ──────────────────────────────────────────────────
+
+core::error ipv4_layer::send_encapsulated(netif::network_interface& nif,
+                                          const netif::ipv4_address dst,
+                                          const netif::ipv4_address next_hop, const bool is_bcast,
+                                          const bool is_mcast, core::packet_lease packet) noexcept
+{
+    if (is_bcast)
+    {
+        const eth::tx_params eth_tx{netif::mac_address::broadcast(), eth::ethertype::ipv4};
+        const core::error tx_err = m_eth.transmit(nif, eth_tx, std::move(packet));
+        if (tx_err != core::error::ok)
+        {
+            ++m_stats.tx_errors;
+            return tx_err;
+        }
+        ++m_stats.tx_sent;
+        return core::error::ok;
+    }
+
+    if (is_mcast)
+    {
+        const eth::tx_params eth_tx{multicast_mac_for(dst), eth::ethertype::ipv4};
+        const core::error tx_err = m_eth.transmit(nif, eth_tx, std::move(packet));
+        if (tx_err != core::error::ok)
+        {
+            ++m_stats.tx_errors;
+            return tx_err;
+        }
+        ++m_stats.tx_sent;
+        return core::error::ok;
+    }
+
+    const core::result<netif::mac_address> resolved = m_arp.resolve(nif, next_hop);
+    if (resolved)
+    {
+        const eth::tx_params eth_tx{resolved.value(), eth::ethertype::ipv4};
+        const core::error tx_err = m_eth.transmit(nif, eth_tx, std::move(packet));
+        if (tx_err != core::error::ok)
+        {
+            ++m_stats.tx_errors;
+            return tx_err;
+        }
+        ++m_stats.tx_sent;
+        return core::error::ok;
+    }
+
+    if (resolved.err() == core::error::would_block)
+    {
+        const core::error q_err =
+            m_arp.enqueue_pending(nif, {next_hop, eth::ethertype::ipv4, std::move(packet)});
+        if (q_err != core::error::ok)
+        {
+            ++m_stats.tx_errors;
+            return q_err;
+        }
+        ++m_stats.tx_queued_arp;
+        return core::error::ok;
+    }
+
+    ++m_stats.tx_errors;
+    return resolved.err();
+}
+
+core::error ipv4_layer::transmit_fragmented(netif::network_interface& nif, const tx_params& params,
+                                            const netif::ipv4_address next_hop, const bool is_bcast,
+                                            const bool is_mcast, const size_t max_datagram,
+                                            const std::span<const uint8_t> data) noexcept
+{
+    if (max_datagram < k_min_header_size + 8U)
+    {
+        ++m_stats.tx_errors;
+        return core::error::invalid_length;
+    }
+
+    const size_t max_frag_payload = ((max_datagram - k_min_header_size) / 8U) * 8U;
+    const uint16_t frag_id = m_next_id++;
+    const netif::ipv4_address src_ip = nif.ipv4().address;
+
+    size_t offset = 0U;
+    while (offset < data.size())
+    {
+        const size_t chunk = std::min(max_frag_payload, data.size() - offset);
+        const bool more_frags = (offset + chunk) < data.size();
+
+        core::result<core::packet_lease> frag_lease = core::acquire_packet(nif.allocator());
+        if (!frag_lease.has_value())
+        {
+            ++m_stats.tx_errors;
+            return frag_lease.err();
+        }
+
+        core::result<std::span<uint8_t>> frag_body = frag_lease.value()->append(chunk);
+        if (!frag_body.has_value())
+        {
+            ++m_stats.tx_errors;
+            return frag_body.err();
+        }
+        std::copy(data.begin() + static_cast<std::ptrdiff_t>(offset),
+                  data.begin() + static_cast<std::ptrdiff_t>(offset + chunk),
+                  frag_body.value().begin());
+
+        core::result<std::span<uint8_t>> hdr_span = frag_lease.value()->prepend(k_min_header_size);
+        if (!hdr_span.has_value())
+        {
+            ++m_stats.tx_errors;
+            return hdr_span.err();
+        }
+
+        header hdr{};
+        hdr.ihl_bytes = k_min_header_size;
+        hdr.dscp_ecn = params.dscp_ecn;
+        hdr.total_length = static_cast<uint16_t>(k_min_header_size + chunk);
+        hdr.identification = frag_id;
+        hdr.flags_fragment = static_cast<uint16_t>((more_frags ? k_flag_mf : 0U) |
+                                                   static_cast<uint16_t>(offset / 8U));
+        hdr.ttl = params.ttl;
+        hdr.proto = static_cast<uint8_t>(params.proto);
+        hdr.src = src_ip;
+        hdr.dst = params.dst;
+
+        const core::error write_err = write_header(hdr, hdr_span.value());
+        if (write_err != core::error::ok)
+        {
+            ++m_stats.tx_errors;
+            return write_err;
+        }
+
+        const core::error tx_err = send_encapsulated(nif, params.dst, next_hop, is_bcast, is_mcast,
+                                                     std::move(frag_lease.value()));
+        if (tx_err != core::error::ok)
+        {
+            return tx_err;
+        }
+        ++m_stats.tx_fragments;
+        offset += chunk;
+    }
+
+    return core::error::ok;
+}
 
 bool ipv4_layer::accept_destination(const netif::network_interface& nif,
                                     const netif::ipv4_address dst) const noexcept
