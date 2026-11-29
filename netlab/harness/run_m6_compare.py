@@ -301,7 +301,6 @@ def benchmark_stack(
         f_mbps = round((32768 * 8.0) / (max(f_ms, 0.001) * 1000.0), 2)
         res["tcp_fault_netem_32k"] = {"passed": f_ok, "elapsed_ms": round(f_ms, 2), "mbps": f_mbps, "detail": f_msg}
 
-        time.sleep(0.05)
         ok_exit, msg_exit, cpu_s = stop_device(proc, stderr_file)
         if not ok_exit:
             res["error"] = f"exit failed: {msg_exit}"
@@ -310,12 +309,15 @@ def benchmark_stack(
         metrics = json.loads(metrics_file.read_text(encoding="utf-8"))
         rss_raw = metrics.get("resources", {}).get("rss_kib")
         rss_valid = isinstance(rss_raw, int) and rss_raw > 0
+        te_m = metrics.get("tcp_echo", {})
         res["resources"] = {
             "rss_kib": rss_raw if rss_valid else None,
             "cpu_s": round(cpu_s, 3),
             "rx_errors": int(metrics.get("rx_errors", -1)),
-            "tcp_overflow_drops": int(metrics.get("tcp_echo", {}).get("overflow_drops", -1)),
+            "tcp_overflow_drops": int(te_m.get("overflow_drops", 0)) if label == "charon" else None,
+            "tcp_rx_stalls": int(te_m.get("rx_stalls", 0)) if label == "lwip" else None,
         }
+        overflow_ok = (res["resources"]["tcp_overflow_drops"] == 0) if label == "charon" else True
         res["passed"] = (
             icmp_ok
             and udp_ok
@@ -324,7 +326,7 @@ def benchmark_stack(
             and f_ok
             and rss_valid
             and res["resources"]["rx_errors"] == 0
-            and res["resources"]["tcp_overflow_drops"] == 0
+            and overflow_ok
         )
         return res
     finally:

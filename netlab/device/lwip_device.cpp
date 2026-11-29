@@ -11,6 +11,7 @@
 #include "charon/core/error.hpp"
 #include "charon/core/result.hpp"
 #include "charon/pal/linux_platform.hpp"
+#include "pattern.hpp"
 
 extern "C"
 {
@@ -185,14 +186,7 @@ struct device_config
     std::string_view metrics_out{};
 };
 
-[[nodiscard]] uint8_t pattern_byte(const uint32_t seed, const uint32_t offset) noexcept
-{
-    uint32_t x = seed ^ (offset * 2654435761U);
-    x ^= x >> 16U;
-    x *= 0x7FEB352DU;
-    x ^= x >> 15U;
-    return static_cast<uint8_t>(x & 0xFFU);
-}
+using charon::netlab::pattern_byte;
 
 [[nodiscard]] charon::core::result<uint64_t> read_self_rss_kib() noexcept
 {
@@ -346,10 +340,11 @@ struct tcp_echo_server
     uint64_t closed_conns{0U};
     uint64_t rx_bytes{0U};
     uint64_t tx_bytes{0U};
-    uint64_t overflow_drops{0U};
+    uint64_t rx_stalls{0U};
     uint64_t slot_exhausted{0U};
     uint64_t send_errors{0U};
     uint64_t close_errors{0U};
+    uint64_t aborted_conns{0U};
 
     [[nodiscard]] slot* alloc_slot(struct tcp_pcb* const pcb) noexcept
     {
@@ -369,11 +364,11 @@ struct tcp_echo_server
         return nullptr;
     }
 
-    void flush_slot(slot& s) noexcept
+    [[nodiscard]] err_t flush_slot(slot& s) noexcept
     {
         if (!s.in_use || s.pcb == nullptr)
         {
-            return;
+            return ERR_OK;
         }
         bool wrote = false;
         while (s.len > 0U)
@@ -402,7 +397,7 @@ struct tcp_echo_server
                 s.pcb = nullptr;
                 s.in_use = false;
                 ++closed_conns;
-                return;
+                return ERR_ABRT;
             }
             s.head = (s.head + chunk) % k_pending_cap;
             s.len -= chunk;
@@ -431,8 +426,10 @@ struct tcp_echo_server
             {
                 ++close_errors;
                 tcp_abort(closing);
+                return ERR_ABRT;
             }
         }
+        return ERR_OK;
     }
 
     void service() noexcept
@@ -441,7 +438,10 @@ struct tcp_echo_server
         {
             if (s.in_use)
             {
-                flush_slot(s);
+                if (flush_slot(s) == ERR_ABRT)
+                {
+                    ++aborted_conns;
+                }
             }
         }
     }
@@ -452,7 +452,7 @@ struct tcp_echo_server
         auto* const s = static_cast<slot*>(arg);
         if (s != nullptr && s->owner != nullptr)
         {
-            s->owner->flush_slot(*s);
+            return s->owner->flush_slot(*s);
         }
         return ERR_OK;
     }
@@ -471,7 +471,7 @@ struct tcp_echo_server
         }
     }
 
-    static err_t on_recv(void* const arg, struct tcp_pcb* const pcb, struct pbuf* const p,
+    static err_t on_recv(void* const arg, struct tcp_pcb* const /*pcb*/, struct pbuf* const p,
                          const err_t err) noexcept
     {
         auto* const s = static_cast<slot*>(arg);
@@ -489,20 +489,24 @@ struct tcp_echo_server
             {
                 pbuf_free(p);
             }
-            return err;
+            return ERR_OK;
         }
         if (p == nullptr)
         {
             s->peer_closed = true;
-            s->owner->flush_slot(*s);
-            return ERR_OK;
+            return s->owner->flush_slot(*s);
         }
 
         const size_t free_sp = k_pending_cap - s->len;
         if (p->tot_len > free_sp)
         {
             // Backpressure: ask lwIP to hold the pbuf and stall the TCP receive window.
-            s->owner->flush_slot(*s);
+            ++s->owner->rx_stalls;
+            if (s->owner->flush_slot(*s) == ERR_ABRT)
+            {
+                pbuf_free(p);
+                return ERR_ABRT;
+            }
             return ERR_MEM;
         }
 
@@ -510,20 +514,18 @@ struct tcp_echo_server
         for (const struct pbuf* cur = p; cur != nullptr; cur = cur->next)
         {
             const auto* const bytes = static_cast<const uint8_t*>(cur->payload);
-            for (u16_t i = 0U; i < cur->len; ++i)
+            const size_t seg_len = cur->len;
+            const size_t tail = (s->head + s->len) % k_pending_cap;
+            const size_t first = std::min(seg_len, k_pending_cap - tail);
+            std::memcpy(s->buf.data() + tail, bytes, first);
+            if (seg_len > first)
             {
-                s->buf[(s->head + s->len) % k_pending_cap] = bytes[i];
-                ++s->len;
+                std::memcpy(s->buf.data(), bytes + first, seg_len - first);
             }
+            s->len += seg_len;
         }
         pbuf_free(p);
-        s->owner->flush_slot(*s);
-        // Note: pcb may have been closed inside flush_slot if peer_closed was already set.
-        if (pcb == nullptr)
-        {
-            return ERR_OK;
-        }
-        return ERR_OK;
+        return s->owner->flush_slot(*s);
     }
 
     static err_t on_accept(void* const arg, struct tcp_pcb* const newpcb, const err_t err) noexcept
@@ -661,7 +663,7 @@ struct tcp_client_state
             }
             cli->failed = true;
             cli->done = true;
-            return err;
+            return ERR_OK;
         }
         if (p == nullptr)
         {
@@ -696,12 +698,13 @@ struct tcp_client_state
             tcp_sent(tpcb, nullptr);
             tcp_err(tpcb, nullptr);
             cli->pcb = nullptr;
+            cli->done = true;
             if (tcp_close(tpcb) != ERR_OK)
             {
                 cli->failed = true;
                 tcp_abort(tpcb);
+                return ERR_ABRT;
             }
-            cli->done = true;
         }
         return ERR_OK;
     }
@@ -901,7 +904,7 @@ struct tcp_client_state
         "    \"closed_conns\": %llu,\n"
         "    \"rx_bytes\": %llu,\n"
         "    \"tx_bytes\": %llu,\n"
-        "    \"overflow_drops\": %llu,\n"
+        "    \"rx_stalls\": %llu,\n"
         "    \"slot_exhausted\": %llu,\n"
         "    \"send_errors\": %llu,\n"
         "    \"close_errors\": %llu\n"
@@ -931,7 +934,7 @@ struct tcp_client_state
         static_cast<unsigned long long>(tcp_srv.closed_conns),
         static_cast<unsigned long long>(tcp_srv.rx_bytes),
         static_cast<unsigned long long>(tcp_srv.tx_bytes),
-        static_cast<unsigned long long>(tcp_srv.overflow_drops),
+        static_cast<unsigned long long>(tcp_srv.rx_stalls),
         static_cast<unsigned long long>(tcp_srv.slot_exhausted),
         static_cast<unsigned long long>(tcp_srv.send_errors),
         static_cast<unsigned long long>(tcp_srv.close_errors),
@@ -953,8 +956,15 @@ int main(const int argc, char* const* const argv)
         return 2;
     }
 
-    std::signal(SIGINT, on_signal);
-    std::signal(SIGTERM, on_signal);
+    struct sigaction sa{};
+    sa.sa_handler = on_signal;
+    if (::sigemptyset(&sa.sa_mask) != 0 || ::sigaction(SIGINT, &sa, nullptr) != 0 ||
+        ::sigaction(SIGTERM, &sa, nullptr) != 0)
+    {
+        std::fprintf(stderr, "lwip_device: failed to install signal handlers: %s\n",
+                     std::strerror(errno));
+        return 1;
+    }
 
     charon::pal::linux_adapter::linux_clock clk{};
     charon::pal::linux_adapter::linux_tap_driver tap{cfg.mac};
@@ -1002,6 +1012,10 @@ int main(const int argc, char* const* const argv)
         struct tcp_pcb* const raw = tcp_new();
         if (raw == nullptr || tcp_bind(raw, IP_ADDR_ANY, cfg.tcp_echo_port) != ERR_OK)
         {
+            if (raw != nullptr && tcp_close(raw) != ERR_OK)
+            {
+                tcp_abort(raw);
+            }
             std::fprintf(stderr, "lwip_device: failed to bind TCP echo port %u\n",
                          static_cast<unsigned>(cfg.tcp_echo_port));
             return 1;
@@ -1009,6 +1023,10 @@ int main(const int argc, char* const* const argv)
         tcp_listen_pcb = tcp_listen_with_backlog(raw, TCP_DEFAULT_LISTEN_BACKLOG);
         if (tcp_listen_pcb == nullptr)
         {
+            if (tcp_close(raw) != ERR_OK)
+            {
+                tcp_abort(raw);
+            }
             std::fprintf(stderr, "lwip_device: tcp_listen failed\n");
             return 1;
         }
