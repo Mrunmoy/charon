@@ -82,3 +82,18 @@ Keeping the clean runtime-polymorphic SOLID architecture was chosen over moving 
 - **Full-Stack UDP TX (64 B / 1024 B):** `charon` **`65.6` / 107 ns** vs `lwIP` `77.3` / **103 ns** (`charon` **1.18× faster** on 64 B, within 4 ns on 1024 B).
 - **Full-Stack ARP Request → Reply:** `charon 108 ns (9.23 M pkt/s)` vs `lwIP 63.5 ns`.
 - **ARM Cortex-M4F Flash:** **`41,710 B` (`40.7 KiB`)**, **0 B** static RAM, **0** forbidden symbols across 16 archives, **106/106** tests passing under Debug + ASan/UBSan.
+
+## Single-Caller Inline Codecs & O(1) Ethernet ARP Dispatch (PR #25)
+
+### Changes
+- **Single-check fixed-extent ARP codec** (`src/arp/include/charon/arp/packet.hpp`, `src/arp/packet.cpp`): Replaced 18 per-field `byte_reader`/`byte_writer` checks across `arp::parse_packet` and `arp::write_packet` with single upfront `< k_packet_size` guards and named-offset `std::span<const uint8_t, k_packet_size>` / `std::span<uint8_t, k_packet_size>` accesses.
+- **O(1) Ethernet ARP handler cache** (`src/eth/include/charon/eth/ethernet_layer.hpp`, `src/eth/ethernet_layer.cpp`, `src/eth/tests/test_eth.cpp`): Added `m_arp_handler` alongside `m_ipv4_handler` unified through `cached_slot(uint16_t)` (non-const and `const` overloads, +8 B in `sizeof(eth::ethernet_layer)` → 176 B) and extended cache register/unregister/re-register unit test coverage to ARP.
+- **Inlined single-caller hot-path codecs** (`eth/frame.hpp`, `ipv4/header.hpp`, `udp/header.hpp`, `icmp/packet.hpp`, `arp/packet.hpp`): Moved single-caller wire codecs (`eth::parse_header`/`write_header`, `ipv4::parse_header`/`write_header`, `udp::parse_header`/`write_segment_header`, `icmp::parse_header`, `arp::parse_packet`) inline into their public headers, consolidated shared wire-offset constants into `detail::` namespaces, and deleted the now-unneeded `src/eth/frame.cpp` and `src/ipv4/header.cpp` translation units. Multi-caller helpers (`arp::write_packet`, `icmp::write_message_header`, `udp::compute_ipv4_checksum`) remain out-of-line.
+
+### Measured Impact (same host/compilers as PR #22, 5-run CPU medians)
+- **ARM Cortex-M4F Flash:** Shrank by **708 B** from `41,710 B` (`40.7 KiB`) down to **`41,002 B` (`40.0 KiB`)** (`libcharon_arp.a` -540 B, `libcharon_ipv4.a` -88 B, `libcharon_udp.a` -68 B, `libcharon_eth.a` -8 B, `libcharon_icmp.a` -4 B), **0 B** static RAM, **0** forbidden symbols across 16 archives, **106/106** tests passing under Debug + ASan/UBSan.
+- **Full-Stack UDP RX (64 B):** `charon 75.8 ns (13.19 M pkt/s)` vs `lwIP 67.6 ns` — within **8.2 ns (1.12×)**.
+- **Full-Stack UDP TX (64 B / 1024 B):** `charon` **`63.7 / 111 ns`** vs `lwIP` `81.2 / 130 ns` (**`charon` 1.27× / 1.17× faster**).
+- **Full-Stack ICMPv4 Echo (64 B):** `charon 123 ns (8.11 M pkt/s)` vs `lwIP 101 ns` (**1.22×**, down from 1.38× in PR #24).
+- **Full-Stack ARP Request → Reply:** `charon 104 ns (9.62 M pkt/s)` vs `lwIP 57.7 ns` (note: earlier quiet runs measured `89.4 ns` vs `58.1 ns`; host turbo scaling introduces ~10–15 ns run-to-run variance).
+- **Full-Stack TCP Echo (512 B / 1024 B):** `charon 760 / 853 ns` vs `lwIP 729 / 1009 ns` — near parity (~1.05× across repeated runs; the `1009 ns` lwIP 1024 B reading reflects host frequency-scaling noise rather than a PR #25 speedup).

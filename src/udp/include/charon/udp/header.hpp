@@ -6,12 +6,16 @@
 
 #pragma once
 
+#include "charon/core/byte_order.hpp"
+#include "charon/core/checksum.hpp"
 #include "charon/core/error.hpp"
 #include "charon/core/result.hpp"
+#include "charon/ipv4/header.hpp"
 #include "charon/netif/address.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 
 namespace charon::udp
@@ -70,8 +74,44 @@ struct ipv4_pseudo_header
 /// @param udp_segment Complete IPv4 payload beginning at the UDP header.
 /// @return Decoded @ref header, @ref core::error::invalid_length, or @ref
 /// core::error::bad_checksum.
-[[nodiscard]] core::result<header> parse_header(const ipv4_endpoints& endpoints,
-                                                std::span<const uint8_t> udp_segment) noexcept;
+[[nodiscard]] inline core::result<header>
+parse_header(const ipv4_endpoints& endpoints, const std::span<const uint8_t> udp_segment) noexcept
+{
+    if (udp_segment.size() < k_header_size)
+    {
+        return core::error::invalid_length;
+    }
+
+    header hdr{};
+    hdr.src_port = core::load_be16(udp_segment.subspan<0U, 2U>());
+    hdr.dst_port = core::load_be16(udp_segment.subspan<2U, 2U>());
+    hdr.length = core::load_be16(udp_segment.subspan<4U, 2U>());
+    hdr.checksum = core::load_be16(udp_segment.subspan<6U, 2U>());
+
+    if (hdr.length < k_header_size || hdr.length > udp_segment.size())
+    {
+        return core::error::invalid_length;
+    }
+
+    // RFC 768: A transmitted checksum of 0x0000 means the sender omitted the checksum over IPv4.
+    if (hdr.checksum != 0U)
+    {
+        // Fold pseudo-header (6 words) + already-loaded UDP header (4 words) in registers
+        // (max 10 * 0xFFFF = 0x9FFF6) so we only read the payload span from memory.
+        const uint32_t seed =
+            ipv4::pseudo_header_sum(endpoints.src, endpoints.dst, ipv4::protocol::udp, hdr.length) +
+            static_cast<uint32_t>(hdr.src_port) + static_cast<uint32_t>(hdr.dst_port) +
+            static_cast<uint32_t>(hdr.length) + static_cast<uint32_t>(hdr.checksum);
+        const std::span<const uint8_t> payload =
+            udp_segment.subspan(k_header_size, static_cast<size_t>(hdr.length) - k_header_size);
+        if (core::internet_checksum_seeded(seed, payload) != 0U)
+        {
+            return core::error::bad_checksum;
+        }
+    }
+
+    return hdr;
+}
 
 /// @brief Serialize a UDP header into @p udp_segment and populate the RFC 768 IPv4 checksum.
 /// @param ports Source and destination UDP ports.
@@ -79,8 +119,35 @@ struct ipv4_pseudo_header
 /// @param udp_segment Complete UDP segment buffer (8-byte header followed by payload bytes).
 /// @return @ref core::error::ok or @ref core::error::invalid_length.
 /// @note Per RFC 768, a computed checksum of 0x0000 is encoded on the wire as 0xFFFF.
-[[nodiscard]] core::error write_segment_header(const port_pair& ports,
-                                               const ipv4_endpoints& endpoints,
-                                               std::span<uint8_t> udp_segment) noexcept;
+[[nodiscard]] inline core::error write_segment_header(const port_pair& ports,
+                                                      const ipv4_endpoints& endpoints,
+                                                      const std::span<uint8_t> udp_segment) noexcept
+{
+    if (udp_segment.size() < k_header_size ||
+        udp_segment.size() > std::numeric_limits<uint16_t>::max())
+    {
+        return core::error::invalid_length;
+    }
+
+    const uint16_t seg_len = static_cast<uint16_t>(udp_segment.size());
+    core::store_be16(udp_segment.subspan<0U, 2U>(), ports.src);
+    core::store_be16(udp_segment.subspan<2U, 2U>(), ports.dst);
+    core::store_be16(udp_segment.subspan<4U, 2U>(), seg_len);
+
+    // Fold pseudo-header (6 words) + UDP header (3 non-zero words; checksum field is 0) in
+    // registers (max 9 * 0xFFFF = 0x8FFF7) so we only read the payload span from memory.
+    const uint32_t seed =
+        ipv4::pseudo_header_sum(endpoints.src, endpoints.dst, ipv4::protocol::udp, seg_len) +
+        static_cast<uint32_t>(ports.src) + static_cast<uint32_t>(ports.dst) +
+        static_cast<uint32_t>(seg_len);
+    uint16_t csum = core::internet_checksum_seeded(seed, udp_segment.subspan(k_header_size));
+    // RFC 768: If the computed checksum is zero, it is transmitted as all ones (0xFFFF).
+    if (csum == 0U)
+    {
+        csum = 0xFFFFU;
+    }
+    core::store_be16(udp_segment.subspan<6U, 2U>(), csum);
+    return core::error::ok;
+}
 
 } // namespace charon::udp

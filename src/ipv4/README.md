@@ -4,7 +4,7 @@ RFC 791 IPv4 header codec, RX validation/trimming, subnet/gateway routing, ARP i
 
 ## Components
 
-- `header.hpp` / `header.cpp` — Bounds-checked IPv4 header parser/serializer (`parse_header`, `write_header`), RFC 1071 header checksum validation, RFC 1112 multicast MAC mapping (`multicast_mac_for`), and IPv4 pseudo-header helper (`add_pseudo_header`).
+- `header.hpp` — Inline bounds-checked IPv4 header parser/serializer (`parse_header`, `write_header`), RFC 1071 header checksum validation, RFC 1112 multicast MAC mapping (`multicast_mac_for`), and IPv4 pseudo-header helper (`pseudo_header_sum`).
 - `ipv4_layer.hpp` / `ipv4_layer.cpp` — Static protocol dispatch table (`k_max_handlers = 8`), broadcast/multicast/unicast destination filtering, Ethernet pad trimming, subnet/gateway next-hop routing with ARP resolution and pending-queue handoff.
 
 ## References

@@ -3,7 +3,7 @@
 [![CI](https://github.com/Mrunmoy/charon/actions/workflows/ci.yml/badge.svg)](https://github.com/Mrunmoy/charon/actions/workflows/ci.yml)
 ![C++20](https://img.shields.io/badge/C%2B%2B-20-blue)
 ![Zero Heap Alloc](https://img.shields.io/badge/heap%20alloc-0%20bytes-brightgreen)
-![ARM Cortex-M4F Flash](https://img.shields.io/badge/ARM%20Cortex--M4F%20Flash-40.7%20KiB-informational)
+![ARM Cortex-M4F Flash](https://img.shields.io/badge/ARM%20Cortex--M4F%20Flash-40.0%20KiB-informational)
 ![Sanitizers](https://img.shields.io/badge/sanitizers-ASan%20%2B%20UBSan-brightgreen)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
@@ -22,15 +22,15 @@ Full measured tables (all 16 ARM Cortex-M4F archives, caller-owned instance `siz
 
 | Metric (5-run median, `-O3`) | `charon` | `lwIP 2.2.0` (`NO_SYS=1`) | Relative |
 | :--- | ---: | ---: | :--- |
-| **ARM Cortex-M4F Flash** (`-Os`, 16 dual-stack libs) | **41,710 B (40.7 KiB)** | — | Measured via `arm-none-eabi-size` |
+| **ARM Cortex-M4F Flash** (`-Os`, 16 dual-stack libs) | **41,002 B (40.0 KiB)** | — | Measured via `arm-none-eabi-size` |
 | **ARM Cortex-M4F Library Static RAM** (`.data + .bss`) | **0 B** *(caller-owned)* | Global pools in `.bss` | Host x86_64 PIE adds 480 B `.data` |
-| **Packet Pool Alloc + Free** | **10.0 ns (99.7 M/s)** | 10.7 ns (93.5 M/s) | `charon` 1.07× faster |
-| **RFC 1071 Checksum (512 B / 1460 B)** | **26.6 / 70.8 ns** | 34.3 / 76.8 ns | `charon` 1.29× / 1.08× faster |
-| **Full-Stack TCP Echo (512 B / 1024 B)** | **698 / 832 ns** | 738 / 870 ns | `charon` 1.06× / 1.05× faster |
-| **UDP TX (64 B / 1024 B)** | **65.6** / 107 ns | 77.3 / **103 ns** | `charon` 1.18× faster (64 B) / `lwIP` 1.04× (1024 B) |
-| **UDP RX (64 B / 1024 B)** | 76.7 / 117 ns | **64.4 / 103 ns** | `lwIP` 1.19× / 1.14× faster |
-| **ICMPv4 Echo 64 B (full stack)** | 127 ns (7.86 M pkt/s) | **92.1 ns (10.85 M pkt/s)** | `lwIP` 1.38× faster (35 ns) |
-| **ARP Request → Reply (full stack)** | 108 ns (9.23 M pkt/s) | **63.5 ns (15.74 M pkt/s)** | `lwIP` 1.70× faster (44 ns) |
+| **Packet Pool Alloc + Free** | **7.78 ns (128.5 M/s)** | 10.4 ns (96.3 M/s) | `charon` 1.34× faster |
+| **RFC 1071 Checksum (512 B / 1460 B)** | **22.1 / 51.2 ns** | 29.0 / 75.0 ns | `charon` 1.31× / 1.46× faster |
+| **Full-Stack TCP Echo (512 B / 1024 B)** | 760 / **853 ns** | **729** / 1009 ns | ~parity (~1.05× across runs; 1024 B lwIP noisy) |
+| **UDP TX (64 B / 1024 B)** | **63.7 / 111 ns** | 81.2 / 130 ns | `charon` 1.27× / 1.17× faster |
+| **UDP RX (64 B / 1024 B)** | 75.8 / 135 ns | **67.6 / 107 ns** | `lwIP` 1.12× / 1.26× faster |
+| **ICMPv4 Echo 64 B (full stack)** | 123 ns (8.11 M pkt/s) | **101 ns (9.94 M pkt/s)** | `lwIP` 1.22× faster (22 ns) |
+| **ARP Request → Reply (full stack)** | 104 ns (9.62 M pkt/s) | **57.7 ns (17.32 M pkt/s)** | `lwIP` 1.80× faster (46 ns) |
 
 ## Architecture Overview
 

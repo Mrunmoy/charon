@@ -6,10 +6,12 @@
 
 #pragma once
 
+#include "charon/core/byte_order.hpp"
 #include "charon/core/error.hpp"
 #include "charon/core/result.hpp"
 #include "charon/netif/address.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -49,6 +51,24 @@ struct packet
     netif::ipv4_address target_ip{}; ///< Target protocol address (TPA).
 };
 
+// ── detail ───────────────────────────────────────────────────
+
+namespace detail
+{
+
+inline constexpr size_t k_htype_offset = 0U; ///< Hardware type (HTYPE) byte offset.
+inline constexpr size_t k_ptype_offset = 2U; ///< Protocol type (PTYPE) byte offset.
+inline constexpr size_t k_hlen_offset = 4U;  ///< Hardware address length (HLEN) byte offset.
+inline constexpr size_t k_plen_offset = 5U;  ///< Protocol address length (PLEN) byte offset.
+inline constexpr size_t k_op_offset = 6U;    ///< Operation (OPER) byte offset.
+inline constexpr size_t k_sha_offset = 8U;   ///< Sender hardware address (SHA) byte offset.
+inline constexpr size_t k_spa_offset = 14U;  ///< Sender protocol address (SPA) byte offset.
+inline constexpr size_t k_tha_offset = 18U;  ///< Target hardware address (THA) byte offset.
+inline constexpr size_t k_tpa_offset = 24U;  ///< Target protocol address (TPA) byte offset.
+inline constexpr size_t k_mac_len = sizeof(netif::mac_address::octets); ///< MAC length in octets.
+
+} // namespace detail
+
 // ── codec ────────────────────────────────────────────────────
 
 /// @brief Parse an Ethernet/IPv4 ARP packet from @p payload.
@@ -56,7 +76,44 @@ struct packet
 /// @return Decoded @ref packet, @ref core::error::invalid_length if < 28 bytes,
 ///         @ref core::error::unsupported_protocol if not Ethernet/IPv4, or
 ///         @ref core::error::malformed_packet if opcode is invalid.
-[[nodiscard]] core::result<packet> parse_packet(std::span<const uint8_t> payload) noexcept;
+[[nodiscard]] inline core::result<packet>
+parse_packet(const std::span<const uint8_t> payload) noexcept
+{
+    if (payload.size() < k_packet_size)
+    {
+        return core::error::invalid_length;
+    }
+
+    const std::span<const uint8_t, k_packet_size> raw = payload.first<k_packet_size>();
+    const uint16_t htype = core::load_be16(raw.subspan<detail::k_htype_offset, 2U>());
+    const uint16_t ptype = core::load_be16(raw.subspan<detail::k_ptype_offset, 2U>());
+    const uint8_t hlen = raw[detail::k_hlen_offset];
+    const uint8_t plen = raw[detail::k_plen_offset];
+    if (htype != k_htype_ethernet || ptype != k_ptype_ipv4 || hlen != k_hlen_ethernet ||
+        plen != k_plen_ipv4)
+    {
+        return core::error::unsupported_protocol;
+    }
+
+    const uint16_t raw_op = core::load_be16(raw.subspan<detail::k_op_offset, 2U>());
+    if (raw_op != static_cast<uint16_t>(opcode::request) &&
+        raw_op != static_cast<uint16_t>(opcode::reply))
+    {
+        return core::error::malformed_packet;
+    }
+
+    packet pkt{};
+    pkt.op = static_cast<opcode>(raw_op);
+    const std::span<const uint8_t, detail::k_mac_len> sha =
+        raw.subspan<detail::k_sha_offset, detail::k_mac_len>();
+    const std::span<const uint8_t, detail::k_mac_len> tha =
+        raw.subspan<detail::k_tha_offset, detail::k_mac_len>();
+    std::copy(sha.begin(), sha.end(), pkt.sender_mac.octets.begin());
+    pkt.sender_ip = netif::ipv4_address{core::load_be32(raw.subspan<detail::k_spa_offset, 4U>())};
+    std::copy(tha.begin(), tha.end(), pkt.target_mac.octets.begin());
+    pkt.target_ip = netif::ipv4_address{core::load_be32(raw.subspan<detail::k_tpa_offset, 4U>())};
+    return pkt;
+}
 
 /// @brief Serialize an Ethernet/IPv4 ARP packet into @p out.
 /// @param pkt ARP fields to serialize.

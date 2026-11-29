@@ -322,6 +322,18 @@ TEST(eth_layer, ipv4_cached_handler_register_unregister_reregister_and_other_typ
     EXPECT_EQ(eth.on_rx(nif, make_frame(pool, ipv4_hdr)), charon::core::error::ok);
     EXPECT_EQ(ipv4_first.m_calls, 1U);
     EXPECT_EQ(ipv4_second.m_calls, 1U);
+
+    // Unregister and re-register ARP to verify m_arp_handler cache invalidation as well.
+    capture_handler arp_second;
+    ASSERT_EQ(eth.unregister_handler(charon::eth::ethertype::arp), charon::core::error::ok);
+    EXPECT_EQ(eth.on_rx(nif, make_frame(pool, arp_hdr)), charon::core::error::unsupported_protocol);
+    EXPECT_EQ(arp_handler.m_calls, 2U);
+    EXPECT_EQ(eth.stats().rx_unhandled, 2U);
+    ASSERT_EQ(eth.register_handler(charon::eth::ethertype::arp, arp_second),
+              charon::core::error::ok);
+    EXPECT_EQ(eth.on_rx(nif, make_frame(pool, arp_hdr)), charon::core::error::ok);
+    EXPECT_EQ(arp_handler.m_calls, 2U);
+    EXPECT_EQ(arp_second.m_calls, 1U);
 }
 
 TEST(eth_layer, vlan_8021q_tagging_round_trip_and_validation)
