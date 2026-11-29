@@ -11,7 +11,7 @@
 - **Consequence:** All pools, queues, protocol tables, subscribers, and timers have compile-time capacities and explicit exhaustion errors.
 
 ## ADR-003: Strict Embedded C++20 Coding Standard & STL-Style Naming
-- **Decision:** Enforce `docs/CODING_STANDARD.md`, `.clang-format` (Allman, 4 spaces, 100 cols), and `.clang-tidy` (`snake_case` types/methods, `m_` members, `k_` constants, `CamelCase` template parameters), rooted in `namespace charon` under the MIT license.
+- **Decision:** Enforce `docs/CODING_STANDARD.md`, `.clang-format` (Allman, 4 spaces, 100 cols), and `.clang-tidy` (`snake_case` types/methods, `m_` members, `k_` constants, `PascalCase` template parameters), rooted in `namespace charon` under the MIT license.
 - **Rationale:** Enforces strict const-correctness, `[[nodiscard]]`, explicit error propagation, and zero non-const globals mechanically.
 
 ## ADR-004: Safe Bounds-Checked Packet Parsing (No Packed-Struct Type Punning)

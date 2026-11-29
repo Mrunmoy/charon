@@ -28,9 +28,8 @@ inline constexpr int32_t k_tx_busy = -11;
 /// @brief C-ABI-friendly RTOS/bare-metal Ethernet MAC driver operations table.
 ///
 /// @note Function-pointer types intentionally omit `noexcept` so plain C functions and
-/// non-`noexcept`
-///       vendor C++ thunks can be assigned directly without casts. Callbacks must never throw
-///       (charon compiles with `-fno-exceptions`).
+///       non-`noexcept` vendor C++ thunks can be assigned directly without casts. Callbacks must
+///       never throw (charon compiles with `-fno-exceptions`).
 struct driver_ops
 {
     void* ctx{nullptr}; ///< Opaque driver instance pointer passed to every callback.
@@ -159,8 +158,7 @@ private:
     driver_ops m_ops{};
 };
 
-/// @brief Adapter exposing an RTOS/bare-metal tick function (e.g. SysTick) as a @ref
-/// monotonic_clock.
+/// @brief Adapter exposing an RTOS/bare-metal tick callback as a @ref monotonic_clock.
 class rtos_clock final : public monotonic_clock
 {
 public:

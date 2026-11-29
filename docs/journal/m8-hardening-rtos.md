@@ -7,7 +7,7 @@ Milestone 8 closes the v1.0 roadmap by adding continuous parser fuzzing, the gen
 ```mermaid
 flowchart LR
     RTOS["RTOS / Bare-Metal HAL\n(MAC Driver / SysTick / TRNG)"] --> PAL["pal::rtos\n(rtos_frame_driver, rtos_clock, rtos_entropy)"]
-    PAL --> CHARON["charon Dual-Stack Engine\n(39.8 KiB ARM flash / 0 B static RAM)"]
+    PAL --> CHARON["charon Dual-Stack Engine\n(79.1 KiB x86_64 .text / 480 B .data at M8)"]
     FUZZ["fuzz/test_fuzz_parsers\n(10,000 mutated inputs x 12 parsers)"] --> CI["CI: Debug + ASan/UBSan + check_no_alloc"]
 ```
 
