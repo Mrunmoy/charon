@@ -250,6 +250,13 @@ TEST(conformance_l2_l3, rfc826_arp_validation_cache_isolation_and_60b_reply)
     EXPECT_EQ(st.inject(frame), charon::core::error::malformed_packet);
     EXPECT_EQ(st.arp.entry_count(), 0U);
 
+    bad_sha.sender_mac = charon::netif::mac_address{{0x01U, 0x00U, 0x5EU, 0x00U, 0x00U, 0x01U}};
+    ASSERT_EQ(charon::arp::write_packet(
+                  bad_sha, std::span<uint8_t>(frame).subspan(charon::eth::k_header_size)),
+              charon::core::error::ok);
+    EXPECT_EQ(st.inject(frame), charon::core::error::malformed_packet);
+    EXPECT_EQ(st.arp.entry_count(), 0U);
+
     // 3. Valid ARP request targeting local IP MUST populate cache and transmit >= 60 B padded
     // reply.
     st.prime_peer_arp();
@@ -285,6 +292,16 @@ TEST(conformance_l2_l3, rfc791_and_rfc1122_ipv4_validation_options_and_pad_trimm
     EXPECT_EQ(cap.last_payload.size(), 5U);
     EXPECT_EQ(cap.last_payload[0], 'h');
 
+    // Prove IPv4 actually trimmed the 18 trailing Ethernet pad bytes: a UDP length claiming the
+    // full padded span (13 + 18 = 31 B) must be rejected by UDP as invalid_length.
+    std::vector<uint8_t> overlong_udp_frame = opt_frame;
+    constexpr size_t udp_off = charon::eth::k_header_size + charon::ipv4::k_min_header_size + 8U;
+    const std::span<uint8_t> udp_span = std::span<uint8_t>(overlong_udp_frame).subspan(udp_off);
+    charon::core::store_be16(udp_span.subspan<4U, 2U>(), 31U);
+    charon::core::store_be16(udp_span.subspan<6U, 2U>(), 0U);
+    EXPECT_EQ(st.inject(overlong_udp_frame), charon::core::error::invalid_length);
+    EXPECT_EQ(cap.rx_count, 1U);
+
     // 2. RFC 1122 §3.2.1.2: Corrupted IPv4 header checksum MUST be discarded.
     std::vector<uint8_t> bad_csum = opt_frame;
     bad_csum[charon::eth::k_header_size + 10U] ^= 0xFFU;
@@ -310,9 +327,10 @@ TEST(conformance_l2_l3, rfc792_rfc1122_rfc6633_icmpv4_rules)
     l2_l3_stack st;
     st.prime_peer_arp();
 
+    constexpr size_t k_icmp_msg_len = charon::icmp::k_header_size + 4U;
     auto make_icmp = [](const uint8_t type, const uint8_t code)
     {
-        std::array<uint8_t, charon::icmp::k_header_size + 4U> msg{};
+        std::array<uint8_t, k_icmp_msg_len> msg{};
         msg[8] = 0xDE;
         msg[9] = 0xAD;
         msg[10] = 0xBE;
@@ -323,7 +341,7 @@ TEST(conformance_l2_l3, rfc792_rfc1122_rfc6633_icmpv4_rules)
     };
 
     // 1. RFC 1122 §3.2.2.6: Broadcast Echo Request MUST NOT elicit an Echo Reply.
-    const std::array<uint8_t, 12U> echo_req =
+    const std::array<uint8_t, k_icmp_msg_len> echo_req =
         make_icmp(static_cast<uint8_t>(charon::icmp::message_type::echo_request), 0U);
     const std::vector<uint8_t> bcast_echo = build_eth_ipv4_frame(
         charon::netif::mac_address::broadcast(), {k_peer_mac}, st.peer_ip,
@@ -332,7 +350,7 @@ TEST(conformance_l2_l3, rfc792_rfc1122_rfc6633_icmpv4_rules)
     EXPECT_EQ(st.drv.tx_pending(), 0U);
 
     // 2. RFC 6633 / 6918: Source Quench (4) and deprecated types (15..18) MUST be silently ignored.
-    const std::array<uint8_t, 12U> quench =
+    const std::array<uint8_t, k_icmp_msg_len> quench =
         make_icmp(static_cast<uint8_t>(charon::icmp::message_type::source_quench), 0U);
     const std::vector<uint8_t> quench_frame = build_eth_ipv4_frame(
         {k_host_mac}, {k_peer_mac}, st.peer_ip, st.local_ip, charon::ipv4::protocol::icmp, quench);
@@ -341,7 +359,7 @@ TEST(conformance_l2_l3, rfc792_rfc1122_rfc6633_icmpv4_rules)
     EXPECT_EQ(st.drv.tx_pending(), 0U);
 
     // 3. RFC 1122 §3.2.2: Unknown ICMP type MUST be silently discarded.
-    const std::array<uint8_t, 12U> unknown = make_icmp(250U, 0U);
+    const std::array<uint8_t, k_icmp_msg_len> unknown = make_icmp(250U, 0U);
     const std::vector<uint8_t> unknown_frame = build_eth_ipv4_frame(
         {k_host_mac}, {k_peer_mac}, st.peer_ip, st.local_ip, charon::ipv4::protocol::icmp, unknown);
     EXPECT_EQ(st.inject(unknown_frame), charon::core::error::ok);

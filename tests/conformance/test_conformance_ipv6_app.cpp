@@ -20,6 +20,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -95,8 +96,8 @@ TEST(conformance_ipv6_app, rfc8200_rfc5095_rfc6946_ipv6_extension_headers_and_lo
               charon::core::error::ok);
     ASSERT_EQ(eth.register_handler(charon::eth::ethertype::ipv6, ipv6), charon::core::error::ok);
 
-    auto inject_v6 =
-        [&](const charon::netif::ipv6_address& src, const charon::netif::ipv6_address& dst)
+    auto inject_v6 = [&](const charon::netif::ipv6_address& src,
+                         const charon::netif::ipv6_address& dst) -> charon::core::error
     {
         std::array<uint8_t, charon::eth::k_header_size + charon::ipv6::k_header_size> raw{};
         const charon::eth::frame_header eh{
@@ -111,9 +112,18 @@ TEST(conformance_ipv6_app, rfc8200_rfc5095_rfc6946_ipv6_extension_headers_and_lo
         EXPECT_EQ(charon::ipv6::write_header(
                       h, std::span<uint8_t>(raw).subspan(charon::eth::k_header_size)),
                   charon::core::error::ok);
-        EXPECT_EQ(drv.inject_rx(raw), charon::core::error::ok);
+        const charon::core::error push_err = drv.inject_rx(raw);
+        if (push_err != charon::core::error::ok)
+        {
+            ADD_FAILURE() << "drv.inject_rx failed";
+            return push_err;
+        }
         charon::core::result<charon::core::packet_lease> rx = nif.poll_rx();
-        EXPECT_TRUE(rx.has_value());
+        if (!rx.has_value())
+        {
+            ADD_FAILURE() << "nif.poll_rx failed";
+            return rx.err();
+        }
         return eth.on_rx(nif, std::move(rx.value()));
     };
 
@@ -195,10 +205,10 @@ TEST(conformance_ipv6_app, rfc2131_rfc1035_rfc4330_rfc9112_application_protocol_
     bad_dhcp[0] = 2U; // BOOTREPLY
     bad_dhcp[1] = 1U; // Ethernet
     bad_dhcp[2] = 6U; // HLEN
-    bad_dhcp[236] = 0x00U;
-    bad_dhcp[237] = 0x00U;
-    bad_dhcp[238] = 0x00U;
-    bad_dhcp[239] = 0x00U; // Wrong cookie (must be 99.130.83.99).
+    bad_dhcp[236] = 0x63U;
+    bad_dhcp[237] = 0x82U;
+    bad_dhcp[238] = 0x53U;
+    bad_dhcp[239] = 0x00U; // Near-miss cookie (must be 99.130.83.99 / 0x63.0x82.0x53.0x63).
     EXPECT_EQ(charon::dhcp::parse_message(bad_dhcp).err(), charon::core::error::malformed_packet);
 
     // 2. RFC 1035 §4.1.4 & RFC 4343: DNS compression pointer self-loop MUST be rejected;
@@ -217,13 +227,19 @@ TEST(conformance_ipv6_app, rfc2131_rfc1035_rfc4330_rfc9112_application_protocol_
     const std::array<uint8_t, 32U> short_sntp{};
     EXPECT_EQ(charon::sntp::parse_packet(short_sntp).err(), charon::core::error::invalid_length);
 
-    // 4. RFC 9110 / 9112: HTTP/1.1 CL+TE request/response smuggling, obs-fold, and CR/LF injection
-    //    MUST be rejected.
+    // 4. RFC 9110 / 9112: HTTP/1.1 CL+TE response smuggling, conflicting Content-Length,
+    //    obs-fold, whitespace before colon, and CR/LF request injection MUST be rejected.
     const std::string_view cl_te_smuggle = "HTTP/1.1 200 OK\r\n"
                                            "Content-Length: 4\r\n"
                                            "Transfer-Encoding: chunked\r\n\r\n"
                                            "0\r\n\r\n";
     EXPECT_EQ(charon::http::parse_response(as_bytes(cl_te_smuggle)).err(),
+              charon::core::error::malformed_packet);
+
+    const std::string_view conflicting_cl = "HTTP/1.1 200 OK\r\n"
+                                            "Content-Length: 4\r\n"
+                                            "Content-Length: 8\r\n\r\n";
+    EXPECT_EQ(charon::http::parse_response(as_bytes(conflicting_cl)).err(),
               charon::core::error::malformed_packet);
 
     const std::string_view obs_fold = "HTTP/1.1 200 OK\r\n"

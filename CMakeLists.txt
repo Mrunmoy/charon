@@ -57,8 +57,8 @@ if(CHARON_BUILD_BENCHMARKS AND NOT CMAKE_CROSSCOMPILING
     add_subdirectory(benchmarks)
 endif()
 
-if(CHARON_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING
-   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/CMakeLists.txt")
+charon_tests_enabled(conformance _conformance_tests_on)
+if(_conformance_tests_on AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/CMakeLists.txt")
     add_subdirectory(tests/conformance)
 endif()
 
