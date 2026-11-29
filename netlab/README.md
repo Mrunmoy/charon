@@ -8,7 +8,8 @@ Independent end-to-end interoperability, fault-injection, and validation laborat
 - **`faults/netem.py` & `harness/run_m2_tcp_reliability.py`:** Two-hop isolated bridge topology (`veth1 <-> veth0 -- br0 -- tap0 <-> charon_device`) enabling independent directional `tc qdisc netem` faults (loss, duplication, reordering, jitter, asymmetric bandwidth caps, 100% blackhole, link flap) plus rapid short-lived cycles, 256 KiB bidirectional streaming, small-window RX stall, RST/half-close, and TCB exhaustion recovery.
 - **`harness/run_m3_protocols.py`:** Dual-stack IPv6 (NDP, ICMPv6 `ping -6`, UDPv6, TCPv6 32 KiB), IEEE 802.1Q VLAN 100 subinterface, DHCPv4 + DNS against real `dnsmasq`, mDNS/DNS-SD + IGMPv2 over real Linux multicast, HTTP/1.1 GET, SNTPv4 time sync, Mbed TLS 3.6.3 & wolfSSL 5.7.6 against real OpenSSL (encrypted echo + wrong-SNI rejection), and MQTT 3.1.1 QoS 1 against `mosquitto`.
 - **`harness/run_m5_scale.py`:** Configurable multi-device scale orchestrator (1 → 1023 independent `charon_device` instances on an isolated single Linux bridge `10.78.0.1/16`, bounded by Linux `BR_MAX_PORTS`), running mixed concurrent TCP/UDP/ICMP workloads, latency percentiles, separate host-harness vs Charon-device RSS/CPU overhead accounting, and strict zero-leak verification across all N devices.
-- **`docker/Dockerfile` & `run.py`:** Multi-stage reproducible Ubuntu 24.04 container with independent network peers (`dnsmasq`, `mosquitto`, `nginx-light`, `openssl`, `avahi-daemon`, `chrony`, `radvd`, `tcpdump`, `tshark`, `scapy`) and unified CLI (`--suite all` runs M1, M2, M3, and M5 scale with `--devices 20`). Runs with `--network=none --cap-add=NET_ADMIN --cap-add=NET_RAW --device=/dev/net/tun` (**no `--privileged`**, zero physical network exposure).
+- **`device/lwip_device.cpp` & `harness/run_m6_compare.py`:** Equivalent standalone `lwIP 2.2.0` (`NO_SYS=1`) virtual device over the exact same Linux TAP PAL driver, running fair head-to-head real-network comparisons (ICMP, UDP, 256 KiB TCP bulk, 4×16 KiB concurrent TCP, 32 KiB `tc netem` faulted TCP) plus direct `charon_device <-> lwip_device` cross-stack TCP interoperability over an isolated bridge.
+- **`docker/Dockerfile` & `run.py`:** Multi-stage reproducible Ubuntu 24.04 container with independent network peers (`dnsmasq`, `mosquitto`, `nginx-light`, `openssl`, `avahi-daemon`, `chrony`, `radvd`, `tcpdump`, `tshark`, `scapy`, `lwip_device`) and unified CLI (`--suite all` runs M1, M2, M3, and M5 scale with `--devices 20`; `--suite compare` runs M6 head-to-head Charon vs lwIP 2.2.0). Runs with `--network=none --cap-add=NET_ADMIN --cap-add=NET_RAW --device=/dev/net/tun` (**no `--privileged`**, zero physical network exposure).
 
 ## Quick Start (Host Rootless)
 ```bash
@@ -16,6 +17,7 @@ cmake --preset host-debug
 cmake --build --preset host-debug --target charon_device
 python3 netlab/run.py --suite all --device-bin build/host-debug/netlab/charon_device
 python3 netlab/run.py --suite scale --devices 100 --device-bin build/host-debug/netlab/charon_device
+python3 netlab/run.py --suite compare --device-bin build/host-tls/netlab/charon_device --lwip-bin build/host-tls/netlab/lwip_device
 ```
 
 ## Quick Start (Reproducible Docker — All Peers Including Mosquitto & Dual TLS)
