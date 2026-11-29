@@ -37,8 +37,8 @@ public:
     /// @brief Size of the member plaintext scratch buffer used when draining decrypted records.
     static constexpr size_t k_plaintext_chunk_size = 4096U;
 
-    /// @brief Maximum PEM buffer size accepted for NUL-terminated parsing.
-    static constexpr size_t k_max_pem_bytes = 8192U;
+    /// @brief Maximum PEM buffer size accepted for NUL-terminated parsing (reuses member buffer).
+    static constexpr size_t k_max_pem_bytes = k_plaintext_chunk_size;
 
     /// @brief Maximum SNI hostname length (RFC 6066).
     static constexpr size_t k_max_sni_len = 255U;
@@ -95,6 +95,7 @@ public:
     }
 
 private:
+    [[nodiscard]] core::error ensure_rng() noexcept;
     [[nodiscard]] core::error drive_state_machine() noexcept;
     [[nodiscard]] core::error fail_session(int mbedtls_err, core::error mapped) noexcept;
 

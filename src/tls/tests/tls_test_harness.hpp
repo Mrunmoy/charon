@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Mrunmoy <mrunmoy@gmail.com>
 
 /// @file tls_test_harness.hpp
-/// @brief Two-peer @ref charon::tcp::tcp_layer test harness for end-to-end TLS backend tests.
+/// @brief Two-peer @ref charon::tcp::tcp_layer harness shared by TLS tests and benchmarks.
 
 #pragma once
 
@@ -17,6 +17,7 @@
 #include "charon/tls/tcp_tls_transport.hpp"
 #include "charon/tls/tls_session.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -140,7 +141,7 @@ private:
     core::error m_last_feed_error{core::error::ok};
 };
 
-/// @brief TLS observer that echoes every received plaintext chunk back over the session.
+/// @brief TLS observer that echoes received plaintext back with bounded backpressure buffering.
 class tls_echo_observer final : public tls_observer
 {
 public:
@@ -153,6 +154,7 @@ public:
     uint32_t closed_count{0U};
     core::error close_reason{core::error::ok};
     size_t echoed_bytes{0U};
+    bool overflowed{false};
 
     void on_tls_connected() noexcept override
     {
@@ -162,9 +164,42 @@ public:
     void on_tls_data(const std::span<const uint8_t> plaintext) noexcept override
     {
         size_t off = 0U;
-        while (off < plaintext.size())
+        if (m_pending_len == 0U)
         {
-            const core::result<size_t> written = m_session.write_plaintext(plaintext.subspan(off));
+            while (off < plaintext.size())
+            {
+                const core::result<size_t> written =
+                    m_session.write_plaintext(plaintext.subspan(off));
+                if (!written.has_value() || written.value() == 0U)
+                {
+                    break;
+                }
+                off += written.value();
+                echoed_bytes += written.value();
+            }
+        }
+        const size_t rem = plaintext.size() - off;
+        if (rem > 0U)
+        {
+            if (m_pending_len + rem <= m_pending.size())
+            {
+                std::copy_n(plaintext.data() + off, rem, m_pending.data() + m_pending_len);
+                m_pending_len += rem;
+            }
+            else
+            {
+                overflowed = true;
+            }
+        }
+    }
+
+    void flush() noexcept
+    {
+        size_t off = 0U;
+        while (off < m_pending_len)
+        {
+            const core::result<size_t> written = m_session.write_plaintext(
+                std::span<const uint8_t>{m_pending.data() + off, m_pending_len - off});
             if (!written.has_value() || written.value() == 0U)
             {
                 break;
@@ -172,6 +207,21 @@ public:
             off += written.value();
             echoed_bytes += written.value();
         }
+        if (off > 0U)
+        {
+            const size_t rem = m_pending_len - off;
+            if (rem > 0U)
+            {
+                std::copy(m_pending.data() + off, m_pending.data() + m_pending_len,
+                          m_pending.data());
+            }
+            m_pending_len = rem;
+        }
+    }
+
+    [[nodiscard]] bool has_pending() const noexcept
+    {
+        return m_pending_len > 0U;
     }
 
     void on_tls_closed(const core::error reason) noexcept override
@@ -182,6 +232,8 @@ public:
 
 private:
     tls_session& m_session;
+    std::array<uint8_t, 8192U> m_pending{};
+    size_t m_pending_len{0U};
 };
 
 /// @brief TLS observer that records all received plaintext bytes and lifecycle events.
@@ -211,7 +263,9 @@ public:
 };
 
 /// @brief Deliver all queued Ethernet frames back and forth between two TCP nodes.
-inline void pump_nodes(tcp_node& a, tcp_node& b, const size_t max_rounds = 64U) noexcept
+/// @return true if all delivered frames were processed without L2/L3/L4 RX errors.
+[[nodiscard]] inline bool pump_nodes(tcp_node& a, tcp_node& b,
+                                     const size_t max_rounds = 64U) noexcept
 {
     for (size_t round = 0U; round < max_rounds; ++round)
     {
@@ -220,33 +274,27 @@ inline void pump_nodes(tcp_node& a, tcp_node& b, const size_t max_rounds = 64U) 
         while (a.drv.pop_tx(f))
         {
             progress = true;
-            if (b.drv.inject_rx(f.span()) == core::error::ok)
+            if (b.drv.inject_rx(f.span()) != core::error::ok)
             {
-                core::result<core::packet_lease> rx = b.nif.poll_rx();
-                if (rx.has_value())
-                {
-                    const core::error err = b.eth.on_rx(b.nif, std::move(rx.value()));
-                    if (err != core::error::ok)
-                    {
-                        break;
-                    }
-                }
+                return false;
+            }
+            core::result<core::packet_lease> rx = b.nif.poll_rx();
+            if (!rx.has_value() || b.eth.on_rx(b.nif, std::move(rx.value())) != core::error::ok)
+            {
+                return false;
             }
         }
         while (b.drv.pop_tx(f))
         {
             progress = true;
-            if (a.drv.inject_rx(f.span()) == core::error::ok)
+            if (a.drv.inject_rx(f.span()) != core::error::ok)
             {
-                core::result<core::packet_lease> rx = a.nif.poll_rx();
-                if (rx.has_value())
-                {
-                    const core::error err = a.eth.on_rx(a.nif, std::move(rx.value()));
-                    if (err != core::error::ok)
-                    {
-                        break;
-                    }
-                }
+                return false;
+            }
+            core::result<core::packet_lease> rx = a.nif.poll_rx();
+            if (!rx.has_value() || a.eth.on_rx(a.nif, std::move(rx.value())) != core::error::ok)
+            {
+                return false;
             }
         }
         if (!progress)
@@ -254,6 +302,7 @@ inline void pump_nodes(tcp_node& a, tcp_node& b, const size_t max_rounds = 64U) 
             break;
         }
     }
+    return true;
 }
 
 } // namespace charon::tls::test_harness

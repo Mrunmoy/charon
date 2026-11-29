@@ -115,14 +115,7 @@ if(CHARON_ENABLE_MBEDTLS OR CHARON_ENABLE_WOLFSSL)
     charon_apply_warnings(bench_tls)
     target_link_libraries(bench_tls PRIVATE
         benchmark::benchmark
-        charon::arp
-        charon::core
-        charon::eth
-        charon::ipv4
-        charon::netif
-        charon::pal
-        charon::tcp
-        charon::tls
+        charon::tls_test_support
     )
     if(CHARON_ENABLE_MBEDTLS)
         target_compile_definitions(bench_tls PRIVATE CHARON_HAS_MBEDTLS=1)

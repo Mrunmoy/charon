@@ -14,14 +14,8 @@ if(CHARON_ENABLE_MBEDTLS)
         SOURCES
             test_tls_mbedtls.cpp
         DEPS
-            charon::arp
-            charon::core
-            charon::eth
-            charon::ipv4
-            charon::netif
-            charon::pal
-            charon::tcp
             charon::tls_mbedtls
+            charon::tls_test_support
     )
 endif()
 
@@ -30,13 +24,7 @@ if(CHARON_ENABLE_WOLFSSL)
         SOURCES
             test_tls_wolfssl.cpp
         DEPS
-            charon::arp
-            charon::core
-            charon::eth
-            charon::ipv4
-            charon::netif
-            charon::pal
-            charon::tcp
+            charon::tls_test_support
             charon::tls_wolfssl
     )
 endif()
@@ -46,14 +34,8 @@ if(CHARON_ENABLE_MBEDTLS AND CHARON_ENABLE_WOLFSSL)
         SOURCES
             test_tls_interop.cpp
         DEPS
-            charon::arp
-            charon::core
-            charon::eth
-            charon::ipv4
-            charon::netif
-            charon::pal
-            charon::tcp
             charon::tls_mbedtls
+            charon::tls_test_support
             charon::tls_wolfssl
     )
 endif()

@@ -6,8 +6,6 @@
 
 #include "charon/tls/mbedtls_session.hpp"
 
-#include <algorithm>
-#include <array>
 #include <cstring>
 #include <psa/crypto.h>
 
@@ -19,32 +17,32 @@ namespace
 
 constexpr char k_drbg_pers[] = "charon_mbedtls";
 
-[[nodiscard]] core::error parse_pem_crt(mbedtls_x509_crt& crt, const std::string_view pem) noexcept
+[[nodiscard]] core::error parse_pem_crt(mbedtls_x509_crt& crt, const std::string_view pem,
+                                        std::span<uint8_t> scratch) noexcept
 {
-    if (pem.empty() || pem.size() >= mbedtls_session::k_max_pem_bytes)
+    if (pem.empty() || pem.size() >= scratch.size())
     {
         return core::error::invalid_argument;
     }
-    std::array<unsigned char, mbedtls_session::k_max_pem_bytes> nul_buf{};
-    std::memcpy(nul_buf.data(), pem.data(), pem.size());
-    nul_buf[pem.size()] = 0U;
-    const int rc = mbedtls_x509_crt_parse(&crt, nul_buf.data(), pem.size() + 1U);
+    std::memcpy(scratch.data(), pem.data(), pem.size());
+    scratch[pem.size()] = 0U;
+    const int rc = mbedtls_x509_crt_parse(&crt, scratch.data(), pem.size() + 1U);
     return (rc == 0) ? core::error::ok : core::error::malformed_packet;
 }
 
 [[nodiscard]] core::error parse_pem_key(mbedtls_pk_context& pk, const std::string_view pem,
-                                        mbedtls_ctr_drbg_context& drbg) noexcept
+                                        mbedtls_ctr_drbg_context& drbg,
+                                        std::span<uint8_t> scratch) noexcept
 {
-    if (pem.empty() || pem.size() >= mbedtls_session::k_max_pem_bytes)
+    if (pem.empty() || pem.size() >= scratch.size())
     {
         return core::error::invalid_argument;
     }
-    std::array<unsigned char, mbedtls_session::k_max_pem_bytes> nul_buf{};
-    std::memcpy(nul_buf.data(), pem.data(), pem.size());
-    nul_buf[pem.size()] = 0U;
-    const int rc = mbedtls_pk_parse_key(&pk, nul_buf.data(), pem.size() + 1U, nullptr, 0U,
+    std::memcpy(scratch.data(), pem.data(), pem.size());
+    scratch[pem.size()] = 0U;
+    const int rc = mbedtls_pk_parse_key(&pk, scratch.data(), pem.size() + 1U, nullptr, 0U,
                                         mbedtls_ctr_drbg_random, &drbg);
-    nul_buf.fill(0U);
+    std::memset(scratch.data(), 0, pem.size() + 1U);
     return (rc == 0) ? core::error::ok : core::error::malformed_packet;
 }
 
@@ -52,12 +50,11 @@ constexpr char k_drbg_pers[] = "charon_mbedtls";
 {
     switch (rc)
     {
-        case MBEDTLS_ERR_X509_CERT_VERIFY_FAILED: return core::error::bad_checksum;
-        case MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY: return core::error::ok;
+        case MBEDTLS_ERR_X509_CERT_VERIFY_FAILED: return core::error::tls_verify_failed;
         case MBEDTLS_ERR_SSL_WANT_READ:
         case MBEDTLS_ERR_SSL_WANT_WRITE: return core::error::would_block;
         case MBEDTLS_ERR_SSL_FATAL_ALERT_MESSAGE: return core::error::io_error;
-        default: return core::error::malformed_packet;
+        default: return core::error::tls_error;
     }
 }
 
@@ -90,6 +87,30 @@ mbedtls_session::~mbedtls_session() noexcept
     mbedtls_entropy_free(&m_entropy);
 }
 
+core::error mbedtls_session::ensure_rng() noexcept
+{
+    if (m_rng_seeded)
+    {
+        return core::error::ok;
+    }
+    const psa_status_t psa_rc = psa_crypto_init();
+    if (psa_rc != PSA_SUCCESS)
+    {
+        m_last_err = static_cast<int>(psa_rc);
+        return core::error::invalid_state;
+    }
+    const int rc = mbedtls_ctr_drbg_seed(&m_drbg, mbedtls_entropy_func, &m_entropy,
+                                         reinterpret_cast<const unsigned char*>(k_drbg_pers),
+                                         sizeof(k_drbg_pers) - 1U);
+    if (rc != 0)
+    {
+        m_last_err = rc;
+        return core::error::invalid_state;
+    }
+    m_rng_seeded = true;
+    return core::error::ok;
+}
+
 void mbedtls_session::reset() noexcept
 {
     m_rx_ring.clear();
@@ -109,23 +130,10 @@ core::error mbedtls_session::set_credentials(const tls_credentials& creds) noexc
         return core::error::invalid_state;
     }
 
-    if (!m_rng_seeded)
+    const core::error rng_err = ensure_rng();
+    if (rng_err != core::error::ok)
     {
-        const psa_status_t psa_rc = psa_crypto_init();
-        if (psa_rc != PSA_SUCCESS)
-        {
-            m_last_err = static_cast<int>(psa_rc);
-            return core::error::invalid_state;
-        }
-        const int rc = mbedtls_ctr_drbg_seed(&m_drbg, mbedtls_entropy_func, &m_entropy,
-                                             reinterpret_cast<const unsigned char*>(k_drbg_pers),
-                                             sizeof(k_drbg_pers) - 1U);
-        if (rc != 0)
-        {
-            m_last_err = rc;
-            return core::error::invalid_state;
-        }
-        m_rng_seeded = true;
+        return rng_err;
     }
 
     mbedtls_x509_crt_free(&m_ca_cert);
@@ -139,7 +147,7 @@ core::error mbedtls_session::set_credentials(const tls_credentials& creds) noexc
 
     if (!creds.ca_cert_pem.empty())
     {
-        const core::error err = parse_pem_crt(m_ca_cert, creds.ca_cert_pem);
+        const core::error err = parse_pem_crt(m_ca_cert, creds.ca_cert_pem, m_plaintext_buf);
         if (err != core::error::ok)
         {
             return err;
@@ -153,12 +161,13 @@ core::error mbedtls_session::set_credentials(const tls_credentials& creds) noexc
         {
             return core::error::invalid_argument;
         }
-        const core::error cert_err = parse_pem_crt(m_own_cert, creds.own_cert_pem);
+        const core::error cert_err = parse_pem_crt(m_own_cert, creds.own_cert_pem, m_plaintext_buf);
         if (cert_err != core::error::ok)
         {
             return cert_err;
         }
-        const core::error key_err = parse_pem_key(m_own_key, creds.own_key_pem, m_drbg);
+        const core::error key_err =
+            parse_pem_key(m_own_key, creds.own_key_pem, m_drbg, m_plaintext_buf);
         if (key_err != core::error::ok)
         {
             return key_err;
@@ -201,26 +210,17 @@ core::error mbedtls_session::start_handshake(const tls_config& cfg) noexcept
     {
         return core::error::invalid_argument;
     }
+    if (m_role == tls_role::client && cfg.verify_peer && cfg.server_name.empty())
+    {
+        return core::error::invalid_argument;
+    }
 
     reset();
 
-    if (!m_rng_seeded)
+    const core::error rng_err = ensure_rng();
+    if (rng_err != core::error::ok)
     {
-        const psa_status_t psa_rc = psa_crypto_init();
-        if (psa_rc != PSA_SUCCESS)
-        {
-            m_last_err = static_cast<int>(psa_rc);
-            return core::error::invalid_state;
-        }
-        const int seed_rc = mbedtls_ctr_drbg_seed(
-            &m_drbg, mbedtls_entropy_func, &m_entropy,
-            reinterpret_cast<const unsigned char*>(k_drbg_pers), sizeof(k_drbg_pers) - 1U);
-        if (seed_rc != 0)
-        {
-            m_last_err = seed_rc;
-            return core::error::invalid_state;
-        }
-        m_rng_seeded = true;
+        return rng_err;
     }
 
     const int endpoint =
@@ -370,8 +370,16 @@ mbedtls_session::write_plaintext(const std::span<const uint8_t> plaintext) noexc
             }
             return core::error::would_block;
         }
-        const core::error mapped = map_mbedtls_error(rc);
-        return fail_session(rc, mapped);
+        if (rc == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY)
+        {
+            m_state = tls_state::closed;
+            if (m_observer != nullptr)
+            {
+                m_observer->on_tls_closed(core::error::ok);
+            }
+            return core::error::not_connected;
+        }
+        return fail_session(rc, map_mbedtls_error(rc));
     }
     return total_written;
 }

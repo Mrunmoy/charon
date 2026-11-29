@@ -21,14 +21,13 @@ namespace
     {
         case WOLFSSL_ERROR_WANT_READ:
         case WOLFSSL_ERROR_WANT_WRITE: return core::error::would_block;
-        case WOLFSSL_ERROR_ZERO_RETURN: return core::error::ok;
         case ASN_SIG_CONFIRM_E:
         case ASN_NO_SIGNER_E:
         case DOMAIN_NAME_MISMATCH:
         case ASN_BEFORE_DATE_E:
-        case ASN_AFTER_DATE_E: return core::error::bad_checksum;
+        case ASN_AFTER_DATE_E: return core::error::tls_verify_failed;
         case FATAL_ERROR: return core::error::io_error;
-        default: return core::error::malformed_packet;
+        default: return core::error::tls_error;
     }
 }
 
@@ -39,11 +38,6 @@ namespace
 wolfssl_session::wolfssl_session(const tls_role role) noexcept
     : m_role(role)
 {
-    static const int init_once = wolfSSL_Init();
-    if (init_once != WOLFSSL_SUCCESS)
-    {
-        m_last_err = init_once;
-    }
 }
 
 wolfssl_session::~wolfssl_session() noexcept
@@ -60,10 +54,29 @@ wolfssl_session::~wolfssl_session() noexcept
         wolfSSL_CTX_free(m_ctx);
         m_ctx = nullptr;
     }
+    if (m_lib_init)
+    {
+        const int rc = wolfSSL_Cleanup();
+        if (rc != WOLFSSL_SUCCESS)
+        {
+            m_last_err = rc;
+        }
+        m_lib_init = false;
+    }
 }
 
 core::error wolfssl_session::ensure_ctx() noexcept
 {
+    if (!m_lib_init)
+    {
+        const int rc = wolfSSL_Init();
+        if (rc != WOLFSSL_SUCCESS)
+        {
+            m_last_err = rc;
+            return core::error::invalid_state;
+        }
+        m_lib_init = true;
+    }
     if (m_ctx != nullptr)
     {
         return core::error::ok;
@@ -192,6 +205,10 @@ core::error wolfssl_session::start_handshake(const tls_config& cfg) noexcept
         return core::error::invalid_state;
     }
     if (cfg.server_name.size() > k_max_sni_len)
+    {
+        return core::error::invalid_argument;
+    }
+    if (m_role == tls_role::client && cfg.verify_peer && cfg.server_name.empty())
     {
         return core::error::invalid_argument;
     }
@@ -332,6 +349,15 @@ wolfssl_session::write_plaintext(const std::span<const uint8_t> plaintext) noexc
             }
             return core::error::would_block;
         }
+        if (err == WOLFSSL_ERROR_ZERO_RETURN)
+        {
+            m_state = tls_state::closed;
+            if (m_observer != nullptr)
+            {
+                m_observer->on_tls_closed(core::error::ok);
+            }
+            return core::error::not_connected;
+        }
         return fail_session(err, map_wolfssl_error(err));
     }
     return total_written;
@@ -345,13 +371,18 @@ core::error wolfssl_session::close_notify() noexcept
     }
     m_state = tls_state::closing;
     const int rc = wolfSSL_shutdown(m_ssl);
-    if (rc == WOLFSSL_SUCCESS || rc == WOLFSSL_SHUTDOWN_NOT_DONE)
+    if (rc == WOLFSSL_SUCCESS)
     {
         m_state = tls_state::closed;
         if (m_observer != nullptr)
         {
             m_observer->on_tls_closed(core::error::ok);
         }
+        return core::error::ok;
+    }
+    if (rc == WOLFSSL_SHUTDOWN_NOT_DONE)
+    {
+        // Outbound close_notify sent; stay in closing until peer's close_notify arrives.
         return core::error::ok;
     }
     const int err = wolfSSL_get_error(m_ssl, rc);
@@ -412,7 +443,7 @@ core::error wolfssl_session::drive_state_machine() noexcept
         {
             return core::error::ok;
         }
-        if (err == WOLFSSL_ERROR_ZERO_RETURN || rc == 0)
+        if (err == WOLFSSL_ERROR_ZERO_RETURN)
         {
             m_state = tls_state::closed;
             if (m_observer != nullptr)

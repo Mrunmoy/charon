@@ -11,7 +11,7 @@ Native modern C++20 embedded networking stack designed for bare-metal microcontr
 
 ## Design Pillars
 
-- **Zero dynamic allocation:** No heap usage anywhere in library code, verified automatically in CI for both x86_64 and 32-bit ARM via symbol table inspection ([`tools/check_no_alloc.py`](tools/check_no_alloc.py)).
+- **Zero dynamic allocation:** No heap usage anywhere in core `charon` protocol libraries, verified automatically in CI for both x86_64 and 32-bit ARM via symbol table inspection ([`tools/check_no_alloc.py`](tools/check_no_alloc.py)). Optional third-party TLS backends (Mbed TLS / wolfSSL) use fixed-size adapter rings and support static-memory arenas (`MBEDTLS_MEMORY_BUFFER_ALLOC_C` / `WOLFSSL_STATIC_MEMORY`) when deployed on bare-metal targets.
 - **Freestanding-ready C++20:** Compiles cleanly with `-fno-exceptions`, `-fno-rtti`, and `-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Werror`.
 - **SOLID & Event-Driven:** Dependency injection, non-blocking single-owner state machines, bounded caller-owned static pools (zero hidden globals), and explicit error propagation.
 - **Hardware-Free TDD, Conformance & Fuzzing:** 152 unit, integration, RFC conformance, cross-backend TLS, and fuzz tests running under Debug + ASan/UBSan with deterministic mock clocks, entropy, and virtual-wire impairment drivers.

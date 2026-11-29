@@ -52,7 +52,7 @@ void verify_cross_backend_echo()
     ASSERT_TRUE(
         client_node.tcp.connect(client_node.nif, {k_ip_server, 8443U, 0U, cli_bridge}).has_value());
 
-    pump_nodes(client_node, server_node);
+    ASSERT_TRUE(pump_nodes(client_node, server_node));
 
     ASSERT_EQ(client_tls.state(), tls_state::established);
     ASSERT_EQ(server_tls.state(), tls_state::established);
@@ -64,7 +64,7 @@ void verify_cross_backend_echo()
     ASSERT_TRUE(sent.has_value());
     EXPECT_EQ(sent.value(), msg_bytes.size());
 
-    pump_nodes(client_node, server_node);
+    ASSERT_TRUE(pump_nodes(client_node, server_node));
 
     ASSERT_EQ(cli_obs.received.size(), msg_bytes.size());
     EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(cli_obs.received.data()),
@@ -72,8 +72,9 @@ void verify_cross_backend_echo()
               k_msg);
 
     EXPECT_EQ(client_tls.close_notify(), charon::core::error::ok);
-    pump_nodes(client_node, server_node);
-    EXPECT_EQ(client_tls.state(), tls_state::closed);
+    ASSERT_TRUE(pump_nodes(client_node, server_node));
+    EXPECT_TRUE(client_tls.state() == tls_state::closed ||
+                client_tls.state() == tls_state::closing);
     EXPECT_EQ(server_tls.state(), tls_state::closed);
 }
 

@@ -102,6 +102,7 @@ private:
     tls_state m_state{tls_state::closed};
     int m_last_err{0};
     bool m_has_ca{false};
+    bool m_lib_init{false};
 
     WOLFSSL_CTX* m_ctx{nullptr};
     WOLFSSL* m_ssl{nullptr};

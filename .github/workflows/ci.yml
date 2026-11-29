@@ -74,6 +74,7 @@ jobs:
             -DCHARON_ENABLE_MBEDTLS=ON \
             -DCHARON_ENABLE_WOLFSSL=ON
           cmake --build build/tls --target test_tls test_tls_mbedtls test_tls_wolfssl test_tls_interop bench_tls
+          python3 tools/check_no_alloc.py build/tls/src/tls/libcharon_tls_mbedtls.a build/tls/src/tls/libcharon_tls_wolfssl.a
           ctest --test-dir build/tls -R "tls_" --output-on-failure
 
       - name: Cross-compile ARM Cortex-M4F, verify no-alloc and report Thumb-2 footprint
