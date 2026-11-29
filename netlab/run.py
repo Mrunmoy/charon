@@ -60,6 +60,21 @@ def read_manifest() -> dict[str, str]:
     return pkgs
 
 
+def chown_artifacts_if_requested(paths: list[Path]) -> None:
+    """Restore host UID/GID ownership on written artifacts when invoked from Docker."""
+    uid_s = os.environ.get("CHARON_HOST_UID", "")
+    gid_s = os.environ.get("CHARON_HOST_GID", "")
+    if not (uid_s.isdigit() and gid_s.isdigit()):
+        return
+    uid, gid = int(uid_s), int(gid_s)
+    for p in paths:
+        if p.exists():
+            try:
+                os.chown(p, uid, gid)
+            except OSError:
+                pass
+
+
 def run_in_docker(args: argparse.Namespace) -> int:
     docker_bin = shutil.which("docker")
     if not docker_bin:
@@ -93,6 +108,10 @@ def run_in_docker(args: argparse.Namespace) -> int:
         "--cap-add=NET_ADMIN",
         "--cap-add=NET_RAW",
         "--device=/dev/net/tun",
+        "-e",
+        f"CHARON_HOST_UID={os.getuid()}",
+        "-e",
+        f"CHARON_HOST_GID={os.getgid()}",
         "-v",
         f"{artifacts_dir}:/artifacts",
         image,
@@ -123,7 +142,7 @@ def main() -> int:
         "--seed",
         type=int,
         default=42,
-        help="Deterministic seed passed to fault/workload suites",
+        help="Deterministic seed passed to suites that accept --seed (e.g. m2)",
     )
     parser.add_argument(
         "--artifacts-dir",
@@ -133,7 +152,12 @@ def main() -> int:
     parser.add_argument(
         "--no-unshare",
         action="store_true",
-        help="Run directly in current network namespace (for --network=none Docker containers)",
+        help="Run directly in current network namespace (requires CHARON_NETLAB_IN_DOCKER=1 or override)",
+    )
+    parser.add_argument(
+        "--i-know-this-is-an-isolated-netns",
+        action="store_true",
+        help="Explicitly allow --no-unshare outside Docker",
     )
     parser.add_argument(
         "--docker",
@@ -155,6 +179,15 @@ def main() -> int:
     if args.docker or args.docker_build:
         return run_in_docker(args)
 
+    if args.no_unshare and os.environ.get("CHARON_NETLAB_IN_DOCKER") != "1":
+        if not args.i_know_this_is_an_isolated_netns:
+            print(
+                "ERROR: --no-unshare mutates network interfaces in the current namespace and is "
+                "blocked outside Docker unless --i-know-this-is-an-isolated-netns is passed.",
+                file=sys.stderr,
+            )
+            return 2
+
     device_bin = Path(args.device_bin).resolve()
     if not device_bin.exists():
         print(f"ERROR: charon_device binary not found at {device_bin}", file=sys.stderr)
@@ -165,12 +198,16 @@ def main() -> int:
 
     selected = list(SUITES.keys()) if args.suite == "all" else [args.suite]
     suite_summaries: list[dict[str, Any]] = []
+    written_files: list[Path] = []
     overall_ok = True
     t_start = time.monotonic()
 
     for name in selected:
         script = SUITES[name]
         report_path = artifacts_dir / f"netlab_{name}_report.json"
+        # Remove any stale report from an earlier run before invoking the harness.
+        report_path.unlink(missing_ok=True)
+
         cmd = [
             sys.executable,
             str(script),
@@ -179,7 +216,9 @@ def main() -> int:
             "--report-out",
             str(report_path),
         ]
+        suite_seed: int | None = None
         if name == "m2":
+            suite_seed = args.seed
             cmd += ["--seed", str(args.seed)]
         if args.no_unshare:
             cmd += ["--in-netns"]
@@ -188,28 +227,45 @@ def main() -> int:
         rc = subprocess.run(cmd).returncode
         elapsed_s = round(time.monotonic() - t0, 2)
         suite_ok = rc == 0
-        if not suite_ok:
-            overall_ok = False
 
-        suite_report: dict[str, Any] = {}
-        if report_path.exists():
-            suite_report = json.loads(report_path.read_text(encoding="utf-8"))
-        suite_summaries.append({
+        entry: dict[str, Any] = {
             "suite": name,
             "passed": suite_ok,
             "return_code": rc,
             "elapsed_s": elapsed_s,
             "report_file": report_path.name,
-            "test_count": len(suite_report.get("tests", [])),
-            "skipped_count": sum(1 for t in suite_report.get("tests", []) if t.get("skipped")),
-        })
+        }
+        if suite_seed is not None:
+            entry["seed"] = suite_seed
+
+        if not report_path.exists():
+            entry["report_missing"] = True
+            entry["test_count"] = 0
+            entry["skipped_count"] = 0
+            suite_ok = False
+        else:
+            written_files.append(report_path)
+            try:
+                suite_report = json.loads(report_path.read_text(encoding="utf-8"))
+                tests = suite_report.get("tests", [])
+                entry["test_count"] = len(tests)
+                entry["skipped_count"] = sum(1 for t in tests if t.get("skipped"))
+            except (json.JSONDecodeError, OSError) as exc:
+                entry["report_error"] = str(exc)
+                entry["test_count"] = 0
+                entry["skipped_count"] = 0
+                suite_ok = False
+
+        entry["passed"] = suite_ok
+        if not suite_ok:
+            overall_ok = False
+        suite_summaries.append(entry)
 
     summary = {
         "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "in_docker": os.environ.get("CHARON_NETLAB_IN_DOCKER") == "1",
         "kernel": platform.release(),
         "arch": platform.machine(),
-        "seed": args.seed,
         "device_bin": str(device_bin),
         "elapsed_s": round(time.monotonic() - t_start, 2),
         "passed": overall_ok,
@@ -218,13 +274,20 @@ def main() -> int:
     }
     summary_path = artifacts_dir / "summary.json"
     summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    written_files.append(summary_path)
+    chown_artifacts_if_requested(written_files)
 
     print("\n=== Charon NetLab Summary ===")
     for s in suite_summaries:
         st = "PASS" if s["passed"] else "FAIL"
+        extra = ""
+        if s.get("report_missing"):
+            extra = " [report_missing]"
+        elif "report_error" in s:
+            extra = f" [report_error: {s['report_error']}]"
         print(
             f"  [{st}] {s['suite']}: {s['test_count']} tests "
-            f"({s['skipped_count']} skipped) in {s['elapsed_s']}s"
+            f"({s['skipped_count']} skipped) in {s['elapsed_s']}s{extra}"
         )
     print(f"Summary written to: {summary_path}")
     print(f"Overall: {'PASS' if overall_ok else 'FAIL'}")

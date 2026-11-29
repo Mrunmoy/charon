@@ -861,6 +861,12 @@ def test_mqtt_via_mosquitto(device_bin: Path, tmp_dir: Path) -> dict[str, Any]:
             deadline = time.monotonic() + 5.0
             mosq_ready = False
             while time.monotonic() < deadline:
+                if mproc.poll() is not None:
+                    fp.flush()
+                    log_tail = mosq_log.read_text(encoding="utf-8", errors="replace")[-500:]
+                    raise RuntimeError(
+                        f"mosquitto exited early (rc={mproc.returncode}): {log_tail.strip()}"
+                    )
                 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 s.settimeout(0.1)
                 try:

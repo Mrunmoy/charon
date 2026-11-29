@@ -112,7 +112,9 @@ if(CHARON_ENABLE_WOLFSSL)
         )
         FetchContent_MakeAvailable(wolfssl)
     endif()
-    if(TARGET wolfssl AND CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    # Third-party wolfSSL 5.7.6 enables -Werror internally, which trips false-positive
+    # -Werror=stringop-overflow in src/tls.c (Hmac_UpdateFinal_CT) on GCC 13+.
+    if(TARGET wolfssl AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(wolfssl PRIVATE -Wno-error)
     endif()
     set(BUILD_SHARED_LIBS "${_charon_saved_shared}")

@@ -10,7 +10,7 @@
 #     charon-netlab --suite all --artifacts-dir /artifacts
 
 # ── Stage 1: Build charon_device (with Mbed TLS 3.6.3 + wolfSSL 5.7.6) ───────
-FROM ubuntu:24.04 AS builder
+FROM ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b AS builder
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -44,32 +44,17 @@ RUN cmake -S . -B /build -G Ninja \
         /build/src/tls/libcharon_tls_wolfssl.a
 
 # ── Stage 2: Minimal runtime with independent network peers ──────────────────
-FROM ubuntu:24.04 AS runtime
+FROM ubuntu:24.04@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Install established independent networking implementations and packet tools.
-# Exact installed package versions are recorded into /opt/charon-netlab/manifest.txt.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        avahi-daemon \
-        avahi-utils \
-        chrony \
-        dnsmasq \
-        iproute2 \
-        iputils-ping \
-        mosquitto \
-        nginx-light \
-        openssl \
-        python3 \
-        python3-scapy \
-        radvd \
-        tcpdump \
-        tshark \
+# Install established independent networking implementations and packet tools
+# from a single shared list so the recorded package manifest never drifts.
+ARG NETLAB_RUNTIME_PKGS="avahi-daemon avahi-utils chrony dnsmasq iproute2 iputils-ping mosquitto nginx-light openssl python3 python3-scapy radvd tcpdump tshark"
+RUN apt-get update && apt-get install -y --no-install-recommends ${NETLAB_RUNTIME_PKGS} \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /opt/charon-netlab/bin /artifacts \
-    && dpkg-query -W -f='${Package}=${Version}\n' \
-        avahi-daemon chrony dnsmasq iproute2 iputils-ping mosquitto \
-        nginx-light openssl python3 python3-scapy radvd tcpdump tshark \
+    && dpkg-query -W -f='${Package}=${Version}\n' ${NETLAB_RUNTIME_PKGS} \
         > /opt/charon-netlab/manifest.txt
 
 COPY --from=builder /build/netlab/charon_device /opt/charon-netlab/bin/charon_device
