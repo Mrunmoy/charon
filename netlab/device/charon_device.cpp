@@ -1047,14 +1047,27 @@ struct device_runtime_metrics
     uint64_t rx_errors{0U};
     uint64_t arp_service_errors{0U};
     uint64_t tcp_service_errors{0U};
-    uint64_t proto_service_errors{0U};
+    uint64_t icmpv6_service_errors{0U};
+    uint64_t tcp6_service_errors{0U};
+    uint64_t igmp_service_errors{0U};
+    uint64_t dhcp_service_errors{0U};
+    uint64_t dns_service_errors{0U};
+    uint64_t sntp_service_errors{0U};
+    uint64_t mqtt_service_errors{0U};
     size_t pool_capacity{0U};
     size_t pool_available_end{0U};
     size_t pool_min_available{0U};
 };
 
-struct m3_metrics_view
+struct device_metrics_view
 {
+    const charon::eth::ethernet_stats& eth_st;
+    const charon::ipv4::ipv4_stats& ip_st;
+    const charon::icmp::icmp_stats& icmp_st;
+    const udp_echo_workload& udp_echo;
+    const tcp_echo_workload& tcp_echo;
+    const charon::tcp::tcp_stats& tcp_st;
+    const tcp_client_workload& tcp_client;
     const charon::ipv6::ipv6_stats& ipv6_st;
     const charon::icmpv6::icmpv6_stats& icmpv6_st;
     const charon::netlab::udp6_echo_workload& udp6_echo;
@@ -1076,24 +1089,23 @@ struct m3_metrics_view
     charon::core::error tls_err{charon::core::error::ok};
     uint32_t tls_verified_bytes{0U};
     uint32_t tls_mismatch_count{0U};
+    uint32_t tls_close_errors{0U};
 };
 
-void format_ipv4_str(const charon::netif::ipv4_address addr, std::span<char> out) noexcept
+[[nodiscard]] bool format_ipv4_str(const charon::netif::ipv4_address addr,
+                                   std::span<char> out) noexcept
 {
     const uint32_t v = addr.value;
-    (void)std::snprintf(out.data(), out.size(), "%u.%u.%u.%u",
-                        static_cast<unsigned>((v >> 24U) & 0xFFU),
-                        static_cast<unsigned>((v >> 16U) & 0xFFU),
-                        static_cast<unsigned>((v >> 8U) & 0xFFU), static_cast<unsigned>(v & 0xFFU));
+    const int written = std::snprintf(
+        out.data(), out.size(), "%u.%u.%u.%u", static_cast<unsigned>((v >> 24U) & 0xFFU),
+        static_cast<unsigned>((v >> 16U) & 0xFFU), static_cast<unsigned>((v >> 8U) & 0xFFU),
+        static_cast<unsigned>(v & 0xFFU));
+    return written > 0 && static_cast<size_t>(written) < out.size();
 }
 
-[[nodiscard]] bool
-write_metrics(const std::string_view path, const device_config& cfg,
-              const device_runtime_metrics& rt, const charon::eth::ethernet_stats& eth_st,
-              const charon::ipv4::ipv4_stats& ip_st, const charon::icmp::icmp_stats& icmp_st,
-              const udp_echo_workload& udp_echo, const tcp_echo_workload& tcp_echo,
-              const charon::tcp::tcp_stats& tcp_st, const tcp_client_workload& tcp_client,
-              const m3_metrics_view& m3) noexcept
+[[nodiscard]] bool write_metrics(const std::string_view path, const device_config& cfg,
+                                 const device_runtime_metrics& rt,
+                                 const device_metrics_view& mv) noexcept
 {
     if (path.empty())
     {
@@ -1106,6 +1118,16 @@ write_metrics(const std::string_view path, const device_config& cfg,
         return false;
     }
     std::memcpy(zpath.data(), path.data(), path.size());
+
+    std::array<char, 20U> dhcp_ip_str{};
+    std::array<char, 20U> dns_ip_str{};
+    if (!format_ipv4_str(mv.dhcp_obs.last_lease.address, dhcp_ip_str) ||
+        !format_ipv4_str(mv.dns_obs.resolved_ip, dns_ip_str))
+    {
+        std::fprintf(stderr, "charon_device: failed to format IPv4 address for metrics\n");
+        return false;
+    }
+
     FILE* const fp = std::fopen(zpath.data(), "wb");
     if (fp == nullptr)
     {
@@ -1114,10 +1136,10 @@ write_metrics(const std::string_view path, const device_config& cfg,
         return false;
     }
 
-    std::array<char, 20U> dhcp_ip_str{};
-    format_ipv4_str(m3.dhcp_obs.last_lease.address, dhcp_ip_str);
-    std::array<char, 20U> dns_ip_str{};
-    format_ipv4_str(m3.dns_obs.resolved_ip, dns_ip_str);
+    const uint64_t proto_service_errors = rt.icmpv6_service_errors + rt.tcp6_service_errors +
+                                          rt.igmp_service_errors + rt.dhcp_service_errors +
+                                          rt.dns_service_errors + rt.sntp_service_errors +
+                                          rt.mqtt_service_errors;
 
     const int n = std::fprintf(
         fp,
@@ -1128,6 +1150,15 @@ write_metrics(const std::string_view path, const device_config& cfg,
         "  \"arp_service_errors\": %llu,\n"
         "  \"tcp_service_errors\": %llu,\n"
         "  \"proto_service_errors\": %llu,\n"
+        "  \"service_errors_by_proto\": {\n"
+        "    \"icmpv6\": %llu,\n"
+        "    \"tcp6\": %llu,\n"
+        "    \"igmp\": %llu,\n"
+        "    \"dhcp\": %llu,\n"
+        "    \"dns\": %llu,\n"
+        "    \"sntp\": %llu,\n"
+        "    \"mqtt\": %llu\n"
+        "  },\n"
         "  \"pool_capacity\": %zu,\n"
         "  \"pool_available_end\": %zu,\n"
         "  \"pool_min_available\": %zu,\n"
@@ -1207,6 +1238,7 @@ write_metrics(const std::string_view path, const device_config& cfg,
         "    \"tx_bytes\": %llu,\n"
         "    \"overflow_drops\": %llu,\n"
         "    \"pause_errors\": %llu,\n"
+        "    \"close_errors\": %llu,\n"
         "    \"rx_bad_checksum\": %u\n"
         "  },\n"
         "  \"dhcp\": {\n"
@@ -1247,7 +1279,8 @@ write_metrics(const std::string_view path, const device_config& cfg,
         "    \"ok\": %s,\n"
         "    \"status_code\": %u,\n"
         "    \"body_bytes\": %zu,\n"
-        "    \"body_fnv1a\": %u\n"
+        "    \"body_fnv1a\": %u,\n"
+        "    \"close_errors\": %u\n"
         "  },\n"
         "  \"mqtt\": {\n"
         "    \"enabled\": %s,\n"
@@ -1256,7 +1289,8 @@ write_metrics(const std::string_view path, const device_config& cfg,
         "    \"connected\": %s,\n"
         "    \"subscribed\": %s,\n"
         "    \"published\": %s,\n"
-        "    \"received_match\": %s\n"
+        "    \"received_match\": %s,\n"
+        "    \"disconnect_errors\": %u\n"
         "  },\n"
         "  \"tls\": {\n"
         "    \"enabled\": %s,\n"
@@ -1266,7 +1300,8 @@ write_metrics(const std::string_view path, const device_config& cfg,
         "    \"handshake_complete\": %s,\n"
         "    \"error\": \"%s\",\n"
         "    \"verified_bytes\": %u,\n"
-        "    \"mismatch_count\": %u\n"
+        "    \"mismatch_count\": %u,\n"
+        "    \"close_errors\": %u\n"
         "  }\n"
         "}\n",
         static_cast<unsigned long long>(rt.elapsed_ms),
@@ -1274,58 +1309,68 @@ write_metrics(const std::string_view path, const device_config& cfg,
         static_cast<unsigned long long>(rt.rx_errors),
         static_cast<unsigned long long>(rt.arp_service_errors),
         static_cast<unsigned long long>(rt.tcp_service_errors),
-        static_cast<unsigned long long>(rt.proto_service_errors), rt.pool_capacity,
-        rt.pool_available_end, rt.pool_min_available, eth_st.rx_dispatched, eth_st.rx_filtered,
-        eth_st.tx_sent, static_cast<unsigned>(cfg.vlan_id), ip_st.rx_dispatched,
-        ip_st.rx_reassembled, ip_st.rx_fragments_dropped, ip_st.tx_sent, ip_st.tx_fragments,
-        ip_st.tx_errors, icmp_st.rx_echo_requests, icmp_st.tx_echo_replies, icmp_st.tx_errors,
-        static_cast<unsigned long long>(udp_echo.rx_datagrams),
-        static_cast<unsigned long long>(udp_echo.rx_bytes),
-        static_cast<unsigned long long>(udp_echo.tx_datagrams),
-        static_cast<unsigned long long>(udp_echo.tx_errors),
-        static_cast<unsigned long long>(tcp_echo.accepted_conns),
-        static_cast<unsigned long long>(tcp_echo.closed_conns),
-        static_cast<unsigned long long>(tcp_echo.rx_bytes),
-        static_cast<unsigned long long>(tcp_echo.tx_bytes),
-        static_cast<unsigned long long>(tcp_echo.overflow_drops),
-        static_cast<unsigned long long>(tcp_echo.slot_exhausted),
-        static_cast<unsigned long long>(tcp_echo.send_errors),
-        static_cast<unsigned long long>(tcp_echo.pause_errors),
-        static_cast<unsigned long long>(tcp_echo.close_errors()), tcp_st.rx_segments,
-        tcp_st.tx_segments, tcp_st.tx_retransmits, tcp_st.rx_bad_checksum,
-        cfg.has_tcp_client ? "true" : "false", tcp_client.connected ? "true" : "false",
-        tcp_client.done ? "true" : "false", tcp_client.failed ? "true" : "false",
-        tcp_client.sent_bytes, tcp_client.verified_bytes, tcp_client.mismatch_count,
-        m3.ipv6_st.rx_dispatched, m3.ipv6_st.tx_sent, m3.ipv6_st.tx_queued_ndp,
-        m3.ipv6_st.tx_errors, m3.icmpv6_st.rx_echo_requests, m3.icmpv6_st.tx_echo_replies,
-        m3.icmpv6_st.rx_ns, m3.icmpv6_st.tx_na, m3.icmpv6_st.rx_na, m3.icmpv6_st.tx_ns,
-        static_cast<unsigned long long>(m3.udp6_echo.rx_datagrams),
-        static_cast<unsigned long long>(m3.udp6_echo.tx_datagrams),
-        static_cast<unsigned long long>(m3.udp6_echo.tx_errors),
-        static_cast<unsigned long long>(m3.tcp6_echo.accepted_conns),
-        static_cast<unsigned long long>(m3.tcp6_echo.rx_bytes),
-        static_cast<unsigned long long>(m3.tcp6_echo.tx_bytes),
-        static_cast<unsigned long long>(m3.tcp6_echo.overflow_drops),
-        static_cast<unsigned long long>(m3.tcp6_echo.pause_errors), m3.tcp6_st.rx_bad_checksum,
-        cfg.enable_dhcp ? "true" : "false", m3.dhcp_obs.bound ? "true" : "false",
-        dhcp_ip_str.data(), m3.dhcp_st.rx_offer, m3.dhcp_st.rx_ack,
-        !cfg.dns_query.empty() ? "true" : "false", m3.dns_obs.done ? "true" : "false",
-        charon::core::to_string(m3.dns_obs.status).data(), dns_ip_str.data(),
-        static_cast<unsigned>(m3.dns_obs.address_count), m3.dns_st.rx_valid, m3.igmp_st.tx_reports,
-        m3.igmp_st.tx_leaves, m3.mdns_st.rx_queries, m3.mdns_st.tx_responses, m3.mdns_st.tx_errors,
-        cfg.has_sntp ? "true" : "false", m3.sntp_obs.done ? "true" : "false",
-        m3.sntp_obs.synced ? "true" : "false",
-        static_cast<unsigned long long>(m3.sntp_obs.unix_time_ms), m3.sntp_obs.rtt_ms,
-        static_cast<unsigned>(m3.sntp_obs.stratum), cfg.has_http_get ? "true" : "false",
-        m3.http_w.done ? "true" : "false", m3.http_w.ok ? "true" : "false",
-        static_cast<unsigned>(m3.http_w.status_code), m3.http_w.body_bytes, m3.http_w.body_fnv1a,
-        cfg.has_mqtt ? "true" : "false", m3.mqtt_w.done ? "true" : "false",
-        m3.mqtt_w.ok ? "true" : "false", m3.mqtt_w.connected ? "true" : "false",
-        m3.mqtt_w.subscribed ? "true" : "false", m3.mqtt_w.published ? "true" : "false",
-        m3.mqtt_w.received_match ? "true" : "false", cfg.has_tls_echo ? "true" : "false",
-        m3.tls_compiled ? "true" : "false", m3.tls_done ? "true" : "false",
-        m3.tls_ok ? "true" : "false", m3.tls_handshake ? "true" : "false",
-        charon::core::to_string(m3.tls_err).data(), m3.tls_verified_bytes, m3.tls_mismatch_count);
+        static_cast<unsigned long long>(proto_service_errors),
+        static_cast<unsigned long long>(rt.icmpv6_service_errors),
+        static_cast<unsigned long long>(rt.tcp6_service_errors),
+        static_cast<unsigned long long>(rt.igmp_service_errors),
+        static_cast<unsigned long long>(rt.dhcp_service_errors),
+        static_cast<unsigned long long>(rt.dns_service_errors),
+        static_cast<unsigned long long>(rt.sntp_service_errors),
+        static_cast<unsigned long long>(rt.mqtt_service_errors), rt.pool_capacity,
+        rt.pool_available_end, rt.pool_min_available, mv.eth_st.rx_dispatched,
+        mv.eth_st.rx_filtered, mv.eth_st.tx_sent, static_cast<unsigned>(cfg.vlan_id),
+        mv.ip_st.rx_dispatched, mv.ip_st.rx_reassembled, mv.ip_st.rx_fragments_dropped,
+        mv.ip_st.tx_sent, mv.ip_st.tx_fragments, mv.ip_st.tx_errors, mv.icmp_st.rx_echo_requests,
+        mv.icmp_st.tx_echo_replies, mv.icmp_st.tx_errors,
+        static_cast<unsigned long long>(mv.udp_echo.rx_datagrams),
+        static_cast<unsigned long long>(mv.udp_echo.rx_bytes),
+        static_cast<unsigned long long>(mv.udp_echo.tx_datagrams),
+        static_cast<unsigned long long>(mv.udp_echo.tx_errors),
+        static_cast<unsigned long long>(mv.tcp_echo.accepted_conns),
+        static_cast<unsigned long long>(mv.tcp_echo.closed_conns),
+        static_cast<unsigned long long>(mv.tcp_echo.rx_bytes),
+        static_cast<unsigned long long>(mv.tcp_echo.tx_bytes),
+        static_cast<unsigned long long>(mv.tcp_echo.overflow_drops),
+        static_cast<unsigned long long>(mv.tcp_echo.slot_exhausted),
+        static_cast<unsigned long long>(mv.tcp_echo.send_errors),
+        static_cast<unsigned long long>(mv.tcp_echo.pause_errors),
+        static_cast<unsigned long long>(mv.tcp_echo.close_errors()), mv.tcp_st.rx_segments,
+        mv.tcp_st.tx_segments, mv.tcp_st.tx_retransmits, mv.tcp_st.rx_bad_checksum,
+        cfg.has_tcp_client ? "true" : "false", mv.tcp_client.connected ? "true" : "false",
+        mv.tcp_client.done ? "true" : "false", mv.tcp_client.failed ? "true" : "false",
+        mv.tcp_client.sent_bytes, mv.tcp_client.verified_bytes, mv.tcp_client.mismatch_count,
+        mv.ipv6_st.rx_dispatched, mv.ipv6_st.tx_sent, mv.ipv6_st.tx_queued_ndp,
+        mv.ipv6_st.tx_errors, mv.icmpv6_st.rx_echo_requests, mv.icmpv6_st.tx_echo_replies,
+        mv.icmpv6_st.rx_ns, mv.icmpv6_st.tx_na, mv.icmpv6_st.rx_na, mv.icmpv6_st.tx_ns,
+        static_cast<unsigned long long>(mv.udp6_echo.rx_datagrams),
+        static_cast<unsigned long long>(mv.udp6_echo.tx_datagrams),
+        static_cast<unsigned long long>(mv.udp6_echo.tx_errors),
+        static_cast<unsigned long long>(mv.tcp6_echo.accepted_conns),
+        static_cast<unsigned long long>(mv.tcp6_echo.rx_bytes),
+        static_cast<unsigned long long>(mv.tcp6_echo.tx_bytes),
+        static_cast<unsigned long long>(mv.tcp6_echo.overflow_drops),
+        static_cast<unsigned long long>(mv.tcp6_echo.pause_errors),
+        static_cast<unsigned long long>(mv.tcp6_echo.close_errors), mv.tcp6_st.rx_bad_checksum,
+        cfg.enable_dhcp ? "true" : "false", mv.dhcp_obs.bound ? "true" : "false",
+        dhcp_ip_str.data(), mv.dhcp_st.rx_offer, mv.dhcp_st.rx_ack,
+        !cfg.dns_query.empty() ? "true" : "false", mv.dns_obs.done ? "true" : "false",
+        charon::core::to_string(mv.dns_obs.status).data(), dns_ip_str.data(),
+        static_cast<unsigned>(mv.dns_obs.address_count), mv.dns_st.rx_valid, mv.igmp_st.tx_reports,
+        mv.igmp_st.tx_leaves, mv.mdns_st.rx_queries, mv.mdns_st.tx_responses, mv.mdns_st.tx_errors,
+        cfg.has_sntp ? "true" : "false", mv.sntp_obs.done ? "true" : "false",
+        mv.sntp_obs.synced ? "true" : "false",
+        static_cast<unsigned long long>(mv.sntp_obs.unix_time_ms), mv.sntp_obs.rtt_ms,
+        static_cast<unsigned>(mv.sntp_obs.stratum), cfg.has_http_get ? "true" : "false",
+        mv.http_w.done ? "true" : "false", mv.http_w.ok ? "true" : "false",
+        static_cast<unsigned>(mv.http_w.status_code), mv.http_w.body_bytes, mv.http_w.body_fnv1a,
+        mv.http_w.close_errors, cfg.has_mqtt ? "true" : "false", mv.mqtt_w.done ? "true" : "false",
+        mv.mqtt_w.ok ? "true" : "false", mv.mqtt_w.connected ? "true" : "false",
+        mv.mqtt_w.subscribed ? "true" : "false", mv.mqtt_w.published ? "true" : "false",
+        mv.mqtt_w.received_match ? "true" : "false", mv.mqtt_w.disconnect_errors,
+        cfg.has_tls_echo ? "true" : "false", mv.tls_compiled ? "true" : "false",
+        mv.tls_done ? "true" : "false", mv.tls_ok ? "true" : "false",
+        mv.tls_handshake ? "true" : "false", charon::core::to_string(mv.tls_err).data(),
+        mv.tls_verified_bytes, mv.tls_mismatch_count, mv.tls_close_errors);
     const bool close_ok = (std::fclose(fp) == 0);
     if (n < 0 || !close_ok)
     {
@@ -1426,19 +1471,19 @@ int main(const int argc, char* const* const argv)
 
     charon::arp::arp_layer arp({eth, bus, clk});
     charon::ipv4::ipv4_layer ipv4({eth, arp});
-    static charon::ipv4::fragment_reassembler reassembler(clk);
+    charon::ipv4::fragment_reassembler reassembler(clk);
     ipv4.set_reassembler(&reassembler);
     charon::icmp::icmp_layer icmp(ipv4);
     charon::igmp::igmp_layer igmp({ipv4, clk, &rng});
     ipv4.set_multicast_filter(&igmp);
     charon::udp::udp_layer udp({ipv4, &rng});
-    static charon::tcp::tcp_layer tcp({ipv4, clk, &rng});
+    charon::tcp::tcp_layer tcp({ipv4, clk, &rng});
 
     charon::ipv6::ipv6_layer ipv6({eth, nullptr});
     charon::icmpv6::icmpv6_layer icmpv6({eth, ipv6, clk, nullptr});
     ipv6.set_neighbor_resolver(&icmpv6);
     charon::udp::udp6_layer udp6({ipv6, &rng});
-    static charon::tcp::tcp6_layer tcp6({ipv6, clk, &rng});
+    charon::tcp::tcp6_layer tcp6({ipv6, clk, &rng});
 
     if (eth.register_handler(charon::eth::ethertype::arp, arp) != charon::core::error::ok ||
         eth.register_handler(charon::eth::ethertype::ipv4, ipv4) != charon::core::error::ok ||
@@ -1457,10 +1502,10 @@ int main(const int argc, char* const* const argv)
     }
 
     udp_echo_workload udp_echo(udp, nif);
-    static tcp_echo_workload tcp_echo(tcp, nif);
+    tcp_echo_workload tcp_echo(tcp, nif);
     tcp_client_workload tcp_client(tcp, nif, cfg.seed, cfg.tcp_client_bytes);
     charon::netlab::udp6_echo_workload udp6_echo(udp6, nif);
-    static charon::netlab::tcp6_echo_workload tcp6_echo(tcp6, nif);
+    charon::netlab::tcp6_echo_workload tcp6_echo(tcp6, nif);
 
     charon::dhcp::dhcp_client dhcp_cli({udp, clk, &rng});
     charon::netlab::dhcp_workload_observer dhcp_obs;
@@ -1471,11 +1516,11 @@ int main(const int argc, char* const* const argv)
     charon::sntp::sntp_client sntp_cli({udp, clk, &rng, &sntp_obs});
     charon::netlab::http_get_workload http_w(tcp, nif, cfg.http_host, cfg.http_path);
     charon::netlab::mqtt_echo_workload mqtt_w;
-    static charon::mqtt::mqtt_client mqtt_cli({tcp, clk, mqtt_w});
+    charon::mqtt::mqtt_client mqtt_cli({tcp, clk, mqtt_w});
     mqtt_w.set_client(mqtt_cli);
 
 #if defined(CHARON_NETLAB_HAS_MBEDTLS) || defined(CHARON_NETLAB_HAS_WOLFSSL)
-    static charon::netlab::tls_echo_workload tls_w(tcp, nif, cfg.seed, cfg.tls_bytes);
+    charon::netlab::tls_echo_workload tls_w(tcp, nif, cfg.seed, cfg.tls_bytes);
     std::array<uint8_t, 4096U> ca_pem_buf{};
     size_t ca_pem_len = 0U;
     if (cfg.has_tls_echo && !cfg.tls_ca_path.empty())
@@ -1575,6 +1620,12 @@ int main(const int argc, char* const* const argv)
             {
                 srv = dhcp_obs.last_lease.dns_servers[0];
             }
+            if (srv.value == 0U)
+            {
+                std::fprintf(stderr, "charon_device: --dns-query requires --dns-server or a DHCP "
+                                     "lease providing a DNS server\n");
+                return false;
+            }
             const std::array<charon::netif::ipv4_address, 1U> srvs{srv};
             if (dns_res.set_servers(srvs) != charon::core::error::ok ||
                 dns_res.resolve_a(nif, cfg.dns_query, dns_obs) != charon::core::error::ok)
@@ -1618,10 +1669,12 @@ int main(const int argc, char* const* const argv)
         {
 #if defined(CHARON_NETLAB_HAS_MBEDTLS) || defined(CHARON_NETLAB_HAS_WOLFSSL)
             const std::span<const uint8_t> ca_span{ca_pem_buf.data(), ca_pem_len};
-            if (tls_w.start(cfg.tls_ip, cfg.tls_port, cfg.tls_backend, cfg.tls_sni, ca_span) !=
-                charon::core::error::ok)
+            const charon::core::error terr =
+                tls_w.start(cfg.tls_ip, cfg.tls_port, cfg.tls_backend, cfg.tls_sni, ca_span);
+            if (terr != charon::core::error::ok)
             {
-                // Keep running briefly so metrics record the exact error code.
+                std::fprintf(stderr, "charon_device: TLS start failed: %s\n",
+                             charon::core::to_string(terr).data());
             }
 #else
             std::fprintf(stderr, "charon_device: TLS requested but no TLS backend compiled\n");
@@ -1713,15 +1766,33 @@ int main(const int argc, char* const* const argv)
         {
             ++rt.tcp_service_errors;
         }
-        if (icmpv6.service(nif) != charon::core::error::ok ||
-            tcp6.service(nif) != charon::core::error::ok ||
-            igmp.service(nif) != charon::core::error::ok ||
-            dhcp_cli.service(nif) != charon::core::error::ok ||
-            dns_res.service(nif) != charon::core::error::ok ||
-            sntp_cli.service(nif) != charon::core::error::ok ||
-            mqtt_cli.service() != charon::core::error::ok)
+        if (icmpv6.service(nif) != charon::core::error::ok)
         {
-            ++rt.proto_service_errors;
+            ++rt.icmpv6_service_errors;
+        }
+        if (tcp6.service(nif) != charon::core::error::ok)
+        {
+            ++rt.tcp6_service_errors;
+        }
+        if (igmp.service(nif) != charon::core::error::ok)
+        {
+            ++rt.igmp_service_errors;
+        }
+        if (dhcp_cli.service(nif) != charon::core::error::ok)
+        {
+            ++rt.dhcp_service_errors;
+        }
+        if (dns_res.service(nif) != charon::core::error::ok)
+        {
+            ++rt.dns_service_errors;
+        }
+        if (sntp_cli.service(nif) != charon::core::error::ok)
+        {
+            ++rt.sntp_service_errors;
+        }
+        if (mqtt_cli.service() != charon::core::error::ok)
+        {
+            ++rt.mqtt_service_errors;
         }
 
         if (cfg.enable_dhcp && dhcp_obs.bound && !ip_ready_workloads_started)
@@ -1807,14 +1878,21 @@ int main(const int argc, char* const* const argv)
     {
         if (mdns.stop() != charon::core::error::ok)
         {
-            ++rt.proto_service_errors;
+            ++rt.igmp_service_errors;
         }
     }
 
     rt.elapsed_ms = clk.now_ms() - start_ms;
     rt.pool_available_end = pool.available();
 
-    m3_metrics_view m3{
+    device_metrics_view mv{
+        eth.stats(),
+        ipv4.stats(),
+        icmp.stats(),
+        udp_echo,
+        tcp_echo,
+        tcp.stats(),
+        tcp_client,
         ipv6.stats(),
         icmpv6.stats(),
         udp6_echo,
@@ -1836,20 +1914,20 @@ int main(const int argc, char* const* const argv)
         charon::core::error::ok,
         0U,
         0U,
+        0U,
     };
 #if defined(CHARON_NETLAB_HAS_MBEDTLS) || defined(CHARON_NETLAB_HAS_WOLFSSL)
-    m3.tls_compiled = true;
-    m3.tls_done = tls_w.done;
-    m3.tls_ok = tls_w.ok;
-    m3.tls_handshake = tls_w.handshake_complete;
-    m3.tls_err = tls_w.last_error;
-    m3.tls_verified_bytes = tls_w.verified_bytes;
-    m3.tls_mismatch_count = tls_w.mismatch_count;
+    mv.tls_compiled = true;
+    mv.tls_done = tls_w.done;
+    mv.tls_ok = tls_w.ok;
+    mv.tls_handshake = tls_w.handshake_complete;
+    mv.tls_err = tls_w.last_error;
+    mv.tls_verified_bytes = tls_w.verified_bytes;
+    mv.tls_mismatch_count = tls_w.mismatch_count;
+    mv.tls_close_errors = tls_w.close_errors;
 #endif
 
-    const bool metrics_ok =
-        write_metrics(cfg.metrics_out, cfg, rt, eth.stats(), ipv4.stats(), icmp.stats(), udp_echo,
-                      tcp_echo, tcp.stats(), tcp_client, m3);
+    const bool metrics_ok = write_metrics(cfg.metrics_out, cfg, rt, mv);
 
     if (poll_failed || !metrics_ok)
     {

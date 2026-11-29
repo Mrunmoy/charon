@@ -839,8 +839,10 @@ core::error tcp_layer::on_ipv4_payload(netif::network_interface& nif, const ipv4
         }
     }
 
-    // Process in-order payload and FIN.
-    bool send_ack = false;
+    // RFC 9293 Section 3.10.7.4: Unacceptable sequence numbers (including 0-byte zero-window
+    // persist probes and keepalive probes at seq == rcv_nxt - 1) MUST elicit an immediate ACK
+    // carrying current rcv_nxt and advertised window.
+    bool send_ack = !in_window;
     bool notify_fin = false;
     if (!seg_data.empty())
     {

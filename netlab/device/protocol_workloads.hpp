@@ -41,6 +41,10 @@
 namespace charon::netlab
 {
 
+/// @brief Compute a deterministic payload byte from @p seed and @p offset.
+/// @param seed   32-bit workload seed.
+/// @param offset Zero-based byte offset in the stream.
+/// @return Deterministic byte value matching the Python NetLab harness generator.
 [[nodiscard]] inline uint8_t deterministic_byte(const uint32_t seed, const uint32_t offset) noexcept
 {
     uint32_t x = seed ^ (offset * 2654435761U);
@@ -50,22 +54,27 @@ namespace charon::netlab
     return static_cast<uint8_t>(x & 0xFFU);
 }
 
-// ── UDP/IPv6 Echo Workload ───────────────────────────────────────────────────
+// ── udp/ipv6 echo workload ───────────────────────────────────
 
+/// @brief Echoes inbound UDP/IPv6 datagrams back to their sender.
 class udp6_echo_workload final : public udp::datagram6_observer
 {
 public:
+    /// @brief Construct a UDP/IPv6 echo workload bound to @p udp6 and @p nif.
+    /// @param udp6 Underlying UDP/IPv6 layer (must outlive this workload).
+    /// @param nif  Network interface used for TX (must outlive this workload).
     udp6_echo_workload(udp::udp6_layer& udp6, netif::network_interface& nif) noexcept
         : m_udp6(udp6)
         , m_nif(nif)
     {
     }
 
-    uint64_t rx_datagrams{0U};
-    uint64_t rx_bytes{0U};
-    uint64_t tx_datagrams{0U};
-    uint64_t tx_errors{0U};
+    uint64_t rx_datagrams{0U}; ///< Total inbound UDP/IPv6 datagrams received.
+    uint64_t rx_bytes{0U};     ///< Total inbound UDP/IPv6 payload bytes received.
+    uint64_t tx_datagrams{0U}; ///< Total echo replies transmitted successfully.
+    uint64_t tx_errors{0U};    ///< Total outbound UDP/IPv6 send failures.
 
+    /// @copydoc udp::datagram6_observer::on_udp6_datagram
     void on_udp6_datagram(const udp::datagram6_info& info,
                           const std::span<const uint8_t> payload) noexcept override
     {
@@ -88,35 +97,44 @@ private:
     netif::network_interface& m_nif;
 };
 
-// ── TCP/IPv6 Echo Workload ───────────────────────────────────────────────────
+// ── tcp/ipv6 echo workload ───────────────────────────────────
 
+/// @brief Multi-connection backpressure-safe TCP/IPv6 echo server.
 class tcp6_echo_workload final : public tcp::tcp_observer
 {
 public:
+    /// @brief Maximum simultaneously tracked TCP/IPv6 connections.
     static constexpr size_t k_max_conns = tcp::tcp6_layer::k_max_connections;
+    /// @brief Per-connection ring buffer capacity in bytes.
     static constexpr size_t k_pending_cap = 16384U;
+    /// @brief High-water mark that pauses TCP/IPv6 RX via zero-window advertisement.
     static constexpr size_t k_pause_threshold = k_pending_cap / 2U;
+    /// @brief Low-water mark that resumes TCP/IPv6 RX with a window-update ACK.
     static constexpr size_t k_resume_threshold = k_pending_cap / 4U;
 
     static_assert(k_pending_cap >= 2U * tcp::tcp6_layer::k_rx_window_size,
                   "k_pending_cap must exceed twice k_rx_window_size for flow-control headroom");
 
+    /// @brief Construct a TCP/IPv6 echo workload bound to @p tcp6 and @p nif.
+    /// @param tcp6 Underlying TCP/IPv6 layer (must outlive this workload).
+    /// @param nif  Network interface used for TX (must outlive this workload).
     tcp6_echo_workload(tcp::tcp6_layer& tcp6, netif::network_interface& nif) noexcept
         : m_tcp6(tcp6)
         , m_nif(nif)
     {
     }
 
-    uint64_t accepted_conns{0U};
-    uint64_t closed_conns{0U};
-    uint64_t rx_bytes{0U};
-    uint64_t tx_bytes{0U};
-    uint64_t overflow_drops{0U};
-    uint64_t slot_exhausted{0U};
-    uint64_t send_errors{0U};
-    uint64_t pause_errors{0U};
-    uint64_t close_errors{0U};
+    uint64_t accepted_conns{0U}; ///< Total accepted TCP/IPv6 connections.
+    uint64_t closed_conns{0U};   ///< Total closed TCP/IPv6 connections.
+    uint64_t rx_bytes{0U};       ///< Total inbound payload bytes received.
+    uint64_t tx_bytes{0U};       ///< Total echoed payload bytes queued to TCP/IPv6.
+    uint64_t overflow_drops{0U}; ///< Bytes dropped due to ring overflow (expected 0).
+    uint64_t slot_exhausted{0U}; ///< Connections aborted because all echo slots were busy.
+    uint64_t send_errors{0U};    ///< Unexpected TCP/IPv6 send failures.
+    uint64_t pause_errors{0U};   ///< Failures calling set_recv_paused().
+    uint64_t close_errors{0U};   ///< Failures calling close() or abort().
 
+    /// @copydoc tcp::tcp_observer::on_tcp_connected
     void on_tcp_connected(const tcp::connection_handle handle) noexcept override
     {
         ++accepted_conns;
@@ -124,9 +142,14 @@ public:
         if (slot == nullptr)
         {
             ++slot_exhausted;
+            if (m_tcp6.abort(m_nif, handle) != core::error::ok)
+            {
+                ++close_errors;
+            }
         }
     }
 
+    /// @copydoc tcp::tcp_observer::on_tcp_data
     void on_tcp_data(const tcp::connection_handle handle,
                      const std::span<const uint8_t> data) noexcept override
     {
@@ -135,6 +158,10 @@ public:
         if (slot == nullptr)
         {
             ++slot_exhausted;
+            if (m_tcp6.abort(m_nif, handle) != core::error::ok)
+            {
+                ++close_errors;
+            }
             return;
         }
 
@@ -164,6 +191,7 @@ public:
         }
     }
 
+    /// @copydoc tcp::tcp_observer::on_tcp_closed
     void on_tcp_closed(const tcp::connection_handle handle,
                        const core::error reason) noexcept override
     {
@@ -190,6 +218,7 @@ public:
         }
     }
 
+    /// @brief Drain pending echo bytes, resume paused receivers, and finalize half-closed slots.
     void service() noexcept
     {
         for (conn_slot& slot : m_slots)
@@ -298,16 +327,18 @@ private:
     std::array<conn_slot, k_max_conns> m_slots{};
 };
 
-// ── DHCPv4 Observer ──────────────────────────────────────────────────────────
+// ── dhcpv4 observer ──────────────────────────────────────────
 
+/// @brief Records DHCPv4 lease acquisition, renewal, and loss events for NetLab metrics.
 class dhcp_workload_observer final : public dhcp::dhcp_observer
 {
 public:
-    bool bound{false};
-    bool lost{false};
-    uint32_t renew_count{0U};
-    dhcp::lease_info last_lease{};
+    bool bound{false};             ///< True when a valid DHCPv4 lease is active.
+    bool lost{false};              ///< True if the lease was lost or NAKed.
+    uint32_t renew_count{0U};      ///< Number of successful lease renewals.
+    dhcp::lease_info last_lease{}; ///< Most recent active lease details.
 
+    /// @copydoc dhcp::dhcp_observer::on_dhcp_event
     void on_dhcp_event(const dhcp::dhcp_event event,
                        const dhcp::lease_info& lease) noexcept override
     {
@@ -331,16 +362,18 @@ public:
     }
 };
 
-// ── DNS Observer ─────────────────────────────────────────────────────────────
+// ── dns observer ─────────────────────────────────────────────
 
+/// @brief Records the outcome of a single NetLab DNS A-record query.
 class dns_workload_observer final : public dns::resolve_observer
 {
 public:
-    bool done{false};
-    core::error status{core::error::ok};
-    netif::ipv4_address resolved_ip{};
-    uint8_t address_count{0U};
+    bool done{false};                    ///< True once resolution has completed or timed out.
+    core::error status{core::error::ok}; ///< Resolution status code.
+    netif::ipv4_address resolved_ip{};   ///< First resolved IPv4 A record, if any.
+    uint8_t address_count{0U};           ///< Number of IPv4 addresses returned.
 
+    /// @copydoc dns::resolve_observer::on_dns_result
     void on_dns_result(const std::string_view /*hostname*/,
                        const dns::resolve_result& result) noexcept override
     {
@@ -354,18 +387,20 @@ public:
     }
 };
 
-// ── SNTP Observer ────────────────────────────────────────────────────────────
+// ── sntp observer ────────────────────────────────────────────
 
+/// @brief Records the outcome of a single NetLab SNTPv4 synchronization.
 class sntp_workload_observer final : public sntp::sntp_observer
 {
 public:
-    bool done{false};
-    bool synced{false};
-    core::error err{core::error::ok};
-    uint64_t unix_time_ms{0U};
-    uint32_t rtt_ms{0U};
-    uint8_t stratum{0U};
+    bool done{false};                 ///< True once sync succeeded or failed.
+    bool synced{false};               ///< True if a valid SNTPv4 response was accepted.
+    core::error err{core::error::ok}; ///< Error code on sync failure.
+    uint64_t unix_time_ms{0U};        ///< Server transmit timestamp in Unix ms.
+    uint32_t rtt_ms{0U};              ///< Measured round-trip time in milliseconds.
+    uint8_t stratum{0U};              ///< Server stratum (1..15).
 
+    /// @copydoc sntp::sntp_observer::on_sntp_sync
     void on_sntp_sync(const sntp::sync_result& res) noexcept override
     {
         done = true;
@@ -376,6 +411,7 @@ public:
         stratum = res.stratum;
     }
 
+    /// @copydoc sntp::sntp_observer::on_sntp_error
     void on_sntp_error(const core::error e) noexcept override
     {
         done = true;
@@ -384,11 +420,18 @@ public:
     }
 };
 
-// ── HTTP/1.1 GET Client Workload ─────────────────────────────────────────────
+// ── http/1.1 get client workload ─────────────────────────────
 
+/// @brief Issues a single HTTP/1.1 GET over Charon TCP and stream-hashes the response body.
+/// @note The @p host and @p target views supplied at construction must outlive this workload.
 class http_get_workload final : public tcp::tcp_observer
 {
 public:
+    /// @brief Construct an HTTP/1.1 GET workload.
+    /// @param tcp    Underlying TCP layer (must outlive this workload).
+    /// @param nif    Network interface used for TX (must outlive this workload).
+    /// @param host   Non-owning Host header value (must outlive this workload).
+    /// @param target Non-owning request-target path (must outlive this workload).
     http_get_workload(tcp::tcp_layer& tcp, netif::network_interface& nif,
                       const std::string_view host, const std::string_view target) noexcept
         : m_tcp(tcp)
@@ -398,12 +441,18 @@ public:
     {
     }
 
-    bool done{false};
-    bool ok{false};
-    uint16_t status_code{0U};
-    size_t body_bytes{0U};
-    uint32_t body_fnv1a{2166136261U};
+    bool done{false};                 ///< True when response completes or connection closes.
+    bool ok{false};                   ///< True on HTTP 200 with full body received.
+    bool header_overflow{false};      ///< True if HTTP response headers exceeded 4 KiB buffer.
+    uint16_t status_code{0U};         ///< Decoded HTTP status code.
+    size_t body_bytes{0U};            ///< Total response body bytes hashed.
+    uint32_t body_fnv1a{2166136261U}; ///< Incremental FNV-1a 32-bit hash of response body.
+    uint32_t close_errors{0U};        ///< Unexpected TCP close failures.
 
+    /// @brief Initiate TCP connection to the HTTP server at @p ip : @p port.
+    /// @param ip   Server IPv4 address.
+    /// @param port Server TCP port.
+    /// @return @ref core::error::ok or a TCP connect error.
     [[nodiscard]] core::error start(const netif::ipv4_address ip, const uint16_t port) noexcept
     {
         const core::result<tcp::connection_handle> res =
@@ -417,6 +466,7 @@ public:
         return core::error::ok;
     }
 
+    /// @copydoc tcp::tcp_observer::on_tcp_connected
     void on_tcp_connected(const tcp::connection_handle handle) noexcept override
     {
         m_handle = handle;
@@ -442,20 +492,60 @@ public:
         }
     }
 
+    /// @copydoc tcp::tcp_observer::on_tcp_data
     void on_tcp_data(const tcp::connection_handle /*handle*/,
                      const std::span<const uint8_t> data) noexcept override
     {
-        const size_t space = m_rx.size() - m_rx_len;
+        if (done)
+        {
+            return;
+        }
+        if (m_headers_parsed)
+        {
+            hash_body(data);
+            check_complete();
+            return;
+        }
+
+        const size_t space = m_hdr_buf.size() - m_hdr_len;
         const size_t copy_n = std::min(space, data.size());
-        std::memcpy(m_rx.data() + m_rx_len, data.data(), copy_n);
-        m_rx_len += copy_n;
-        try_parse();
+        std::memcpy(m_hdr_buf.data() + m_hdr_len, data.data(), copy_n);
+        m_hdr_len += copy_n;
+
+        const core::result<http::response_view> resp =
+            http::parse_response(std::span<const uint8_t>{m_hdr_buf.data(), m_hdr_len});
+        if (!resp.has_value())
+        {
+            if (resp.err() != core::error::would_block || m_hdr_len == m_hdr_buf.size())
+            {
+                header_overflow = (m_hdr_len == m_hdr_buf.size());
+                done = true;
+            }
+            return;
+        }
+
+        m_headers_parsed = true;
+        status_code = resp.value().status_code;
+        m_has_cl = resp.value().has_content_length;
+        m_expected_cl = resp.value().content_length;
+
+        const size_t hdr_bytes = resp.value().header_bytes;
+        if (m_hdr_len > hdr_bytes)
+        {
+            hash_body(
+                std::span<const uint8_t>{m_hdr_buf.data() + hdr_bytes, m_hdr_len - hdr_bytes});
+        }
+        if (copy_n < data.size())
+        {
+            hash_body(data.subspan(copy_n));
+        }
+        check_complete();
     }
 
+    /// @copydoc tcp::tcp_observer::on_tcp_closed
     void on_tcp_closed(const tcp::connection_handle /*handle*/,
                        const core::error /*reason*/) noexcept override
     {
-        try_parse();
         if (!done && m_headers_parsed && (!m_has_cl || body_bytes >= m_expected_cl))
         {
             ok = (status_code == 200U);
@@ -464,39 +554,31 @@ public:
     }
 
 private:
-    void try_parse() noexcept
+    void hash_body(const std::span<const uint8_t> chunk) noexcept
     {
-        if (!m_headers_parsed)
+        for (const uint8_t b : chunk)
         {
-            const core::result<http::response_view> resp =
-                http::parse_response(std::span<const uint8_t>{m_rx.data(), m_rx_len});
-            if (!resp.has_value())
+            if (m_has_cl && body_bytes >= m_expected_cl)
             {
-                return;
+                break;
             }
-            m_headers_parsed = true;
-            status_code = resp.value().status_code;
-            m_has_cl = resp.value().has_content_length;
-            m_expected_cl = resp.value().content_length;
-            m_body_offset = resp.value().header_bytes;
-        }
-
-        while (m_hashed_up_to < (m_rx_len - m_body_offset))
-        {
-            const uint8_t b = m_rx[m_body_offset + m_hashed_up_to];
             body_fnv1a ^= b;
             body_fnv1a *= 16777619U;
-            ++m_hashed_up_to;
             ++body_bytes;
         }
+    }
 
-        if (m_has_cl && body_bytes >= m_expected_cl)
+    void check_complete() noexcept
+    {
+        if (m_has_cl && body_bytes >= m_expected_cl && !done)
         {
             ok = (status_code == 200U);
             done = true;
-            if (m_tcp.close(m_nif, m_handle) != core::error::ok)
+            const core::error cerr = m_tcp.close(m_nif, m_handle);
+            if (cerr != core::error::ok && cerr != core::error::not_found &&
+                cerr != core::error::not_connected)
             {
-                // Connection may already be closing from peer.
+                ++close_errors;
             }
         }
     }
@@ -506,37 +588,42 @@ private:
     std::string_view m_host{};
     std::string_view m_target{};
     tcp::connection_handle m_handle{};
-    std::array<uint8_t, 4096U> m_rx{};
-    size_t m_rx_len{0U};
-    size_t m_body_offset{0U};
-    size_t m_hashed_up_to{0U};
+    std::array<uint8_t, 4096U> m_hdr_buf{};
+    size_t m_hdr_len{0U};
     size_t m_expected_cl{0U};
     bool m_headers_parsed{false};
     bool m_has_cl{false};
 };
 
-// ── MQTT 3.1.1 QoS 1 Echo Workload ───────────────────────────────────────────
+// ── mqtt 3.1.1 qos 1 echo workload ───────────────────────────
 
+/// @brief Subscribes, publishes a QoS 1 payload, verifies broker loopback, and disconnects.
 class mqtt_echo_workload final : public mqtt::mqtt_observer
 {
 public:
+    /// @brief Topic used for MQTT QoS 1 echo verification.
     static constexpr std::string_view k_topic = "charon/netlab/echo";
+    /// @brief Payload published and verified on @ref k_topic.
     static constexpr std::string_view k_payload = "charon-netlab-mqtt-qos1-verified";
 
     mqtt_echo_workload() noexcept = default;
 
+    /// @brief Attach the owning @ref mqtt::mqtt_client before starting a session.
+    /// @param client MQTT client instance (must outlive this workload's active session).
     void set_client(mqtt::mqtt_client& client) noexcept
     {
         m_client = &client;
     }
 
-    bool done{false};
-    bool ok{false};
-    bool connected{false};
-    bool subscribed{false};
-    bool published{false};
-    bool received_match{false};
+    bool done{false};           ///< True once verification completes or disconnects.
+    bool ok{false};             ///< True when subscribed, published, and echoed payload matched.
+    bool connected{false};      ///< True when CONNACK succeeded.
+    bool subscribed{false};     ///< True when SUBACK succeeded.
+    bool published{false};      ///< True when QoS 1 PUBLISH was queued.
+    bool received_match{false}; ///< True when inbound PUBLISH matched @ref k_payload.
+    uint32_t disconnect_errors{0U}; ///< Failures calling mqtt_client::disconnect().
 
+    /// @copydoc mqtt::mqtt_observer::on_mqtt_connected
     void on_mqtt_connected(const bool /*session_present*/) noexcept override
     {
         connected = true;
@@ -547,6 +634,7 @@ public:
         }
     }
 
+    /// @copydoc mqtt::mqtt_observer::on_mqtt_message
     void on_mqtt_message(const mqtt::publish_packet& msg) noexcept override
     {
         if (msg.topic == k_topic && msg.payload.size() == k_payload.size() &&
@@ -554,14 +642,19 @@ public:
         {
             received_match = true;
             ok = true;
-            if (m_client != nullptr && m_client->disconnect() != core::error::ok)
+            if (m_client != nullptr)
             {
-                // Best-effort clean disconnect.
+                const core::error derr = m_client->disconnect();
+                if (derr != core::error::ok)
+                {
+                    ++disconnect_errors;
+                }
             }
             done = true;
         }
     }
 
+    /// @copydoc mqtt::mqtt_observer::on_mqtt_suback
     void on_mqtt_suback(const uint16_t /*packet_id*/, const uint8_t return_code) noexcept override
     {
         if (return_code == 0x80U || m_client == nullptr)
@@ -582,10 +675,13 @@ public:
         }
     }
 
+    /// @copydoc mqtt::mqtt_observer::on_mqtt_puback
     void on_mqtt_puback(const uint16_t /*packet_id*/) noexcept override {}
 
+    /// @copydoc mqtt::mqtt_observer::on_mqtt_unsuback
     void on_mqtt_unsuback(const uint16_t /*packet_id*/) noexcept override {}
 
+    /// @copydoc mqtt::mqtt_observer::on_mqtt_disconnected
     void on_mqtt_disconnected(const core::error /*reason*/) noexcept override
     {
         done = true;
@@ -597,11 +693,18 @@ private:
 
 #if defined(CHARON_NETLAB_HAS_MBEDTLS) || defined(CHARON_NETLAB_HAS_WOLFSSL)
 
-// ── TLS Client Echo Workload (Mbed TLS 3.6 / wolfSSL 5.7) ────────────────────
+// ── tls client echo workload ─────────────────────────────────
 
+/// @brief Verifies TLS handshake, X.509/SNI validation, encrypted echo, and close_notify.
+/// @note The @p sni view passed to @ref start must remain valid until @ref done becomes true.
 class tls_echo_workload final : public tcp::tcp_observer, public tls::tls_observer
 {
 public:
+    /// @brief Construct a TLS client echo workload over @p tcp and @p nif.
+    /// @param tcp          Underlying TCP layer (must outlive this workload).
+    /// @param nif          Network interface used for TX (must outlive this workload).
+    /// @param seed         Deterministic payload seed.
+    /// @param target_bytes Number of plaintext bytes to transmit and verify echoed.
     tls_echo_workload(tcp::tcp_layer& tcp, netif::network_interface& nif, const uint32_t seed,
                       const uint32_t target_bytes) noexcept
         : m_tcp(tcp)
@@ -612,14 +715,22 @@ public:
     {
     }
 
-    bool done{false};
-    bool ok{false};
-    bool handshake_complete{false};
-    core::error last_error{core::error::ok};
-    uint32_t sent_bytes{0U};
-    uint32_t verified_bytes{0U};
-    uint32_t mismatch_count{0U};
+    bool done{false};                        ///< True when echo completes or fails.
+    bool ok{false};                          ///< True when all bytes echoed with zero mismatches.
+    bool handshake_complete{false};          ///< True when TLS handshake completed.
+    core::error last_error{core::error::ok}; ///< First error observed, if any.
+    uint32_t sent_bytes{0U};                 ///< Total plaintext bytes written to TLS session.
+    uint32_t verified_bytes{0U};             ///< Total echoed plaintext bytes verified.
+    uint32_t mismatch_count{0U};             ///< Count of mismatched echoed bytes.
+    uint32_t close_errors{0U};               ///< Unexpected TCP close failures after close_notify.
 
+    /// @brief Configure credentials/backend and initiate TCP + TLS connection to @p ip : @p port.
+    /// @param ip      TLS server IPv4 address.
+    /// @param port    TLS server TCP port.
+    /// @param backend Backend selector ("mbedtls" or "wolfssl").
+    /// @param sni     Expected server hostname for SNI and X.509 verification (must outlive run).
+    /// @param ca_pem  Trusted root CA certificate in PEM format (copied immediately by backend).
+    /// @return @ref core::error::ok or a configuration/connect error.
     [[nodiscard]] core::error start(const netif::ipv4_address ip, const uint16_t port,
                                     const std::string_view backend, const std::string_view sni,
                                     const std::span<const uint8_t> ca_pem) noexcept
@@ -699,6 +810,7 @@ public:
         return core::error::ok;
     }
 
+    /// @copydoc tcp::tcp_observer::on_tcp_connected
     void on_tcp_connected(const tcp::connection_handle handle) noexcept override
     {
         m_handle = handle;
@@ -719,6 +831,7 @@ public:
         }
     }
 
+    /// @copydoc tcp::tcp_observer::on_tcp_data
     void on_tcp_data(const tcp::connection_handle /*handle*/,
                      const std::span<const uint8_t> data) noexcept override
     {
@@ -734,6 +847,7 @@ public:
         }
     }
 
+    /// @copydoc tcp::tcp_observer::on_tcp_closed
     void on_tcp_closed(const tcp::connection_handle /*handle*/,
                        const core::error reason) noexcept override
     {
@@ -744,12 +858,14 @@ public:
         done = true;
     }
 
+    /// @copydoc tls::tls_observer::on_tls_connected
     void on_tls_connected() noexcept override
     {
         handshake_complete = true;
         pump_plaintext();
     }
 
+    /// @copydoc tls::tls_observer::on_tls_data
     void on_tls_data(const std::span<const uint8_t> plaintext) noexcept override
     {
         for (const uint8_t b : plaintext)
@@ -773,14 +889,17 @@ public:
                     last_error = cn;
                 }
             }
-            if (m_tcp.close(m_nif, m_handle) != core::error::ok)
+            const core::error cerr = m_tcp.close(m_nif, m_handle);
+            if (cerr != core::error::ok && cerr != core::error::not_found &&
+                cerr != core::error::not_connected)
             {
-                // Best-effort TCP FIN after TLS close_notify.
+                ++close_errors;
             }
             done = true;
         }
     }
 
+    /// @copydoc tls::tls_observer::on_tls_closed
     void on_tls_closed(const core::error reason) noexcept override
     {
         if (!ok && last_error == core::error::ok)
@@ -790,6 +909,7 @@ public:
         done = true;
     }
 
+    /// @brief Advance stalled TLS handshake/I/O and pump remaining outbound plaintext.
     void service() noexcept
     {
         if (done || m_session == nullptr)

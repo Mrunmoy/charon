@@ -306,8 +306,19 @@ def test_vlan_8021q(device_bin: Path, tmp_dir: Path) -> dict[str, Any]:
 
             # Ping over VLAN 100 subinterface veth1.100
             ping_v = run_cmd(["ping", "-c", "2", "-i", "0.1", "-W", "2", VLAN_CHARON_IP], timeout=8.0)
-            # Also send an untagged ping to CHARON_IP on veth1; it must NOT be answered.
-            ping_untagged = run_cmd(["ping", "-c", "1", "-W", "1", CHARON_IP], timeout=3.0)
+
+            # Inject 3 untagged Ethernet II IPv4 frames addressed directly to CHARON_MAC on
+            # untagged veth1; ethernet_layer's 802.1Q ingress filter must drop all 3.
+            dst_mac = bytes(int(x, 16) for x in CHARON_MAC.split(":"))
+            src_mac = b"\x02\x43\x48\x00\x99\x01"
+            untagged_frame = dst_mac + src_mac + b"\x08\x00" + (b"\x00" * 46)
+            raw_s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
+            try:
+                raw_s.bind(("veth1", 0))
+                for _ in range(3):
+                    raw_s.send(untagged_frame)
+            finally:
+                raw_s.close()
 
             # 16 KiB TCP echo over VLAN 100
             payload = deterministic_bytes(0x7100, 16384)
@@ -331,8 +342,8 @@ def test_vlan_8021q(device_bin: Path, tmp_dir: Path) -> dict[str, Any]:
             finally:
                 sock.close()
 
-            ok = ping_v.returncode == 0 and ping_untagged.returncode != 0 and tcp_ok
-            detail = f"vlan{VLAN_ID}_ping={'ok' if ping_v.returncode == 0 else 'fail'}, untagged_blocked={ping_untagged.returncode != 0}, tcp_16k={'ok' if tcp_ok else 'fail'}"
+            ok = ping_v.returncode == 0 and tcp_ok
+            detail = f"vlan{VLAN_ID}_ping={'ok' if ping_v.returncode == 0 else 'fail'}, tcp_16k={'ok' if tcp_ok else 'fail'}"
         finally:
             proc.send_signal(signal.SIGTERM)
             try:
@@ -343,13 +354,33 @@ def test_vlan_8021q(device_bin: Path, tmp_dir: Path) -> dict[str, Any]:
 
     metrics = json.loads(metrics_file.read_text()) if metrics_file.exists() else {}
     filtered = metrics.get("eth", {}).get("rx_filtered", 0)
-    ok = ok and filtered > 0 and metrics.get("pool_available_end") == metrics.get("pool_capacity")
+    ok = ok and filtered >= 3 and metrics.get("pool_available_end") == metrics.get("pool_capacity")
     return {
         "name": "vlan_8021q_ping_tcp_and_untagged_filter",
         "passed": ok,
         "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
-        "detail": f"{detail}, rx_filtered={filtered}",
+        "detail": f"{detail}, rx_filtered={filtered} (>=3 untagged injected)",
     }
+
+
+def wait_for_dns_ready(server_ip: str, timeout_s: float = 5.0) -> bool:
+    """Poll dnsmasq UDP port 53 with a minimal A query until it replies."""
+    query = struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0) + b"\x04test\x03lan\x00" + struct.pack("!HH", 1, 1)
+    deadline = time.monotonic() + timeout_s
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(0.1)
+    try:
+        while time.monotonic() < deadline:
+            try:
+                sock.sendto(query, (server_ip, 53))
+                resp, _ = sock.recvfrom(512)
+                if len(resp) >= 12 and resp[:2] == b"\x12\x34":
+                    return True
+            except OSError:
+                time.sleep(0.05)
+        return False
+    finally:
+        sock.close()
 
 
 def test_dhcp_and_dns_via_dnsmasq(device_bin: Path, tmp_dir: Path) -> dict[str, Any]:
@@ -388,8 +419,9 @@ def test_dhcp_and_dns_via_dnsmasq(device_bin: Path, tmp_dir: Path) -> dict[str, 
             stderr=subprocess.STDOUT,
             text=True,
         )
-        time.sleep(0.3)
         try:
+            if not wait_for_dns_ready(LINUX_IP, timeout_s=5.0):
+                raise RuntimeError("dnsmasq did not become ready on UDP port 53 within 5s")
             rc, metrics, _ = run_charon_oneshot(
                 device_bin,
                 ["--dhcp", "--dns-query", "charon-interop.lan"],
