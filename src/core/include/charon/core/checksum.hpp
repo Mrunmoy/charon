@@ -113,10 +113,25 @@ private:
 
 // ── free helpers ─────────────────────────────────────────────
 
+/// @brief Fold a pre-accumulated 32-bit host-order word sum and return its 16-bit one's complement.
+/// @param sum Accumulated 32-bit sum of 16-bit host-order words.
+/// @return 16-bit Internet checksum in host byte order.
+[[nodiscard]] constexpr uint16_t finalize_word_sum(const uint32_t sum) noexcept
+{
+    return static_cast<uint16_t>(~detail::fold_to_u16(sum));
+}
+
 /// @brief Compute the RFC 1071 16-bit Internet checksum over @p data.
 /// @param data Input buffer in network byte order.
 /// @return 16-bit checksum in host byte order.
 [[nodiscard]] uint16_t internet_checksum(std::span<const uint8_t> data) noexcept;
+
+/// @brief Compute the RFC 1071 16-bit Internet checksum over @p data with an initial word sum.
+/// @param seed_sum Pre-accumulated 16-bit host-order word sum (e.g. pseudo-header words).
+/// @param data Input buffer in network byte order, starting on an even 16-bit boundary.
+/// @return 16-bit checksum in host byte order.
+[[nodiscard]] uint16_t internet_checksum_seeded(uint32_t seed_sum,
+                                                std::span<const uint8_t> data) noexcept;
 
 /// @brief Verify that @p data (including its embedded checksum) sums to zero.
 /// @param data Complete header or packet span containing its checksum field.

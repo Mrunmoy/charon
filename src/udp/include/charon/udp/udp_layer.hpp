@@ -95,6 +95,7 @@ class udp_layer final : public ipv4::protocol_handler
 public:
     /// @brief Fixed compile-time capacity of the bound UDP endpoint table.
     static constexpr size_t k_max_endpoints = 8U;
+    static_assert(k_max_endpoints <= 255U, "Endpoint index metadata uses uint8_t");
 
     // ── construction ─────────────────────────────────────────
 
@@ -184,6 +185,12 @@ private:
     std::array<endpoint_entry, k_max_endpoints> m_endpoints{};
     udp_stats m_stats{};
     uint16_t m_next_ephemeral{k_ephemeral_port_min};
+    uint8_t m_bound_count{0U};
+    uint8_t m_exact_ip_count{0U};
+    uint8_t m_active_limit{0U};
+    /// @brief Valid index of the sole bound endpoint only when @ref m_bound_count == 1;
+    ///        otherwise holds the last occupied slot index and must not be read for dispatch.
+    uint8_t m_single_idx{0U};
 };
 
 } // namespace charon::udp

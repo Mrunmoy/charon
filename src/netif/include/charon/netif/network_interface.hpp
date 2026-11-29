@@ -84,33 +84,60 @@ public:
     // ── observers ────────────────────────────────────────────
 
     /// @brief Return this interface's identifier.
-    [[nodiscard]] core::interface_id id() const noexcept;
+    [[nodiscard]] core::interface_id id() const noexcept
+    {
+        return m_id;
+    }
 
     /// @brief Return the interface layer classification.
-    [[nodiscard]] interface_kind kind() const noexcept;
+    [[nodiscard]] interface_kind kind() const noexcept
+    {
+        return m_kind;
+    }
 
     /// @brief Return the hardware MAC address cached from the driver at construction.
     /// @note The driver's MAC address must be stable prior to constructing @ref network_interface.
-    [[nodiscard]] mac_address mac() const noexcept;
+    [[nodiscard]] mac_address mac() const noexcept
+    {
+        return m_mac;
+    }
 
     /// @brief Return the interface MTU in payload bytes cached from the driver at construction.
     /// @note The driver's MTU must be stable prior to constructing @ref network_interface.
-    [[nodiscard]] uint16_t mtu() const noexcept;
+    [[nodiscard]] uint16_t mtu() const noexcept
+    {
+        return m_mtu;
+    }
 
     /// @brief Return the last observed link state.
-    [[nodiscard]] bool link_up() const noexcept;
+    [[nodiscard]] bool link_up() const noexcept
+    {
+        return m_link_up;
+    }
 
     /// @brief Return the current IPv4 configuration.
-    [[nodiscard]] const ipv4_config& ipv4() const noexcept;
+    [[nodiscard]] const ipv4_config& ipv4() const noexcept
+    {
+        return m_ipv4;
+    }
 
     /// @brief Return the current IPv6 configuration.
-    [[nodiscard]] const ipv6_config& ipv6() const noexcept;
+    [[nodiscard]] const ipv6_config& ipv6() const noexcept
+    {
+        return m_ipv6;
+    }
 
     /// @brief Return cumulative interface statistics.
-    [[nodiscard]] const interface_stats& stats() const noexcept;
+    [[nodiscard]] const interface_stats& stats() const noexcept
+    {
+        return m_stats;
+    }
 
     /// @brief Access the packet allocator associated with this interface.
-    [[nodiscard]] core::packet_allocator& allocator() noexcept;
+    [[nodiscard]] core::packet_allocator& allocator() noexcept
+    {
+        return m_pool;
+    }
 
     // ── configuration ────────────────────────────────────────
 
@@ -143,7 +170,21 @@ public:
     /// @brief Transmit a frame held in @p pkt through the underlying driver.
     /// @param pkt Owned packet buffer (released when the call returns).
     /// @return @ref core::error::ok or driver error.
-    [[nodiscard]] core::error transmit(core::packet_lease pkt) noexcept;
+    [[nodiscard]] core::error transmit(core::packet_lease pkt) noexcept
+    {
+        if (!pkt)
+        {
+            return core::error::invalid_argument;
+        }
+        const core::error err = m_driver.send_frame(pkt->data());
+        if (err != core::error::ok)
+        {
+            ++m_stats.tx_errors;
+            return err;
+        }
+        ++m_stats.tx_frames;
+        return core::error::ok;
+    }
 
 private:
     core::interface_id m_id;

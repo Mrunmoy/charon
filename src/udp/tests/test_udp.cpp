@@ -445,3 +445,90 @@ TEST(udp_layer, endpoint_table_precedence_and_error_paths)
               charon::core::error::invalid_length);
     EXPECT_EQ(udp.stats().tx_errors, 4U);
 }
+
+TEST(udp_layer, endpoint_metadata_single_wildcard_and_unbind_transitions)
+{
+    const charon::netif::mac_address local_mac{{0x02U, 0x00U, 0x00U, 0x00U, 0x00U, 0x11U}};
+    const charon::netif::ipv4_address local_ip =
+        charon::netif::ipv4_address::from_octets(10U, 0U, 0U, 1U);
+    const charon::netif::ipv4_address peer_ip =
+        charon::netif::ipv4_address::from_octets(10U, 0U, 0U, 2U);
+
+    charon::pal::mock::mock_frame_driver<4U> drv(local_mac.octets);
+    charon::pal::mock::mock_clock clk;
+    charon::core::packet_pool<1600U, 8U, 64U> pool;
+    charon::core::event_bus<4U, 8U> bus;
+    charon::netif::network_interface nif(0U, {drv, pool, bus});
+    ASSERT_EQ(nif.set_ipv4_config({local_ip,
+                                   charon::netif::ipv4_address::from_octets(255U, 255U, 255U, 0U),
+                                   charon::netif::ipv4_address::any()}),
+              charon::core::error::ok);
+
+    charon::eth::ethernet_layer eth;
+    charon::arp::arp_layer arp({eth, bus, clk});
+    charon::ipv4::ipv4_layer ip({eth, arp});
+    charon::udp::udp_layer udp({ip, nullptr});
+
+    const auto send_to_port = [&](const uint16_t dst_port) -> charon::core::error
+    {
+        charon::core::result<charon::core::packet_lease> pkt = pool.acquire(0U);
+        EXPECT_TRUE(pkt.has_value());
+        charon::core::result<std::span<uint8_t>> seg = pkt.value()->append(8U);
+        EXPECT_TRUE(seg.has_value());
+        EXPECT_EQ(
+            charon::udp::write_segment_header({4000U, dst_port}, {peer_ip, local_ip}, seg.value()),
+            charon::core::error::ok);
+        charon::ipv4::header ip_hdr{};
+        ip_hdr.src = peer_ip;
+        ip_hdr.dst = local_ip;
+        ip_hdr.proto = static_cast<uint8_t>(charon::ipv4::protocol::udp);
+        return udp.on_ipv4_payload(nif, ip_hdr, std::move(pkt.value()));
+    };
+
+    // 0 bound endpoints -> immediate rx_no_port.
+    EXPECT_EQ(send_to_port(6000U), charon::core::error::ok);
+    EXPECT_EQ(udp.stats().rx_no_port, 1U);
+
+    // 1 bound endpoint (single-endpoint O(1) path) -> matches bound port, rejects others.
+    datagram_recorder rec_a;
+    datagram_recorder rec_b;
+    ASSERT_TRUE(udp.bind({6000U, charon::netif::ipv4_address::any(), rec_a}).has_value());
+    EXPECT_EQ(send_to_port(6000U), charon::core::error::ok);
+    EXPECT_EQ(rec_a.count, 1U);
+    EXPECT_EQ(send_to_port(6001U), charon::core::error::ok);
+    EXPECT_EQ(udp.stats().rx_no_port, 2U);
+
+    // 2 wildcard-only endpoints (m_exact_ip_count == 0 short-circuit) -> both deliver.
+    ASSERT_TRUE(udp.bind({6001U, charon::netif::ipv4_address::any(), rec_b}).has_value());
+    EXPECT_EQ(send_to_port(6000U), charon::core::error::ok);
+    EXPECT_EQ(send_to_port(6001U), charon::core::error::ok);
+    EXPECT_EQ(rec_a.count, 2U);
+    EXPECT_EQ(rec_b.count, 1U);
+
+    // Bind an exact-IP endpoint alongside the wildcard on port 6001: exact-IP must win
+    // (m_exact_ip_count == 1), then unbind it so m_exact_ip_count returns to 0 and wildcard wins.
+    datagram_recorder rec_exact;
+    ASSERT_TRUE(udp.bind({6001U, local_ip, rec_exact}).has_value());
+    EXPECT_EQ(send_to_port(6001U), charon::core::error::ok);
+    EXPECT_EQ(rec_exact.count, 1U);
+    EXPECT_EQ(rec_b.count, 1U);
+    ASSERT_EQ(udp.unbind(6001U, local_ip), charon::core::error::ok);
+    EXPECT_EQ(send_to_port(6001U), charon::core::error::ok);
+    EXPECT_EQ(rec_exact.count, 1U);
+    EXPECT_EQ(rec_b.count, 2U);
+
+    // Unbind first slot (index 0): remaining endpoint is at index 1 -> single-endpoint O(1)
+    // path must track index 1 cleanly!
+    ASSERT_EQ(udp.unbind(6000U), charon::core::error::ok);
+    EXPECT_EQ(send_to_port(6000U), charon::core::error::ok);
+    EXPECT_EQ(rec_a.count, 2U);
+    EXPECT_EQ(udp.stats().rx_no_port, 3U);
+    EXPECT_EQ(send_to_port(6001U), charon::core::error::ok);
+    EXPECT_EQ(rec_b.count, 3U);
+
+    // Unbind last remaining endpoint -> back to 0 bound endpoints.
+    ASSERT_EQ(udp.unbind(6001U), charon::core::error::ok);
+    EXPECT_EQ(send_to_port(6001U), charon::core::error::ok);
+    EXPECT_EQ(rec_b.count, 3U);
+    EXPECT_EQ(udp.stats().rx_no_port, 4U);
+}
