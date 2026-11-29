@@ -27,6 +27,10 @@ from typing import Any
 NETLAB_DIR = Path(__file__).resolve().parent
 REPO_ROOT = NETLAB_DIR.parent
 HARNESS_DIR = NETLAB_DIR / "harness"
+if str(NETLAB_DIR) not in sys.path:
+    sys.path.insert(0, str(NETLAB_DIR))
+
+from report.generate_report import generate_reports  # noqa: E402
 
 SUITES: dict[str, Path] = {
     "m1": HARNESS_DIR / "run_m1_interop.py",
@@ -326,11 +330,12 @@ def main() -> int:
     summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     written_files.append(summary_path)
 
-    sys.path.insert(0, str(NETLAB_DIR))
-    from report.generate_report import generate_reports
-
-    html_path, consolidated_path = generate_reports(artifacts_dir, repo_root=REPO_ROOT)
-    written_files.extend([html_path, consolidated_path])
+    html_path: Path | None = None
+    try:
+        html_path, consolidated_path = generate_reports(artifacts_dir, repo_root=REPO_ROOT)
+        written_files.extend([html_path, consolidated_path])
+    except Exception as exc:  # noqa: BLE001
+        print(f"WARNING: failed to generate HTML/consolidated report: {exc}", file=sys.stderr)
     chown_artifacts_if_requested(written_files)
 
     print("\n=== Charon NetLab Summary ===")
@@ -346,7 +351,8 @@ def main() -> int:
             f"({s['skipped_count']} skipped) in {s['elapsed_s']}s{extra}"
         )
     print(f"Summary written to: {summary_path}")
-    print(f"HTML report written to: {html_path}")
+    if html_path is not None:
+        print(f"HTML report written to: {html_path}")
     print(f"Overall: {'PASS' if overall_ok else 'FAIL'}")
     return 0 if overall_ok else 1
 

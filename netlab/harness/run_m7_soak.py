@@ -20,6 +20,7 @@ Runs N independent `charon_device` processes on an isolated two-hop Linux bridge
 from __future__ import annotations
 
 import argparse
+import collections
 import concurrent.futures
 import json
 import math
@@ -115,6 +116,8 @@ class SoakDevice:
     stderr_file: Path
     proc: subprocess.Popen[Any] | None = None
     baseline_rss_kib: int = 0
+    tcp_fault_window_errors: int = 0
+    tcp_fault_window_conns: int = 0
 
 
 def teardown_topology(devices: list[SoakDevice]) -> None:
@@ -198,8 +201,8 @@ def tcp_echo_verified(ip: str, port: int, seed: int, total_bytes: int, timeout_s
             return False, False, (time.monotonic() - t0) * 1000.0, recv_err[0]
         got = b"".join(recv_chunks)
         if got != payload:
-            # Exact-length mismatch with different content is data corruption; truncated EOF is transient drop.
-            corrupted = len(got) == total_bytes
+            # Extra/duplicated bytes or any mismatched prefix is corruption; only a clean truncated prefix is a drop.
+            corrupted = (len(got) > total_bytes) or (got != payload[: len(got)])
             return False, corrupted, (time.monotonic() - t0) * 1000.0, f"got={len(got)}B expected={total_bytes}B"
         ok = True
         return True, False, (time.monotonic() - t0) * 1000.0, "ok"
@@ -260,6 +263,8 @@ def main() -> int:
     parser.add_argument("--fault-interval-s", type=float, default=5.0, help="Seconds between scheduled fault windows")
     parser.add_argument("--sample-interval-s", type=float, default=1.0, help="Watchdog sample interval in seconds")
     parser.add_argument("--stall-timeout-s", type=float, default=15.0, help="Watchdog stall timeout in seconds")
+    parser.add_argument("--max-rss-drift-kib", type=int, default=4096, help="Max allowed per-device RSS growth over warm-up baseline (KiB)")
+    parser.add_argument("--max-timeseries-samples", type=int, default=2000, help="Bounded ring-buffer cap for watchdog timeseries samples")
     parser.add_argument("--report-out", default="", help="Optional JSON report output path")
     parser.add_argument("--in-netns", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -311,7 +316,7 @@ def main() -> int:
                 )
             )
 
-        faults = FaultController(seed=args.seed)
+        faults: FaultController | None = None
         try:
             setup_topology(devices)
             for d in devices:
@@ -360,6 +365,17 @@ def main() -> int:
                     time.sleep(0.02)
 
             startup_ok = (len(pending) == 0) and (len(startup_errs) == 0)
+
+            # Warm-up pass across all N devices before sampling baseline RSS so static packet
+            # pool and TCB pages are faulted in before drift tracking begins.
+            if startup_ok:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, n_devices)) as wex:
+                    def warmup_dev(dev: SoakDevice) -> None:
+                        udp_echo_burst(dev.ip, 7000, dev.seed ^ 0x1234, count=2, timeout_s=2.0)
+                        tcp_echo_verified(dev.ip, 7001, dev.seed ^ 0x5678, 2048, timeout_s=5.0)
+
+                    list(wex.map(warmup_dev, devices))
+
             for d in devices:
                 if d.proc is not None and d.proc.poll() is None:
                     d.baseline_rss_kib = read_proc_rss_kib(d.proc.pid)
@@ -374,14 +390,24 @@ def main() -> int:
                 "fault_window_errors": 0,
                 "clean_window_errors": 0,
                 "fault_active": False,
+                "fault_cooldown_until": 0.0,
                 "last_progress_ts": time.monotonic(),
                 "tcp_latencies": [],
+                "tcp_lat_seen": 0,
             }
+            lat_rng = random.Random(args.seed ^ 0x7777)
+            k_lat_reservoir = 5000
             watchdog_alerts: list[str] = []
-            timeseries: list[dict[str, Any]] = []
+            fatal_watchdog_abort = False
+            rss_drifted_devs: set[int] = set()
+            timeseries: collections.deque[dict[str, Any]] = collections.deque(
+                maxlen=max(10, args.max_timeseries_samples)
+            )
+            faults = FaultController(seed=args.seed)
             t_soak_start = time.monotonic()
 
             def watchdog_loop() -> None:
+                nonlocal fatal_watchdog_abort
                 while not stop_event.is_set():
                     now = time.monotonic()
                     alive = 0
@@ -391,16 +417,22 @@ def main() -> int:
                             alive += 1
                             rss = read_proc_rss_kib(d.proc.pid)
                             rss_vals.append(float(rss))
-                            if d.baseline_rss_kib > 0 and (rss - d.baseline_rss_kib) > 4096:
+                            if (
+                                d.baseline_rss_kib > 0
+                                and (rss - d.baseline_rss_kib) > args.max_rss_drift_kib
+                                and d.index not in rss_drifted_devs
+                            ):
+                                rss_drifted_devs.add(d.index)
                                 watchdog_alerts.append(
                                     f"t={round(now - t_soak_start, 1)}s dev{d.index} RSS drift "
-                                    f"{d.baseline_rss_kib}->{rss} KiB"
+                                    f"{d.baseline_rss_kib}->{rss} KiB (limit +{args.max_rss_drift_kib} KiB)"
                                 )
                         else:
                             rc = d.proc.returncode if d.proc is not None else -1
                             watchdog_alerts.append(
                                 f"t={round(now - t_soak_start, 1)}s dev{d.index} crashed rc={rc}"
                             )
+                            fatal_watchdog_abort = True
                             stop_event.set()
                             return
 
@@ -414,6 +446,7 @@ def main() -> int:
                         watchdog_alerts.append(
                             f"t={round(now - t_soak_start, 1)}s watchdog stall detected ({round(stall_s, 1)}s)"
                         )
+                        fatal_watchdog_abort = True
                         stop_event.set()
                         return
 
@@ -434,6 +467,7 @@ def main() -> int:
                     stop_event.wait(args.sample_interval_s)
 
             def fault_scheduler_loop() -> None:
+                nonlocal fatal_watchdog_abort
                 profiles = [
                     {"delay_ms": 8.0, "jitter_ms": 3.0, "loss_pct": 2.0},
                     {"delay_ms": 5.0, "duplicate_pct": 2.0, "reorder_pct": 5.0, "reorder_corr_pct": 25.0},
@@ -448,14 +482,31 @@ def main() -> int:
                         break
                     prof = profiles[idx_p % len(profiles)]
                     idx_p += 1
-                    with state_lock:
-                        state["fault_active"] = True
-                    faults.apply_netem("veth0", **prof)
-                    hold_s = 0.4 if prof.get("loss_pct") == 100.0 else 1.5
-                    stop_event.wait(hold_s)
-                    faults.clear_netem("veth0")
-                    with state_lock:
-                        state["fault_active"] = False
+                    try:
+                        with state_lock:
+                            state["fault_active"] = True
+                        faults.apply_netem("veth0", **prof)
+                        hold_s = 0.4 if prof.get("loss_pct") == 100.0 else 1.5
+                        stop_event.wait(hold_s)
+                    except Exception as exc:  # noqa: BLE001
+                        watchdog_alerts.append(
+                            f"t={round(time.monotonic() - t_soak_start, 1)}s fault scheduler error: {exc}"
+                        )
+                        fatal_watchdog_abort = True
+                        stop_event.set()
+                        break
+                    finally:
+                        try:
+                            faults.clear_netem("veth0")
+                        except Exception as exc:  # noqa: BLE001
+                            watchdog_alerts.append(
+                                f"t={round(time.monotonic() - t_soak_start, 1)}s clear_netem error: {exc}"
+                            )
+                            fatal_watchdog_abort = True
+                            stop_event.set()
+                        with state_lock:
+                            state["fault_active"] = False
+                            state["fault_cooldown_until"] = time.monotonic() + 1.5
 
             def traffic_worker(worker_id: int) -> None:
                 rng = random.Random(args.seed ^ (worker_id * 7919 + 17))
@@ -464,28 +515,39 @@ def main() -> int:
                     d = devices[(worker_id + cycle) % n_devices]
                     cycle += 1
                     sz = rng.choice([2048, 4096, 8192])
+                    now_before = time.monotonic()
                     with state_lock:
-                        fault_before = state["fault_active"]
+                        fault_before = state["fault_active"] or (now_before < state["fault_cooldown_until"])
                     t_ok, t_corr, t_ms, _ = tcp_echo_verified(d.ip, 7001, (args.seed + cycle * 31 + worker_id) & 0xFFFFFFFF, sz)
                     u_ok, u_corr, u_cnt, _ = udp_echo_burst(d.ip, 7000, (args.seed + cycle * 97 + worker_id) & 0xFFFFFFFF, count=4)
+                    now_after = time.monotonic()
                     with state_lock:
-                        in_fault = fault_before or state["fault_active"]
+                        in_fault = fault_before or state["fault_active"] or (now_after < state["fault_cooldown_until"])
                         if t_corr or u_corr:
                             state["corruptions"] += 1
                         if t_ok:
                             state["tcp_bytes"] += sz
                             state["tcp_conns"] += 1
-                            state["last_progress_ts"] = time.monotonic()
-                            if len(state["tcp_latencies"]) < 5000:
+                            if in_fault:
+                                d.tcp_fault_window_conns += 1
+                            state["last_progress_ts"] = now_after
+                            state["tcp_lat_seen"] += 1
+                            seen = state["tcp_lat_seen"]
+                            if seen <= k_lat_reservoir:
                                 state["tcp_latencies"].append(t_ms)
+                            else:
+                                slot_idx = lat_rng.randrange(seen)
+                                if slot_idx < k_lat_reservoir:
+                                    state["tcp_latencies"][slot_idx] = t_ms
                         else:
                             if in_fault:
                                 state["fault_window_errors"] += 1
+                                d.tcp_fault_window_errors += 1
                             else:
                                 state["clean_window_errors"] += 1
                         state["udp_pkts"] += u_cnt
                         if u_ok:
-                            state["last_progress_ts"] = time.monotonic()
+                            state["last_progress_ts"] = now_after
                         else:
                             if in_fault:
                                 state["fault_window_errors"] += 1
@@ -518,9 +580,10 @@ def main() -> int:
 
             soak_elapsed_s = round(time.monotonic() - t_soak_start, 2)
 
-            # Clean post-soak recovery verification across ALL N devices after faults cleared.
+            # Clean post-soak recovery verification across ALL N devices (skipped only on fatal crash/stall).
             recovery_failures: list[str] = []
-            if startup_ok and not watchdog_alerts:
+            recovery_ran = startup_ok and not fatal_watchdog_abort
+            if recovery_ran:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, n_devices)) as rex:
                     def check_dev(dev: SoakDevice) -> tuple[int, bool, str]:
                         ok_u, _, _, msg_u = udp_echo_burst(dev.ip, 7000, dev.seed ^ 0xBEEF, count=4, timeout_s=2.0)
@@ -575,10 +638,13 @@ def main() -> int:
 
                 if avail_end != cap:
                     leak_issues.append(f"dev{d.index}: pool leak {avail_end}/{cap}")
-                # Exactly 1 TCP LISTEN TCB when no fault-window RSTs were blackholed; if a
-                # blackhole window dropped a peer's RST, a bounded number of TCBs may still
-                # be in RFC 9293 retransmit backoff at shutdown (never saturating the 8-TCB pool).
-                max_tcp_active = 1 if state["fault_window_errors"] == 0 else min(4, 1 + state["fault_window_errors"])
+                # Per-device TCP TCB bound: exact == 1 (LISTEN) unless this specific device ran
+                # TCP traffic during a lossy/blackhole fault window (where a dropped final ACK or
+                # RST can leave a bounded number of TCBs in LAST_ACK/retransmit backoff at exit).
+                if d.tcp_fault_window_errors == 0 and d.tcp_fault_window_conns == 0:
+                    max_tcp_active = 1
+                else:
+                    max_tcp_active = min(4, 1 + max(1, d.tcp_fault_window_errors))
                 tcp_active_end = int(res_m.get("tcp_active_end", -1))
                 if tcp_active_end < 1 or tcp_active_end > max_tcp_active:
                     leak_issues.append(
@@ -601,14 +667,25 @@ def main() -> int:
                     leak_issues.append(f"dev{d.index}: invalid rss_kib={rss_raw!r}")
                 te = m.get("tcp_echo", {})
                 ts = m.get("tcp_stats", {})
-                if int(te.get("overflow_drops", 0)) != 0 or int(ts.get("rx_bad_checksum", 0)) != 0:
+                if (
+                    int(te.get("overflow_drops", 0)) != 0
+                    or int(ts.get("rx_bad_checksum", 0)) != 0
+                    or int(te.get("accepted_conns", -1)) != int(te.get("closed_conns", -2))
+                ):
                     leak_issues.append(
-                        f"dev{d.index}: overflow_drops={te.get('overflow_drops')} bad_cksum={ts.get('rx_bad_checksum')}"
+                        f"dev{d.index}: accepted={te.get('accepted_conns')} closed={te.get('closed_conns')} "
+                        f"overflow_drops={te.get('overflow_drops')} bad_cksum={ts.get('rx_bad_checksum')}"
                     )
 
             watchdog_ok = startup_ok and not watchdog_alerts
-            traffic_ok = startup_ok and state["tcp_bytes"] > 0 and state["udp_pkts"] > 0 and state["corruptions"] == 0
-            recovery_ok = startup_ok and not watchdog_alerts and not recovery_failures
+            traffic_ok = (
+                startup_ok
+                and state["tcp_bytes"] > 0
+                and state["udp_pkts"] > 0
+                and state["corruptions"] == 0
+                and state["clean_window_errors"] == 0
+            )
+            recovery_ok = recovery_ran and not recovery_failures
             zero_leak_ok = startup_ok and not exit_failures and not leak_issues
 
             tcp_pct = percentiles(state["tcp_latencies"])
@@ -632,7 +709,7 @@ def main() -> int:
                     "detail": (
                         f"{state['tcp_bytes']} TCP B ({state['tcp_conns']} conns) + {state['udp_pkts']} UDP pkts "
                         f"verified, {state['corruptions']} corruptions (fault_window_errs={state['fault_window_errors']}, "
-                        f"clean_errs={state['clean_window_errors']}, TCP p50={tcp_pct['median']}ms p99={tcp_pct['p99']}ms)"
+                        f"clean_errs={state['clean_window_errors']}/0, TCP p50={tcp_pct['median']}ms p99={tcp_pct['p99']}ms)"
                     ),
                 }
             )
@@ -643,7 +720,11 @@ def main() -> int:
                     "detail": (
                         f"{n_devices}/{n_devices} devices verified healthy after all fault windows cleared"
                         if recovery_ok
-                        else f"recovery_failures={recovery_failures[:5]}"
+                        else (
+                            "skipped (fatal watchdog alert)"
+                            if not recovery_ran
+                            else f"recovery_failures={recovery_failures[:5]}"
+                        )
                     ),
                 }
             )
@@ -680,7 +761,7 @@ def main() -> int:
                     "pool_capacity": pool_cap,
                 },
                 "fault_timeline": faults.timeline(),
-                "timeseries": timeseries,
+                "timeseries": list(timeseries),
                 "tests": tests,
             }
         finally:

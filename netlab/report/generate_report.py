@@ -78,6 +78,15 @@ def svg_sparkline(points: list[tuple[float, float]], *, stroke: str, label: str,
     )
 
 
+def safe_get(obj: Any, *keys: str, default: Any = "n/a") -> Any:
+    cur = obj
+    for k in keys:
+        if not isinstance(cur, dict) or k not in cur:
+            return default
+        cur = cur[k]
+    return default if cur is None else cur
+
+
 def render_html(consolidated: dict[str, Any]) -> str:
     meta = consolidated["metadata"]
     suites_data: dict[str, dict[str, Any]] = consolidated["suites"]
@@ -118,84 +127,97 @@ def render_html(consolidated: dict[str, Any]) -> str:
     # Optional M6 Charon vs lwIP comparison section
     compare_html = ""
     cmp_rep = suites_data.get("compare")
-    if cmp_rep and "comparison" in cmp_rep:
-        c = cmp_rep["comparison"].get("charon", {})
-        lw = cmp_rep["comparison"].get("lwip", {})
-        if c.get("passed") and lw.get("passed"):
-            compare_html = f"""
-            <section>
-              <h2>Head-to-Head Comparison: Charon vs lwIP 2.2.0</h2>
-              <table>
-                <thead><tr><th>Metric</th><th>Charon</th><th>lwIP 2.2.0</th></tr></thead>
-                <tbody>
-                  <tr><td>ICMP RTT median / p99 (ms)</td><td>{c['icmp']['rtt_ms']['median']} / {c['icmp']['rtt_ms']['p99']}</td><td>{lw['icmp']['rtt_ms']['median']} / {lw['icmp']['rtt_ms']['p99']}</td></tr>
-                  <tr><td>UDP RTT median / p99 (ms)</td><td>{c['udp_echo']['rtt_ms']['median']} / {c['udp_echo']['rtt_ms']['p99']}</td><td>{lw['udp_echo']['rtt_ms']['median']} / {lw['udp_echo']['rtt_ms']['p99']}</td></tr>
-                  <tr><td>TCP 256 KiB Bulk (Mbps)</td><td><strong>{c['tcp_bulk_256k']['mbps']}</strong></td><td>{lw['tcp_bulk_256k']['mbps']}</td></tr>
-                  <tr><td>TCP 4x16 KiB Concurrent (Mbps)</td><td><strong>{c['tcp_concurrent_4x16k']['mbps']}</strong></td><td>{lw['tcp_concurrent_4x16k']['mbps']}</td></tr>
-                  <tr><td>TCP 32 KiB tc/netem Fault (Mbps)</td><td><strong>{c['tcp_fault_netem_32k']['mbps']}</strong></td><td>{lw['tcp_fault_netem_32k']['mbps']}</td></tr>
-                  <tr><td>Process RSS (KiB)</td><td>{c['resources']['rss_kib']}</td><td>{lw['resources']['rss_kib']}</td></tr>
-                </tbody>
-              </table>
-            </section>
-            """
+    if cmp_rep and isinstance(cmp_rep.get("comparison"), dict):
+        try:
+            c = cmp_rep["comparison"].get("charon", {})
+            lw = cmp_rep["comparison"].get("lwip", {})
+            if c.get("passed") and lw.get("passed"):
+                compare_html = f"""
+                <section>
+                  <h2>Head-to-Head Comparison: Charon vs lwIP 2.2.0</h2>
+                  <table>
+                    <thead><tr><th>Metric</th><th>Charon</th><th>lwIP 2.2.0</th></tr></thead>
+                    <tbody>
+                      <tr><td>ICMP RTT median / p99 (ms)</td><td>{safe_get(c, 'icmp', 'rtt_ms', 'median')} / {safe_get(c, 'icmp', 'rtt_ms', 'p99')}</td><td>{safe_get(lw, 'icmp', 'rtt_ms', 'median')} / {safe_get(lw, 'icmp', 'rtt_ms', 'p99')}</td></tr>
+                      <tr><td>UDP RTT median / p99 (ms)</td><td>{safe_get(c, 'udp_echo', 'rtt_ms', 'median')} / {safe_get(c, 'udp_echo', 'rtt_ms', 'p99')}</td><td>{safe_get(lw, 'udp_echo', 'rtt_ms', 'median')} / {safe_get(lw, 'udp_echo', 'rtt_ms', 'p99')}</td></tr>
+                      <tr><td>TCP 256 KiB Bulk (Mbps)</td><td><strong>{safe_get(c, 'tcp_bulk_256k', 'mbps')}</strong></td><td>{safe_get(lw, 'tcp_bulk_256k', 'mbps')}</td></tr>
+                      <tr><td>TCP 4x16 KiB Concurrent (Mbps)</td><td><strong>{safe_get(c, 'tcp_concurrent_4x16k', 'mbps')}</strong></td><td>{safe_get(lw, 'tcp_concurrent_4x16k', 'mbps')}</td></tr>
+                      <tr><td>TCP 32 KiB tc/netem Fault (Mbps)</td><td><strong>{safe_get(c, 'tcp_fault_netem_32k', 'mbps')}</strong></td><td>{safe_get(lw, 'tcp_fault_netem_32k', 'mbps')}</td></tr>
+                      <tr><td>Process RSS (KiB)</td><td>{safe_get(c, 'resources', 'rss_kib')}</td><td>{safe_get(lw, 'resources', 'rss_kib')}</td></tr>
+                    </tbody>
+                  </table>
+                </section>
+                """
+        except (KeyError, TypeError, ValueError) as exc:
+            compare_html = f"<section><h2>Head-to-Head Comparison</h2><p class='muted'>Section unavailable ({html.escape(str(exc))}).</p></section>"
 
     # Optional M5 Scale section
     scale_html = ""
     sc_rep = suites_data.get("scale")
-    if sc_rep and "scale" in sc_rep and "overhead" in sc_rep:
-        sc = sc_rep["scale"]
-        ov = sc_rep["overhead"]
-        lat = sc_rep.get("latency_ms", {})
-        scale_html = f"""
-        <section>
-          <h2>Multi-Device Scale &amp; Resource Accounting ({sc['devices']} Devices)</h2>
-          <div class="kpi-grid">
-            <div class="kpi"><div class="kpi-label">Devices Verified</div><div class="kpi-val">{sc['devices']}</div></div>
-            <div class="kpi"><div class="kpi-label">Aggregate TCP</div><div class="kpi-val">{sc['aggregate_tcp_mbps']} Mbps</div></div>
-            <div class="kpi"><div class="kpi-label">Charon RSS (median / total)</div><div class="kpi-val">{ov['charon_devices']['rss_kib_median']} / {ov['charon_devices']['rss_kib_total']} KiB</div></div>
-            <div class="kpi"><div class="kpi-label">Lab Harness RSS</div><div class="kpi-val">{ov['harness']['rss_kib']} KiB</div></div>
-          </div>
-          <p class="muted">UDP RTT median/p95/p99: {lat.get('udp_rtt', {}).get('median', 0)} / {lat.get('udp_rtt', {}).get('p95', 0)} / {lat.get('udp_rtt', {}).get('p99', 0)} ms &nbsp;|&nbsp;
-          TCP transfer median/p95/p99: {lat.get('tcp_transfer', {}).get('median', 0)} / {lat.get('tcp_transfer', {}).get('p95', 0)} / {lat.get('tcp_transfer', {}).get('p99', 0)} ms</p>
-        </section>
-        """
+    if sc_rep and isinstance(sc_rep.get("scale"), dict) and isinstance(sc_rep.get("overhead"), dict):
+        try:
+            sc = sc_rep["scale"]
+            ov = sc_rep["overhead"]
+            lat = sc_rep.get("latency_ms", {})
+            scale_html = f"""
+            <section>
+              <h2>Multi-Device Scale &amp; Resource Accounting ({safe_get(sc, 'devices')} Devices)</h2>
+              <div class="kpi-grid">
+                <div class="kpi"><div class="kpi-label">Devices Verified</div><div class="kpi-val">{safe_get(sc, 'devices')}</div></div>
+                <div class="kpi"><div class="kpi-label">Aggregate TCP</div><div class="kpi-val">{safe_get(sc, 'aggregate_tcp_mbps')} Mbps</div></div>
+                <div class="kpi"><div class="kpi-label">Charon RSS (median / total)</div><div class="kpi-val">{safe_get(ov, 'charon_devices', 'rss_kib_median')} / {safe_get(ov, 'charon_devices', 'rss_kib_total')} KiB</div></div>
+                <div class="kpi"><div class="kpi-label">Lab Harness RSS</div><div class="kpi-val">{safe_get(ov, 'harness', 'rss_kib')} KiB</div></div>
+              </div>
+              <p class="muted">UDP RTT median/p95/p99: {safe_get(lat, 'udp_rtt', 'median')} / {safe_get(lat, 'udp_rtt', 'p95')} / {safe_get(lat, 'udp_rtt', 'p99')} ms &nbsp;|&nbsp;
+              TCP transfer median/p95/p99: {safe_get(lat, 'tcp_transfer', 'median')} / {safe_get(lat, 'tcp_transfer', 'p95')} / {safe_get(lat, 'tcp_transfer', 'p99')} ms</p>
+            </section>
+            """
+        except (KeyError, TypeError, ValueError) as exc:
+            scale_html = f"<section><h2>Multi-Device Scale</h2><p class='muted'>Section unavailable ({html.escape(str(exc))}).</p></section>"
 
     # Optional M7 Soak section with inline SVG charts & fault timeline
     soak_html = ""
     sk_rep = suites_data.get("soak")
-    if sk_rep and "soak" in sk_rep:
-        sk = sk_rep["soak"]
-        ts = sk_rep.get("timeseries", [])
-        rss_pts = [(float(p["t_s"]), float(p["rss_kib_total"])) for p in ts]
-        mb_pts = [(float(p["t_s"]), float(p["total_tcp_bytes"]) / (1024.0 * 1024.0)) for p in ts]
-        ft_rows = []
-        for ev in sk_rep.get("fault_timeline", [])[:50]:
-            ft_rows.append(
-                f"<tr><td>{html.escape(str(ev.get('timestamp_s', ev.get('elapsed_s', ''))))}</td>"
-                f"<td><code>{html.escape(str(ev.get('action', '')))}</code></td>"
-                f"<td><code>{html.escape(str(ev.get('device', '')))}</code></td>"
-                f"<td><code>{html.escape(json.dumps(ev.get('params', {})))}</code></td></tr>"
-            )
-        soak_html = f"""
-        <section>
-          <h2>Continuous Soak &amp; Watchdog ({sk['devices']} Devices, {sk['elapsed_s']}s)</h2>
-          <div class="kpi-grid">
-            <div class="kpi"><div class="kpi-label">TCP Verified</div><div class="kpi-val">{sk['total_tcp_bytes_verified']:,} B</div></div>
-            <div class="kpi"><div class="kpi-label">UDP Verified</div><div class="kpi-val">{sk['total_udp_pkts_verified']:,} pkts</div></div>
-            <div class="kpi"><div class="kpi-label">Data Corruptions</div><div class="kpi-val">{sk['corruptions']}</div></div>
-            <div class="kpi"><div class="kpi-label">Worst Pool Free</div><div class="kpi-val">{sk['pool_min_available_worst']}/{sk['pool_capacity']}</div></div>
-          </div>
-          <div class="chart-grid">
-            {svg_sparkline(mb_pts, stroke="#38bdf8", label="Cumulative Verified TCP Data", unit="MiB")}
-            {svg_sparkline(rss_pts, stroke="#34d399", label="Total Charon Device RSS", unit="KiB")}
-          </div>
-          <h3>Injected Fault Timeline ({len(sk_rep.get('fault_timeline', []))} events)</h3>
-          <table>
-            <thead><tr><th>Time</th><th>Action</th><th>Device</th><th>Parameters</th></tr></thead>
-            <tbody>{''.join(ft_rows) if ft_rows else "<tr><td colspan='4' class='muted'>No faults injected.</td></tr>"}</tbody>
-          </table>
-        </section>
-        """
+    if sk_rep and isinstance(sk_rep.get("soak"), dict):
+        try:
+            sk = sk_rep["soak"]
+            ts = sk_rep.get("timeseries", [])
+            rss_pts = [(float(p["t_s"]), float(p["rss_kib_total"])) for p in ts if "t_s" in p and "rss_kib_total" in p]
+            mb_pts = [(float(p["t_s"]), float(p["total_tcp_bytes"]) / (1024.0 * 1024.0)) for p in ts if "t_s" in p and "total_tcp_bytes" in p]
+            ft_rows = []
+            for ev in sk_rep.get("fault_timeline", [])[:50]:
+                ft_rows.append(
+                    f"<tr><td>{html.escape(str(ev.get('timestamp_s', ev.get('elapsed_s', ''))))}</td>"
+                    f"<td><code>{html.escape(str(ev.get('action', '')))}</code></td>"
+                    f"<td><code>{html.escape(str(ev.get('device', '')))}</code></td>"
+                    f"<td><code>{html.escape(json.dumps(ev.get('params', {})))}</code></td></tr>"
+                )
+            tcp_v = safe_get(sk, "total_tcp_bytes_verified", default=0)
+            udp_v = safe_get(sk, "total_udp_pkts_verified", default=0)
+            tcp_str = f"{tcp_v:,} B" if isinstance(tcp_v, int) else str(tcp_v)
+            udp_str = f"{udp_v:,} pkts" if isinstance(udp_v, int) else str(udp_v)
+            soak_html = f"""
+            <section>
+              <h2>Continuous Soak &amp; Watchdog ({safe_get(sk, 'devices')} Devices, {safe_get(sk, 'elapsed_s')}s)</h2>
+              <div class="kpi-grid">
+                <div class="kpi"><div class="kpi-label">TCP Verified</div><div class="kpi-val">{tcp_str}</div></div>
+                <div class="kpi"><div class="kpi-label">UDP Verified</div><div class="kpi-val">{udp_str}</div></div>
+                <div class="kpi"><div class="kpi-label">Data Corruptions</div><div class="kpi-val">{safe_get(sk, 'corruptions')}</div></div>
+                <div class="kpi"><div class="kpi-label">Worst Pool Free</div><div class="kpi-val">{safe_get(sk, 'pool_min_available_worst')}/{safe_get(sk, 'pool_capacity')}</div></div>
+              </div>
+              <div class="chart-grid">
+                {svg_sparkline(mb_pts, stroke="#38bdf8", label="Cumulative Verified TCP Data", unit="MiB")}
+                {svg_sparkline(rss_pts, stroke="#34d399", label="Total Charon Device RSS", unit="KiB")}
+              </div>
+              <h3>Injected Fault Timeline ({len(sk_rep.get('fault_timeline', []))} events)</h3>
+              <table>
+                <thead><tr><th>Time</th><th>Action</th><th>Device</th><th>Parameters</th></tr></thead>
+                <tbody>{''.join(ft_rows) if ft_rows else "<tr><td colspan='4' class='muted'>No faults injected.</td></tr>"}</tbody>
+              </table>
+            </section>
+            """
+        except (KeyError, TypeError, ValueError) as exc:
+            soak_html = f"<section><h2>Continuous Soak</h2><p class='muted'>Section unavailable ({html.escape(str(exc))}).</p></section>"
 
     return f"""<!DOCTYPE html>
 <html lang="en">
