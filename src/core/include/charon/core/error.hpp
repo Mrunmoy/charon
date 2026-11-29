@@ -37,6 +37,8 @@ enum class error : uint8_t
     io_error,             ///< Underlying platform driver reported an I/O error.
     invalid_state,        ///< Operation is not permitted in the current state.
     overflow,             ///< Arithmetic or capacity overflow detected.
+    tls_verify_failed,    ///< TLS peer certificate chain or hostname verification failed.
+    tls_error,            ///< TLS handshake, record-layer, or fatal alert failure.
 };
 
 // ── diagnostics ──────────────────────────────────────────────
@@ -70,6 +72,8 @@ enum class error : uint8_t
         case error::io_error: return "io_error";
         case error::invalid_state: return "invalid_state";
         case error::overflow: return "overflow";
+        case error::tls_verify_failed: return "tls_verify_failed";
+        case error::tls_error: return "tls_error";
     }
     return "unknown";
 }

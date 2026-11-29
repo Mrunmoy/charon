@@ -3,7 +3,7 @@
 [![CI](https://github.com/Mrunmoy/charon/actions/workflows/ci.yml/badge.svg)](https://github.com/Mrunmoy/charon/actions/workflows/ci.yml)
 ![C++20](https://img.shields.io/badge/C%2B%2B-20-blue)
 ![Zero Heap Alloc](https://img.shields.io/badge/heap%20alloc-0%20bytes-brightgreen)
-![ARM Cortex-M4F Flash](https://img.shields.io/badge/ARM%20Cortex--M4F%20Flash-39.8%20KiB-informational)
+![ARM Cortex-M4F Flash](https://img.shields.io/badge/ARM%20Cortex--M4F%20Flash-62.5%20KiB-informational)
 ![Sanitizers](https://img.shields.io/badge/sanitizers-ASan%20%2B%20UBSan-brightgreen)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
@@ -11,19 +11,19 @@ Native modern C++20 embedded networking stack designed for bare-metal microcontr
 
 ## Design Pillars
 
-- **Zero dynamic allocation:** No heap usage anywhere in library code, verified automatically in CI for both x86_64 and 32-bit ARM via symbol table inspection ([`tools/check_no_alloc.py`](tools/check_no_alloc.py)).
+- **Zero dynamic allocation:** No heap usage anywhere in core `charon` protocol libraries, verified automatically in CI for both x86_64 and 32-bit ARM via symbol table inspection ([`tools/check_no_alloc.py`](tools/check_no_alloc.py)). Optional third-party TLS backends (Mbed TLS / wolfSSL) use fixed-size adapter rings and support static-memory arenas (`MBEDTLS_MEMORY_BUFFER_ALLOC_C` / `WOLFSSL_STATIC_MEMORY`) when deployed on bare-metal targets.
 - **Freestanding-ready C++20:** Compiles cleanly with `-fno-exceptions`, `-fno-rtti`, and `-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Werror`.
 - **SOLID & Event-Driven:** Dependency injection, non-blocking single-owner state machines, bounded caller-owned static pools (zero hidden globals), and explicit error propagation.
-- **Hardware-Free TDD, Conformance & Fuzzing:** 118 unit, integration, RFC conformance, and fuzz tests running under Debug + ASan/UBSan with deterministic mock clocks, entropy, and virtual-wire impairment drivers.
+- **Hardware-Free TDD, Conformance & Fuzzing:** 152 unit, integration, RFC conformance, cross-backend TLS, and fuzz tests running under Debug + ASan/UBSan with deterministic mock clocks, entropy, and virtual-wire impairment drivers.
 
 ## Performance & Footprint Snapshot
 
-Full measured tables (all 16 ARM Cortex-M4F archives, caller-owned instance `sizeof` RAM budget, and Google Benchmark methodology) live in **[docs/PERFORMANCE_REPORT.md](docs/PERFORMANCE_REPORT.md)**, **[docs/journal/perf-arm-and-lwip-benchmarks.md](docs/journal/perf-arm-and-lwip-benchmarks.md)**, and **[docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md)**. Live footprint tables are also published to GitHub Actions Job Summaries on every CI run.
+Full measured tables (all 18 ARM Cortex-M4F archives, caller-owned instance `sizeof` RAM budget, Mbed TLS vs. wolfSSL benchmarks, and Google Benchmark methodology) live in **[docs/PERFORMANCE_REPORT.md](docs/PERFORMANCE_REPORT.md)**, **[docs/journal/perf-arm-and-lwip-benchmarks.md](docs/journal/perf-arm-and-lwip-benchmarks.md)**, and **[docs/SECURITY_REVIEW.md](docs/SECURITY_REVIEW.md)**. Live footprint tables are also published to GitHub Actions Job Summaries on every CI run.
 
 | Metric (5-run median, `-O3`) | `charon` | `lwIP 2.2.0` (`NO_SYS=1`) | Relative |
 | :--- | ---: | ---: | :--- |
-| **ARM Cortex-M4F Flash** (`-Os`, 16 dual-stack libs) | **40,770 B (39.8 KiB)** | — | Measured via `arm-none-eabi-size` |
-| **ARM Cortex-M4F Library Static RAM** (`.data + .bss`) | **0 B** *(caller-owned)* | Global pools in `.bss` | Host x86_64 PIE adds 480 B `.data` |
+| **ARM Cortex-M4F Flash** (`-Os`, 18 dual-stack libs) | **64,045 B (62.5 KiB)** | — | Measured via `arm-none-eabi-size` |
+| **ARM Cortex-M4F Library Static RAM** (`.data + .bss`) | **0 B** *(caller-owned)* | Global pools in `.bss` | Zero hidden globals |
 | **Packet Pool Alloc + Free** | **7.74 ns (129.2 M/s)** | 8.57 ns (116.6 M/s) | `charon` 1.11× faster |
 | **RFC 1071 Checksum (512 B / 1460 B)** | **27.0 / 70.1 ns** | 28.8 / 72.4 ns | `charon` 1.07× / 1.03× faster |
 | **Full-Stack TCP Echo (512 B / 1024 B)** | **650 / 768 ns** | 746 / 909 ns | `charon` 1.15× / 1.18× faster *(this run; ~1.05–1.18× across runs)* |
@@ -36,9 +36,9 @@ Full measured tables (all 16 ARM Cortex-M4F archives, caller-owned instance `siz
 
 ```mermaid
 flowchart TD
-    app["Application (HTTP/1.1, SNTPv4, DHCPv4, DNS, TLS seam)"]
-    transport["Transport (UDP, TCP — RFC 9293 + RFC 5961)"]
-    network["Network (IPv4, ICMPv4, IGMPv2, IPv6, ICMPv6/NDP/SLAAC)"]
+    app["Application (HTTP/1.1, MQTT 3.1.1, mDNS/DNS-SD, SNTPv4, DHCPv4, DNS, TLS: Mbed TLS / wolfSSL)"]
+    transport["Transport (Dual-Stack UDPv4/v6, TCPv4/v6 — RFC 9293 + RFC 5961)"]
+    network["Network (IPv4 + RFC 815 Frag/Reassembly, ICMPv4, IGMPv2, IPv6, ICMPv6/NDP/SLAAC)"]
     link["Link (Ethernet II + 802.1Q VLAN, ARP, ACD, Netif)"]
     core["Core (result, byte_order, checksum, packet_pool, event_bus, timer_scheduler)"]
     pal["PAL (monotonic_clock, entropy_source, frame_driver, Linux TAP, RTOS adapter)"]
@@ -59,6 +59,15 @@ Build and run all tests (Debug and ASan + UBSan):
 ```bash
 cmake --preset host-debug && cmake --build --preset host-debug && ctest --preset host-debug --output-on-failure
 cmake --preset host-sanitizers && cmake --build --preset host-sanitizers && ctest --preset host-sanitizers --output-on-failure
+```
+
+Build and run the optional **Mbed TLS 3.6** and **wolfSSL 5.7** backends (including cross-backend interoperability tests and benchmarks):
+
+```bash
+cmake -S . -B build/host-tls -G Ninja -DCMAKE_BUILD_TYPE=Release -DCHARON_ENABLE_MBEDTLS=ON -DCHARON_ENABLE_WOLFSSL=ON -DCHARON_BUILD_BENCHMARKS=ON
+cmake --build build/host-tls --target test_tls_mbedtls test_tls_wolfssl test_tls_interop bench_tls
+ctest --test-dir build/host-tls -R "tls_" --output-on-failure
+./build/host-tls/benchmarks/bench_tls
 ```
 
 Cross-compile for ARM Cortex-M4F, verify zero dynamic allocation, and report Thumb-2 footprint:
