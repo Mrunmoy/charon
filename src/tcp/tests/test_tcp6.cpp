@@ -592,3 +592,52 @@ TEST(tcp6_layer, closed_port_rst_and_rto_retransmission_over_ipv6)
         EXPECT_EQ(client.tcp6.state_of(conn.value()), charon::tcp::tcp_state::established);
     }
 }
+
+TEST(tcp6_layer, half_open_syn_received_timeout_and_rst_do_not_notify_closed)
+{
+    charon::pal::mock::mock_clock clk{1000U};
+    charon::tcp::tcp_config cfg{};
+    cfg.max_retransmits = 2U;
+    v6_tcp_node server{clk, k_mac_b, cfg};
+    tcp6_client_sink obs;
+    ASSERT_TRUE(server.tcp6.listen({8088U, obs}).has_value());
+
+    const charon::netif::ipv6_address peer_ll =
+        charon::netif::ipv6_address::from_eui64_link_local({k_mac_a});
+
+    // 1. Half-open syn_received timeout must not fire on_tcp_closed.
+    charon::tcp::header syn{};
+    syn.src_port = 54001U;
+    syn.dst_port = 8088U;
+    syn.seq_num = 1000U;
+    syn.flags = charon::tcp::k_flag_syn;
+    syn.window = 4096U;
+    ASSERT_EQ(inject_tcp6(server, peer_ll, server.ll, syn), charon::core::error::ok);
+    ASSERT_EQ(server.tcp6.active_count(), 2U);
+
+    for (size_t i = 0U; i < 6U && server.tcp6.active_count() > 1U; ++i)
+    {
+        clk.advance_ms(60000U);
+        ASSERT_EQ(server.tcp6.service(server.nif), charon::core::error::ok);
+    }
+    EXPECT_EQ(server.tcp6.active_count(), 1U);
+    EXPECT_EQ(obs.connected_count, 0U);
+    EXPECT_EQ(obs.closed_count, 0U);
+
+    // 2. Half-open syn_received exact-match RST must not fire on_tcp_closed.
+    syn.src_port = 54002U;
+    syn.seq_num = 2000U;
+    ASSERT_EQ(inject_tcp6(server, peer_ll, server.ll, syn), charon::core::error::ok);
+    ASSERT_EQ(server.tcp6.active_count(), 2U);
+
+    charon::tcp::header rst{};
+    rst.src_port = 54002U;
+    rst.dst_port = 8088U;
+    rst.seq_num = 2001U;
+    rst.flags = charon::tcp::k_flag_rst;
+    ASSERT_EQ(inject_tcp6(server, peer_ll, server.ll, rst), charon::core::error::ok);
+
+    EXPECT_EQ(server.tcp6.active_count(), 1U);
+    EXPECT_EQ(obs.connected_count, 0U);
+    EXPECT_EQ(obs.closed_count, 0U);
+}

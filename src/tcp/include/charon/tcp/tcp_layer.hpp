@@ -137,6 +137,13 @@ struct tcp_stats
     uint32_t entropy_failures{0};  ///< Entropy failures falling back to 4-tuple hash mixing.
 };
 
+/// @def CHARON_TCP_MAX_CONNECTIONS
+/// @brief Fixed compile-time capacity of concurrent TCP control blocks (listeners + connections,
+///        propagated PUBLIC by CMake). Must be in [2, 64].
+#ifndef CHARON_TCP_MAX_CONNECTIONS
+#define CHARON_TCP_MAX_CONNECTIONS 8U
+#endif
+
 /// @def CHARON_TCP_TX_BUFFER_SIZE
 /// @brief Per-connection static TCP TX ring capacity in bytes (propagated PUBLIC by CMake).
 /// @note Default 8192 B uses 64 KiB across @ref charon::tcp::tcp_layer::k_max_connections = 8 TCBs
@@ -164,7 +171,9 @@ class tcp_layer final : public ipv4::protocol_handler
 public:
     /// @brief Fixed compile-time capacity of concurrent TCP control blocks (listeners +
     /// connections).
-    static constexpr size_t k_max_connections = 8U;
+    static constexpr size_t k_max_connections = CHARON_TCP_MAX_CONNECTIONS;
+    static_assert(k_max_connections >= 2U && k_max_connections <= 64U,
+                  "CHARON_TCP_MAX_CONNECTIONS must be in [2, 64]");
 
     /// @brief Per-connection static TX ring buffer capacity in bytes.
     static constexpr size_t k_tx_buffer_size = CHARON_TCP_TX_BUFFER_SIZE;

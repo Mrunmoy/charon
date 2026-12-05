@@ -81,6 +81,9 @@ protected:
 };
 
 /// @brief Static RFC 826 ARP cache, responder, and bounded pending-packet queue.
+/// @note Depends on a true wall-time @ref pal::monotonic_clock for @ref arp_config::entry_ttl_ms
+///       and retry intervals; an accelerated clock causes premature
+///       @ref arp_stats::cache_expirations and outbound TX failures.
 class arp_layer final : public eth::ethertype_handler
 {
 public:

@@ -130,7 +130,12 @@ public:
     void set_multicast_filter(const multicast_filter* filter) noexcept;
 
     /// @brief Attach or detach an RFC 815 IPv4 fragment reassembler.
-    /// @param reassembler Pointer to reassembler (may be nullptr to drop all fragments).
+    /// @param reassembler Pointer to reassembler (must outlive @ref ipv4_layer; nullptr disables
+    ///        reassembly and causes all fragmented datagrams to be dropped and counted in
+    ///        @ref ipv4_stats::rx_fragments_dropped).
+    /// @note Callers attaching a reassembler must also call
+    ///       @ref fragment_reassembler::expire_timeouts on each service tick and size the interface
+    ///       @ref core::packet_pool buffer >= @ref fragment_reassembler::k_max_datagram_size + 64.
     void set_reassembler(fragment_reassembler* reassembler) noexcept;
 
     // ── data path ────────────────────────────────────────────

@@ -85,6 +85,19 @@ cmake --build build/bench --target charon_ram_report bench_charon_vs_lwip
 ./build/bench/benchmarks/bench_charon_vs_lwip
 ```
 
+## Embedded Integration Checklist
+
+When integrating Charon into a bare-metal or RTOS application (see `netlab/device/charon_device.cpp` for a complete reference wiring):
+
+1. **IPv4 Fragment Reassembly (RFC 815):**
+   - Own a `charon::ipv4::fragment_reassembler` whose lifetime exceeds `ipv4_layer`, attach it via `ipv4.set_reassembler(&reassembler)`, and call `reassembler.expire_timeouts()` on every poll/service tick. When unattached (`nullptr`), fragmented IPv4 datagrams (such as `ping -s 3000`) are dropped and counted in `ipv4_stats::rx_fragments_dropped`.
+   - Size `CHARON_IPV4_REASSEMBLY_MAX_SIZE` (CMake `PUBLIC` cache option, default `4096U`; lower to `1500U` on RAM-constrained MCUs) above the largest expected reassembled L4 payload, and size `charon::core::packet_pool` buffers to at least `fragment_reassembler::k_max_datagram_size + 64` bytes.
+2. **Wall-Time Monotonic Clock (`charon::pal::monotonic_clock`):**
+   - `now_ms()` **must** track real wall-clock milliseconds monotonically (accumulate fractional sub-millisecond remainders from a hardware timer). **Never** synthesize a fallback millisecond increment on sub-ms polls — accelerating stack time silently expires ARP neighbor entries (`arp_stats::cache_expirations`), IPv4 reassembly slots (`reassembly_stats::reassembly_timeouts`), and TCP RTO/TIME-WAIT timers.
+3. **Compile-Time TCP Capacity & Window Tuning (CMake `PUBLIC` Cache Options):**
+   - `CHARON_TCP_MAX_CONNECTIONS` (default `8U`, range `[2, 64]` — raise to `16U`/`32U` for high-churn server workloads).
+   - `CHARON_TCP_TX_BUFFER_SIZE` (default `8192U`), `CHARON_TCP_RX_WINDOW_SIZE` (default `8192U`), `CHARON_TCP_OOO_SLOTS` (default `4U`, range `[0, 16]`).
+
 ## Authoritative RFC References
 
 Raw RFC texts are not committed to Git. Use `tools/fetch_rfcs.py` to populate `references/` locally, or follow the official links below (full index in [docs/RFC_MANIFEST.md](docs/RFC_MANIFEST.md)):
