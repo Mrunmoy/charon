@@ -187,7 +187,7 @@ while (ok && running) {
 }
 ```
 
-Browse the self-contained, zero-allocation runnable examples in [`examples/README.md`](examples/README.md) (bare-metal PAL skeleton, UDP/multicast/IGMP, TCP echo with backpressure, TCP reconnect, RFC 5227 ACD, DHCP→DNS→SNTP, and Linux TAP), or see [`netlab/device/charon_device.cpp`](netlab/device/charon_device.cpp) for a full dual-stack reference.
+Browse all **15 self-contained, zero-allocation runnable examples** in [`examples/README.md`](examples/README.md) (bare-metal PAL skeleton, ACD, DHCP→DNS→SNTP, mDNS, UDP/IGMP multicast, TCP backpressure & reconnect, HTTP server/client, MQTT, TLS boundary, IPv6/TCPv6, full IoT device reference app, and Linux TAP), or see [`netlab/device/charon_device.cpp`](netlab/device/charon_device.cpp) for the NetLab live-TAP harness.
 
 ## Testing & Validation
 
