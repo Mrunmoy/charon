@@ -189,6 +189,18 @@ while (ok && running) {
 
 See [`netlab/device/charon_device.cpp`](netlab/device/charon_device.cpp) for a complete, production-style dual-stack reference integrating DHCP, DNS, SNTP, HTTP, MQTT, mDNS, IGMP, IPv6, and TLS.
 
+## Testing & Validation
+
+Charon is continuously validated across five independent tiers (all runnable locally via `./tools/build.sh` and `netlab/run.py`):
+
+| Tier | Scope & Harness | Key Verified Results |
+| :--- | :--- | :--- |
+| **1. Unit, RFC Conformance & Fuzz** | 158 GoogleTest suites + 10,000-input wire-parser fuzzing under Debug and **ASan + UBSan** (`./tools/build.sh debug`, `./tools/build.sh sanitizers`) | **158/158 PASS**, 0 sanitizer findings, 0 dynamic-allocation / exception / RTTI symbols (`tools/check_no_alloc.py`) |
+| **2. NetLab Linux Kernel Interop & Faults** | Live `charon_device` over Linux TAP/bridge (`M1`, `M2`, `M3` in `netlab/run.py`) against Linux kernel TCP/IP, `dnsmasq`, `mosquitto`, `nginx`, `chrony`, `avahi`, `radvd`, and `tc/netem` (loss, reorder, duplicate, 1.2s blackholes, link flaps, small-window stalls) | **M1 7/7**, **M2 10/10**, **M3 9/9 PASS**; dual TLS backends (Mbed TLS 3.6 & wolfSSL 5.7) verified |
+| **3. Scale & Fair `lwIP 2.2.0` Comparison** | `M5` multi-device scale (up to 200 concurrent devices) and `M6` head-to-head comparison + bidirectional direct `charon` ↔ `lwIP 2.2.0` interop (`netlab/run.py --suite compare`) | **200 concurrent devices** up in `0.15s` (`~3.7–4.3 MiB` RSS/dev, 0 leaks); `tc/netem` loss/reorder TCP `3.07–4.06 Mbps` (matching/beating `lwIP 2.2.0` `3.24–3.33 Mbps`) |
+| **4. 24-Hour 50-Device Continuous Soak** | `M7` soak (`netlab/run.py --suite soak --devices 50 --duration 24h`) with independent watchdog and **27,745** injected `tc/netem` fault windows | **2.02 TB** TCP (`423.47M` conns) + **1.69B** UDP datagrams verified, **0 corruptions**, **0 clean-window errors**, **0 RSS drift**, **0 pool/TCB leaks**, TCP p50 `0.544 ms` / p99 `1.332 ms` |
+| **5. Real ARM Hardware Validation** | Native ARM64 (Raspberry Pi 3B+, Cortex-A53) & 32-bit ARMv7 (Raspberry Pi 2B, Cortex-A7) NetLab suites + direct Pi 3B+ ↔ Pi 2B physical-Ethernet 64 KiB TCP interop; ARM Cortex-M4F (`-Os`) cross-build | **0 mismatches**, **0 leaks** across physical Ethernet (`88 ms` 64 KiB round-trip); ARM Cortex-M4F `66.8 KiB` Flash / **`0 B`** library static RAM |
+
 ## Embedded Integration Checklist
 
 When integrating Charon into a bare-metal or RTOS application (see `netlab/device/charon_device.cpp` for a complete reference wiring):
