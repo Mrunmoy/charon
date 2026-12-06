@@ -187,7 +187,7 @@ while (ok && running) {
 }
 ```
 
-See [`netlab/device/charon_device.cpp`](netlab/device/charon_device.cpp) for a complete, production-style dual-stack reference integrating DHCP, DNS, SNTP, HTTP, MQTT, mDNS, IGMP, IPv6, and TLS.
+Browse the self-contained, zero-allocation runnable examples in [`examples/README.md`](examples/README.md) (bare-metal PAL skeleton, UDP/multicast/IGMP, TCP echo with backpressure, TCP reconnect, RFC 5227 ACD, DHCP→DNS→SNTP, and Linux TAP), or see [`netlab/device/charon_device.cpp`](netlab/device/charon_device.cpp) for a full dual-stack reference.
 
 ## Testing & Validation
 
