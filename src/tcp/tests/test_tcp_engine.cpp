@@ -9,6 +9,7 @@
 #include "charon/netif/address.hpp"
 #include "charon/netif/network_interface.hpp"
 #include "charon/pal/mock_platform.hpp"
+#include "charon/tcp/header.hpp"
 #include "charon/tcp/tcp_layer.hpp"
 
 #include <gtest/gtest.h>
@@ -202,6 +203,33 @@ struct two_peer_fixture
             if (ab == 0U && ba == 0U)
             {
                 break;
+            }
+        }
+    }
+
+    template <typename Pred>
+    void pump_until(Pred&& pred, const size_t max_steps = 8U)
+    {
+        for (size_t step = 0U; step < max_steps && !pred(); ++step)
+        {
+            charon::pal::mock::captured_frame frame{};
+            while (drv_a.pop_tx(frame))
+            {
+                ASSERT_EQ(drv_b.inject_rx(frame.span()), charon::core::error::ok);
+                charon::core::result<charon::core::packet_lease> rx = nif_b.poll_rx();
+                ASSERT_TRUE(rx.has_value());
+                ASSERT_EQ(eth_b.on_rx(nif_b, std::move(rx.value())), charon::core::error::ok);
+            }
+            if (pred())
+            {
+                break;
+            }
+            while (drv_b.pop_tx(frame))
+            {
+                ASSERT_EQ(drv_a.inject_rx(frame.span()), charon::core::error::ok);
+                charon::core::result<charon::core::packet_lease> rx = nif_a.poll_rx();
+                ASSERT_TRUE(rx.has_value());
+                ASSERT_EQ(eth_a.on_rx(nif_a, std::move(rx.value())), charon::core::error::ok);
             }
         }
     }
@@ -1222,7 +1250,7 @@ TEST(tcp_engine, data_with_fin_paused_in_callback_defers_fin)
     EXPECT_EQ(f.tcp_b.state_of(server_obs.handle), charon::tcp::tcp_state::close_wait);
 }
 
-TEST(tcp_engine, half_open_syn_received_timeout_and_rst_do_not_notify_closed)
+TEST(tcp_engine, half_open_syn_received_timeout_does_not_notify_closed)
 {
     two_peer_fixture f;
     f.wire_up();
@@ -1231,38 +1259,15 @@ TEST(tcp_engine, half_open_syn_received_timeout_and_rst_do_not_notify_closed)
     stream_recorder server_obs;
     ASSERT_TRUE(f.tcp_b.listen({7008U, server_obs}).has_value());
 
-    // 1. Half-open syn_received timeout: deliver A's SYN to B, drop B's SYN-ACK, let B expire.
+    // Deliver frames until B holds a half-open syn_received TCB, then drop B's SYN-ACKs.
     const charon::core::result<charon::tcp::connection_handle> c1 =
         f.tcp_a.connect(f.nif_a, {f.ip_b, 7008U, 50008U, client_obs});
     ASSERT_TRUE(c1.has_value());
-    // Prime ARP first by pumping a single cycle, or wait: pump_one delivers SYN (and ARP if any).
-    // Deliver SYN to B without returning SYN-ACK to A.
-    charon::pal::mock::captured_frame frame{};
-    for (size_t step = 0U; step < 8U && f.tcp_b.active_count() < 2U; ++step)
-    {
-        while (f.drv_a.pop_tx(frame))
-        {
-            ASSERT_EQ(f.drv_b.inject_rx(frame.span()), charon::core::error::ok);
-            charon::core::result<charon::core::packet_lease> rx = f.nif_b.poll_rx();
-            ASSERT_TRUE(rx.has_value());
-            ASSERT_EQ(f.eth_b.on_rx(f.nif_b, std::move(rx.value())), charon::core::error::ok);
-        }
-        if (f.tcp_b.active_count() >= 2U)
-        {
-            break;
-        }
-        while (f.drv_b.pop_tx(frame))
-        {
-            ASSERT_EQ(f.drv_a.inject_rx(frame.span()), charon::core::error::ok);
-            charon::core::result<charon::core::packet_lease> rx = f.nif_a.poll_rx();
-            ASSERT_TRUE(rx.has_value());
-            ASSERT_EQ(f.eth_a.on_rx(f.nif_a, std::move(rx.value())), charon::core::error::ok);
-        }
-    }
+    ASSERT_NO_FATAL_FAILURE(f.pump_until([&]() { return f.tcp_b.active_count() >= 2U; }));
     ASSERT_EQ(f.tcp_b.active_count(), 2U); // listener + syn_received TCB
     EXPECT_EQ(server_obs.connected_count, 0U);
 
-    // Drop B's SYN-ACKs and expire both B's syn_received and A's syn_sent TCBs via RTO.
+    charon::pal::mock::captured_frame frame{};
     while (f.drv_b.pop_tx(frame))
     {
     }
@@ -1283,58 +1288,63 @@ TEST(tcp_engine, half_open_syn_received_timeout_and_rst_do_not_notify_closed)
         {
         }
     }
+
     // B's half-open TCB was silently reclaimed without firing a spurious on_tcp_closed.
     EXPECT_EQ(f.tcp_b.active_count(), 1U);
     EXPECT_EQ(server_obs.connected_count, 0U);
     EXPECT_EQ(server_obs.closed_count, 0U);
-    // Meanwhile, expiring A's active syn_sent TCB MUST still notify client_obs.on_tcp_closed.
+    // Expiring A's active syn_sent TCB must still notify client_obs.on_tcp_closed.
     EXPECT_EQ(f.tcp_a.state_of(c1.value()), charon::tcp::tcp_state::closed);
     EXPECT_EQ(client_obs.closed_count, 1U);
     EXPECT_EQ(client_obs.close_reason, charon::core::error::timeout);
+}
 
-    // 2. Half-open syn_received RST: A sends SYN, B enters syn_received, A aborts (sends RST).
-    two_peer_fixture f2;
-    f2.wire_up();
-    stream_recorder client_obs2;
-    stream_recorder server_obs2;
-    ASSERT_TRUE(f2.tcp_b.listen({7009U, server_obs2}).has_value());
-    const charon::core::result<charon::tcp::connection_handle> c2 =
-        f2.tcp_a.connect(f2.nif_a, {f2.ip_b, 7009U, 50009U, client_obs2});
-    ASSERT_TRUE(c2.has_value());
-    for (size_t step = 0U; step < 8U && f2.tcp_b.active_count() < 2U; ++step)
+TEST(tcp_engine, half_open_syn_received_rst_does_not_notify_closed)
+{
+    two_peer_fixture f;
+    f.wire_up();
+
+    stream_recorder server_obs;
+    ASSERT_TRUE(f.tcp_b.listen({7009U, server_obs}).has_value());
+
+    charon::ipv4::header ip_hdr{};
+    ip_hdr.src = f.ip_a;
+    ip_hdr.dst = f.ip_b;
+    ip_hdr.proto = static_cast<uint8_t>(charon::ipv4::protocol::tcp);
+
+    auto inject_tcp = [&](const charon::tcp::header& hdr)
     {
-        while (f2.drv_a.pop_tx(frame))
-        {
-            ASSERT_EQ(f2.drv_b.inject_rx(frame.span()), charon::core::error::ok);
-            charon::core::result<charon::core::packet_lease> rx = f2.nif_b.poll_rx();
-            ASSERT_TRUE(rx.has_value());
-            ASSERT_EQ(f2.eth_b.on_rx(f2.nif_b, std::move(rx.value())), charon::core::error::ok);
-        }
-        if (f2.tcp_b.active_count() >= 2U)
-        {
-            break;
-        }
-        while (f2.drv_b.pop_tx(frame))
-        {
-            ASSERT_EQ(f2.drv_a.inject_rx(frame.span()), charon::core::error::ok);
-            charon::core::result<charon::core::packet_lease> rx = f2.nif_a.poll_rx();
-            ASSERT_TRUE(rx.has_value());
-            ASSERT_EQ(f2.eth_a.on_rx(f2.nif_a, std::move(rx.value())), charon::core::error::ok);
-        }
-    }
-    ASSERT_EQ(f2.tcp_b.active_count(), 2U);
-    while (f2.drv_b.pop_tx(frame))
-    {
-    }
+        charon::core::result<charon::core::packet_lease> lease = f.pool_b.acquire(0U);
+        ASSERT_TRUE(lease.has_value());
+        ASSERT_TRUE(lease.value()->append(charon::tcp::k_min_header_size).has_value());
+        ASSERT_TRUE(charon::tcp::write_segment_header(
+                        hdr, charon::tcp::ipv4_endpoints{f.ip_a, f.ip_b}, lease.value()->data())
+                        .has_value());
+        ASSERT_EQ(f.tcp_b.on_ipv4_payload(f.nif_b, ip_hdr, std::move(lease.value())),
+                  charon::core::error::ok);
+    };
 
-    ASSERT_EQ(f2.tcp_a.abort(f2.nif_a, c2.value()), charon::core::error::ok);
-    ASSERT_TRUE(f2.drv_a.pop_tx(frame));
-    ASSERT_EQ(f2.drv_b.inject_rx(frame.span()), charon::core::error::ok);
-    charon::core::result<charon::core::packet_lease> rx_rst = f2.nif_b.poll_rx();
-    ASSERT_TRUE(rx_rst.has_value());
-    ASSERT_EQ(f2.eth_b.on_rx(f2.nif_b, std::move(rx_rst.value())), charon::core::error::ok);
+    // 1. Inject SYN so B allocates a passive half-open syn_received TCB (rcv_nxt = 1001).
+    charon::tcp::header syn{};
+    syn.src_port = 50009U;
+    syn.dst_port = 7009U;
+    syn.seq_num = 1000U;
+    syn.flags = charon::tcp::k_flag_syn;
+    syn.window = 4096U;
+    ASSERT_NO_FATAL_FAILURE(inject_tcp(syn));
+    ASSERT_EQ(f.tcp_b.active_count(), 2U);
+    EXPECT_EQ(server_obs.connected_count, 0U);
 
-    EXPECT_EQ(f2.tcp_b.active_count(), 1U);
-    EXPECT_EQ(server_obs2.connected_count, 0U);
-    EXPECT_EQ(server_obs2.closed_count, 0U);
+    // 2. Inject exact-match RST (seq == rcv_nxt == 1001): B reclaims TCB without on_tcp_closed.
+    charon::tcp::header rst{};
+    rst.src_port = 50009U;
+    rst.dst_port = 7009U;
+    rst.seq_num = 1001U;
+    rst.flags = charon::tcp::k_flag_rst;
+    ASSERT_NO_FATAL_FAILURE(inject_tcp(rst));
+
+    EXPECT_EQ(f.tcp_b.stats().rx_resets, 1U);
+    EXPECT_EQ(f.tcp_b.active_count(), 1U);
+    EXPECT_EQ(server_obs.connected_count, 0U);
+    EXPECT_EQ(server_obs.closed_count, 0U);
 }

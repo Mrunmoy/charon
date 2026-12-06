@@ -388,7 +388,7 @@ core::error tcp_layer::service(netif::network_interface& nif) noexcept
         if (conn.retransmits >= m_config.max_retransmits)
         {
             const connection_handle handle{i, conn.generation};
-            const bool notify = (conn.state != tcp_state::syn_received);
+            const bool notify = notifies_close(conn.state);
             tcp_observer* const obs = conn.observer;
             reset_tcb(conn);
             if (notify && obs != nullptr)
@@ -676,7 +676,7 @@ core::error tcp_layer::on_ipv4_payload(netif::network_interface& nif, const ipv4
         if (hdr.seq_num == conn->rcv_nxt)
         {
             ++m_stats.rx_resets;
-            const bool notify = (conn->state != tcp_state::syn_received);
+            const bool notify = notifies_close(conn->state);
             tcp_observer* const obs = conn->observer;
             reset_tcb(*conn);
             if (notify && obs != nullptr)

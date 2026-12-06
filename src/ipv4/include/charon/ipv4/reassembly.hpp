@@ -49,6 +49,15 @@ struct reassembly_stats
     uint32_t reassembly_timeouts{0U};          ///< Incomplete datagram slots evicted on timeout.
 };
 
+/// @def CHARON_IPV4_REASSEMBLY_MAX_SIZE
+/// @brief Maximum reassembled IPv4 L4 payload size in bytes (propagated PUBLIC by CMake).
+/// @note Cross-compiled builds default to 1500 B to conserve static RAM (`k_max_slots *
+///       k_max_datagram_size`); host builds default to 4096 B. Set to 4096U via CMake cache on
+///       embedded targets that need oversized fragmented ICMP echo (e.g. `ping -s 3000`).
+#ifndef CHARON_IPV4_REASSEMBLY_MAX_SIZE
+#define CHARON_IPV4_REASSEMBLY_MAX_SIZE 1500U
+#endif
+
 /// @brief Zero-allocation RFC 815 hole-list IPv4 fragment reassembler.
 /// @note Rejects any overlapping or conflicting fragment (discarding the entire in-progress
 ///       datagram) to defend against Teardrop and ambiguous-overlap evasion attacks.
@@ -58,7 +67,8 @@ struct reassembly_stats
 ///          and counted in @ref ipv4_stats::rx_fragments_dropped).
 ///       3. Call @ref expire_timeouts on every poll/service tick so stale slots are reclaimed.
 ///       4. Ensure `CHARON_IPV4_REASSEMBLY_MAX_SIZE` exceeds the largest expected L4 payload
-///          (3000 B ICMP echo requires >= 3008 B; default is 4096 B).
+///          (3000 B ICMP echo requires >= 3008 B; set `-DCHARON_IPV4_REASSEMBLY_MAX_SIZE=4096U`
+///          on cross-compiled targets, which default to 1500 B).
 ///       5. Size the interface @ref core::packet_pool buffer >= @ref k_max_datagram_size + L2/L3
 ///          headroom (e.g. `k_max_datagram_size + 64` bytes).
 ///       6. Feed a true wall-time @ref pal::monotonic_clock (accelerated clocks trigger premature
@@ -69,16 +79,10 @@ public:
     /// @brief Fixed compile-time capacity of concurrent incomplete IPv4 datagrams.
     static constexpr size_t k_max_slots = 4U;
 
-/// @def CHARON_IPV4_REASSEMBLY_MAX_SIZE
-/// @brief Maximum reassembled IPv4 L4 payload size in bytes (propagated PUBLIC by CMake).
-/// @note Default 4096 B supports `ping -s 3000` (3008 B ICMP payload); override via CMake cache
-///       (e.g. 1500U) on RAM-constrained targets.
-#ifndef CHARON_IPV4_REASSEMBLY_MAX_SIZE
-#define CHARON_IPV4_REASSEMBLY_MAX_SIZE 4096U
-#endif
-
     /// @brief Maximum reassembled IPv4 payload length in bytes (excluding L2/L3 headers).
     static constexpr size_t k_max_datagram_size = CHARON_IPV4_REASSEMBLY_MAX_SIZE;
+    static_assert(k_max_datagram_size >= 576U && k_max_datagram_size <= 65515U,
+                  "CHARON_IPV4_REASSEMBLY_MAX_SIZE must be in [576, 65515]");
 
     /// @brief Maximum number of disjoint RFC 815 holes tracked per in-progress datagram.
     static constexpr size_t k_max_holes = 8U;

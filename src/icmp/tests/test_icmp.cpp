@@ -682,7 +682,7 @@ TEST(icmp_layer, oversized_3000b_fragmented_icmp_echo_round_trip)
     // Prime ARP in both directions via a small ping first.
     const std::array<uint8_t, 8U> warm{1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U};
     ASSERT_EQ(icmp_a.send_echo_request(nif_a, {ip_b, 0x1234U, 1U}, warm), charon::core::error::ok);
-    pump();
+    ASSERT_NO_FATAL_FAILURE(pump());
     ASSERT_EQ(rec_a.count, 1U);
 
     // Send a 3000-byte ICMP echo payload (3008 B ICMP -> 3 IPv4 fragments each way).
@@ -706,7 +706,7 @@ TEST(icmp_layer, oversized_3000b_fragmented_icmp_echo_round_trip)
     params.proto = charon::ipv4::protocol::icmp;
     params.dont_fragment = false;
     ASSERT_EQ(ipv4_a.transmit(nif_a, params, std::move(req.value())), charon::core::error::ok);
-    pump();
+    ASSERT_NO_FATAL_FAILURE(pump());
 
     EXPECT_EQ(ipv4_b.stats().rx_reassembled, 1U);
     EXPECT_EQ(ipv4_a.stats().rx_reassembled, 1U);

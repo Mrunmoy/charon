@@ -91,11 +91,11 @@ When integrating Charon into a bare-metal or RTOS application (see `netlab/devic
 
 1. **IPv4 Fragment Reassembly (RFC 815):**
    - Own a `charon::ipv4::fragment_reassembler` whose lifetime exceeds `ipv4_layer`, attach it via `ipv4.set_reassembler(&reassembler)`, and call `reassembler.expire_timeouts()` on every poll/service tick. When unattached (`nullptr`), fragmented IPv4 datagrams (such as `ping -s 3000`) are dropped and counted in `ipv4_stats::rx_fragments_dropped`.
-   - Size `CHARON_IPV4_REASSEMBLY_MAX_SIZE` (CMake `PUBLIC` cache option, default `4096U`; lower to `1500U` on RAM-constrained MCUs) above the largest expected reassembled L4 payload, and size `charon::core::packet_pool` buffers to at least `fragment_reassembler::k_max_datagram_size + 64` bytes.
+   - `CHARON_IPV4_REASSEMBLY_MAX_SIZE` (CMake `PUBLIC` cache option) defaults to `1500U` when cross-compiling to keep static RAM small (`4 * 1500 B`) and `4096U` on host builds. Set `-DCHARON_IPV4_REASSEMBLY_MAX_SIZE=4096U` on embedded targets that need oversized fragmented ICMP echo (`ping -s 3000`), and size `charon::core::packet_pool` buffers to at least `fragment_reassembler::k_max_datagram_size + 64` bytes.
 2. **Wall-Time Monotonic Clock (`charon::pal::monotonic_clock`):**
    - `now_ms()` **must** track real wall-clock milliseconds monotonically (accumulate fractional sub-millisecond remainders from a hardware timer). **Never** synthesize a fallback millisecond increment on sub-ms polls — accelerating stack time silently expires ARP neighbor entries (`arp_stats::cache_expirations`), IPv4 reassembly slots (`reassembly_stats::reassembly_timeouts`), and TCP RTO/TIME-WAIT timers.
 3. **Compile-Time TCP Capacity & Window Tuning (CMake `PUBLIC` Cache Options):**
-   - `CHARON_TCP_MAX_CONNECTIONS` (default `8U`, range `[2, 64]` — raise to `16U`/`32U` for high-churn server workloads).
+   - `CHARON_TCP_MAX_CONNECTIONS` (default `8U`, RAM-guard range `[2, 64]` — each TCB reserves `CHARON_TCP_TX_BUFFER_SIZE` bytes of TX ring storage, ~`8 KiB`/TCB at defaults, so `16U` uses ~`128 KiB` and `32U` uses ~`256 KiB` per `tcp_layer` instance).
    - `CHARON_TCP_TX_BUFFER_SIZE` (default `8192U`), `CHARON_TCP_RX_WINDOW_SIZE` (default `8192U`), `CHARON_TCP_OOO_SLOTS` (default `4U`, range `[0, 16]`).
 
 ## Authoritative RFC References

@@ -81,11 +81,24 @@ public:
     /// @param handle Connection handle.
     /// @param reason @ref core::error::ok on graceful peer FIN, or @ref core::error::timeout /
     ///               @ref core::error::not_connected on reset/abort.
+    /// @note Fires only for connections previously reported via @ref on_tcp_connected or actively
+    ///       opened via @ref tcp_layer::connect (passive half-open @ref tcp_state::syn_received
+    ///       TCBs that time out or receive RST are reclaimed silently).
     virtual void on_tcp_closed(connection_handle handle, core::error reason) noexcept = 0;
 
 protected:
     ~tcp_observer() noexcept = default;
 };
+
+/// @brief Return true if aborting/timing out a TCB in @p state should notify
+///        @ref tcp_observer::on_tcp_closed.
+/// @param state Current TCP state prior to TCB teardown.
+/// @return False for passive half-open @ref tcp_state::syn_received (never reported to the
+///         observer via @ref tcp_observer::on_tcp_connected); true otherwise.
+[[nodiscard]] constexpr bool notifies_close(const tcp_state state) noexcept
+{
+    return state != tcp_state::syn_received;
+}
 
 /// @brief Injected dependencies for @ref tcp_layer.
 struct tcp_deps
@@ -139,7 +152,8 @@ struct tcp_stats
 
 /// @def CHARON_TCP_MAX_CONNECTIONS
 /// @brief Fixed compile-time capacity of concurrent TCP control blocks (listeners + connections,
-///        propagated PUBLIC by CMake). Must be in [2, 64].
+///        propagated PUBLIC by CMake). Bounded to [2, 64] as a static-RAM guard; each TCB reserves
+///        @ref CHARON_TCP_TX_BUFFER_SIZE bytes of TX ring storage (~8 KiB/TCB at default settings).
 #ifndef CHARON_TCP_MAX_CONNECTIONS
 #define CHARON_TCP_MAX_CONNECTIONS 8U
 #endif

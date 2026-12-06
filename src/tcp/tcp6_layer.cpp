@@ -419,7 +419,7 @@ core::error tcp6_layer::service(netif::network_interface& nif) noexcept
             if (slot.retransmits >= m_cfg.max_retransmits)
             {
                 const connection_handle h{static_cast<uint16_t>(i), slot.generation};
-                const bool notify = (slot.state != tcp_state::syn_received);
+                const bool notify = notifies_close(slot.state);
                 tcp_observer* const obs = slot.observer;
                 release_slot(i);
                 if (notify && obs != nullptr)
@@ -1093,7 +1093,7 @@ core::error tcp6_layer::handle_connected(netif::network_interface& nif, const si
         if (seg.seq_num == slot.rcv_nxt)
         {
             ++m_stats.rx_resets;
-            const bool notify = (slot.state != tcp_state::syn_received);
+            const bool notify = notifies_close(slot.state);
             tcp_observer* const obs = slot.observer;
             release_slot(idx);
             if (notify && obs != nullptr)
