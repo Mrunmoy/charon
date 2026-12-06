@@ -1,9 +1,10 @@
 # charon
 
 [![CI](https://github.com/Mrunmoy/charon/actions/workflows/ci.yml/badge.svg)](https://github.com/Mrunmoy/charon/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Mrunmoy/charon?label=release)](https://github.com/Mrunmoy/charon/releases)
 ![C++20](https://img.shields.io/badge/C%2B%2B-20-blue)
 ![Zero Heap Alloc](https://img.shields.io/badge/heap%20alloc-0%20bytes-brightgreen)
-![ARM Cortex-M4F Flash](https://img.shields.io/badge/ARM%20Cortex--M4F%20Flash-62.5%20KiB-informational)
+![ARM Cortex-M4F Flash](https://img.shields.io/badge/ARM%20Cortex--M4F%20Flash-65.2%20KiB-informational)
 ![Sanitizers](https://img.shields.io/badge/sanitizers-ASan%20%2B%20UBSan-brightgreen)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
@@ -14,7 +15,7 @@ Native modern C++20 embedded networking stack designed for bare-metal microcontr
 - **Zero dynamic allocation:** No heap usage anywhere in core `charon` protocol libraries, verified automatically in CI for both x86_64 and 32-bit ARM via symbol table inspection ([`tools/check_no_alloc.py`](tools/check_no_alloc.py)). Optional third-party TLS backends (Mbed TLS / wolfSSL) use fixed-size adapter rings and support static-memory arenas (`MBEDTLS_MEMORY_BUFFER_ALLOC_C` / `WOLFSSL_STATIC_MEMORY`) when deployed on bare-metal targets.
 - **Freestanding-ready C++20:** Compiles cleanly with `-fno-exceptions`, `-fno-rtti`, and `-Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow -Werror`.
 - **SOLID & Event-Driven:** Dependency injection, non-blocking single-owner state machines, bounded caller-owned static pools (zero hidden globals), and explicit error propagation.
-- **Hardware-Free TDD, Conformance & Fuzzing:** 152 unit, integration, RFC conformance, cross-backend TLS, and fuzz tests running under Debug + ASan/UBSan with deterministic mock clocks, entropy, and virtual-wire impairment drivers.
+- **Hardware-Free TDD, Conformance & Fuzzing:** 158 unit, integration, RFC conformance, cross-backend TLS, and fuzz tests running under Debug + ASan/UBSan with deterministic mock clocks, entropy, and virtual-wire impairment drivers.
 
 ## Performance & Footprint Snapshot
 
@@ -84,6 +85,121 @@ cmake --build build/bench --target charon_ram_report bench_charon_vs_lwip
 ./build/bench/benchmarks/charon_ram_report
 ./build/bench/benchmarks/bench_charon_vs_lwip
 ```
+
+Or use the convenience scripts for local verification and releases:
+
+```bash
+./tools/build.sh                  # host-debug, host-sanitizers, MinSizeRel no-alloc, ARM Cortex-M4F
+./tools/build.sh format           # clang-format + static hygiene check
+./tools/build.sh netlab           # NetLab M1, M2, and 20-device scale suites
+./tools/release.sh package        # build & package release tarballs locally into dist/
+./tools/release.sh trigger        # trigger a GitHub Release on main (auto-bumps patch SemVer)
+```
+
+## Using Charon in Your Project
+
+### 1. Add via CMake `FetchContent` (or Git Submodule)
+
+```cmake
+include(FetchContent)
+set(CHARON_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(CHARON_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(CHARON_ENABLE_LINUX_ADAPTER OFF CACHE BOOL "" FORCE)
+set(CHARON_BUILD_NETLAB OFF CACHE BOOL "" FORCE)
+
+# Optional compile-time sizing knobs (propagated PUBLIC):
+# set(CHARON_IPV4_REASSEMBLY_MAX_SIZE "4096U" CACHE STRING "")
+# set(CHARON_TCP_MAX_CONNECTIONS "16U" CACHE STRING "")
+# set(CHARON_TCP_TX_BUFFER_SIZE "8192U" CACHE STRING "")
+# set(CHARON_TCP_RX_WINDOW_SIZE "8192U" CACHE STRING "")
+
+FetchContent_Declare(
+    charon
+    GIT_REPOSITORY https://github.com/Mrunmoy/charon.git
+    GIT_TAG v0.1.0
+)
+FetchContent_MakeAvailable(charon)
+
+# Link only the protocol layers your firmware uses:
+target_link_libraries(my_firmware PRIVATE
+    charon::core charon::pal charon::netif charon::eth charon::arp
+    charon::ipv4 charon::icmp charon::udp charon::tcp
+    # Optional: charon::dhcp charon::dns charon::sntp charon::http
+    #           charon::mqtt charon::mdns charon::igmp charon::ipv6
+)
+```
+
+Or download a prebuilt release tarball (`linux-x86_64`, `arm-cortex-m4`, or `linux-aarch64`) from [GitHub Releases](https://github.com/Mrunmoy/charon/releases) and verify `sha256sum -c SHA256SUMS.txt`.
+
+### 2. Minimal C++20 Wiring & Poll Loop
+
+Implement three small PAL interfaces for your board (`charon::pal::frame_driver`, `charon::pal::monotonic_clock`, and `charon::pal::entropy_source`), then wire the layers on a single network task/loop:
+
+```cpp
+#include "charon/arp/arp_layer.hpp"
+#include "charon/core/event_bus.hpp"
+#include "charon/core/packet_buffer.hpp"
+#include "charon/eth/ethernet_layer.hpp"
+#include "charon/icmp/icmp_layer.hpp"
+#include "charon/ipv4/ipv4_layer.hpp"
+#include "charon/ipv4/reassembly.hpp"
+#include "charon/netif/network_interface.hpp"
+#include "charon/tcp/tcp_layer.hpp"
+#include "charon/udp/udp_layer.hpp"
+
+// Caller-owned static storage (0 B heap, 0 B hidden globals):
+constexpr size_t k_buf_size = charon::ipv4::fragment_reassembler::k_max_datagram_size + 64U;
+charon::core::packet_pool<k_buf_size, 64U, 64U> pool;
+charon::core::event_bus<8U, 32U> bus;
+charon::netif::network_interface nif(0U, {my_driver, pool, bus});
+
+charon::eth::ethernet_layer eth;
+charon::arp::arp_layer arp({eth, bus, my_clock});
+charon::ipv4::ipv4_layer ipv4({eth, arp});
+charon::ipv4::fragment_reassembler reassembler(my_clock);
+charon::icmp::icmp_layer icmp(ipv4);
+charon::udp::udp_layer udp(ipv4);
+charon::tcp::tcp_layer tcp({ipv4, my_clock, &my_entropy});
+
+// Setup (propagate/handle all [[nodiscard]] error returns):
+ipv4.set_reassembler(&reassembler);
+const bool ok =
+    eth.register_handler(charon::eth::ethertype::arp, arp) == charon::core::error::ok &&
+    eth.register_handler(charon::eth::ethertype::ipv4, ipv4) == charon::core::error::ok &&
+    ipv4.register_handler(charon::ipv4::protocol::icmp, icmp) == charon::core::error::ok &&
+    ipv4.register_handler(charon::ipv4::protocol::udp, udp) == charon::core::error::ok &&
+    ipv4.register_handler(charon::ipv4::protocol::tcp, tcp) == charon::core::error::ok &&
+    nif.set_ipv4_config({
+        charon::netif::ipv4_address::from_octets(192, 168, 1, 50),
+        charon::netif::ipv4_address::from_octets(255, 255, 255, 0),
+        charon::netif::ipv4_address::from_octets(192, 168, 1, 1),
+    }) == charon::core::error::ok;
+
+// Single-threaded event loop (called on RX IRQ wakeup or 5-10 ms tick):
+while (ok && running) {
+    while (auto rx = nif.poll_rx()) {
+        if (eth.on_rx(nif, std::move(rx.value())) != charon::core::error::ok) { ++rx_errs; }
+    }
+    reassembler.expire_timeouts();
+    if (arp.service(nif) != charon::core::error::ok) { ++arp_errs; }
+    if (tcp.service(nif) != charon::core::error::ok) { ++tcp_errs; }
+    bus.dispatch();
+}
+```
+
+See [`netlab/device/charon_device.cpp`](netlab/device/charon_device.cpp) for a complete, production-style dual-stack reference integrating DHCP, DNS, SNTP, HTTP, MQTT, mDNS, IGMP, IPv6, and TLS.
+
+## Testing & Validation
+
+Charon is continuously validated across five independent tiers (all runnable locally via `./tools/build.sh` and `netlab/run.py`):
+
+| Tier | Scope & Harness | Key Verified Results |
+| :--- | :--- | :--- |
+| **1. Unit, RFC Conformance & Fuzz** | 158 GoogleTest suites + 10,000-input wire-parser fuzzing under Debug and **ASan + UBSan** (`./tools/build.sh debug`, `./tools/build.sh sanitizers`) | **158/158 PASS**, 0 sanitizer findings, 0 dynamic-allocation / exception / RTTI symbols (`tools/check_no_alloc.py`) |
+| **2. NetLab Linux Kernel Interop & Faults** | Live `charon_device` over Linux TAP/bridge (`M1`, `M2`, `M3` in `netlab/run.py`) against Linux kernel TCP/IP, `dnsmasq`, `mosquitto`, `nginx`, `chrony`, `avahi`, `radvd`, and `tc/netem` (loss, reorder, duplicate, 1.2s blackholes, link flaps, small-window stalls) | **M1 7/7**, **M2 10/10**, **M3 9/9 PASS**; dual TLS backends (Mbed TLS 3.6 & wolfSSL 5.7) verified |
+| **3. Scale & Fair `lwIP 2.2.0` Comparison** | `M5` multi-device scale (up to 200 concurrent devices) and `M6` head-to-head comparison + bidirectional direct `charon` ↔ `lwIP 2.2.0` interop (`netlab/run.py --suite compare`) | **200 concurrent devices** up in `0.15s` (`~3.7–4.3 MiB` RSS/dev, 0 leaks); `tc/netem` loss/reorder TCP `3.07–4.06 Mbps` (matching/beating `lwIP 2.2.0` `3.24–3.33 Mbps`) |
+| **4. 24-Hour 50-Device Continuous Soak** | `M7` soak (`netlab/run.py --suite soak --devices 50 --duration 24h`) with independent watchdog and **27,745** injected `tc/netem` fault windows | **2.02 TB** TCP (`423.47M` conns) + **1.69B** UDP datagrams verified, **0 corruptions**, **0 clean-window errors**, **0 RSS drift**, **0 pool/TCB leaks**, TCP p50 `0.544 ms` / p99 `1.332 ms` |
+| **5. Real ARM Hardware Validation** | Native ARM64 (Raspberry Pi 3B+, Cortex-A53) & 32-bit ARMv7 (Raspberry Pi 2B, Cortex-A7) NetLab suites + direct Pi 3B+ ↔ Pi 2B physical-Ethernet 64 KiB TCP interop; ARM Cortex-M4F (`-Os`) cross-build | **0 mismatches**, **0 leaks** across physical Ethernet (`88 ms` 64 KiB round-trip); ARM Cortex-M4F `66.8 KiB` Flash / **`0 B`** library static RAM |
 
 ## Embedded Integration Checklist
 

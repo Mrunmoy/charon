@@ -1,0 +1,174 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Mrunmoy <mrunmoy@gmail.com>
+
+name: Release
+
+on:
+  workflow_run:
+    workflows: [ "CI" ]
+    types: [ completed ]
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag (e.g. v0.1.0). Leave empty to auto-bump patch version."
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark release as prerelease"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  check-trigger:
+    name: Verify Release Trigger
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      should_release: ${{ steps.check.outputs.should_release }}
+      release_sha: ${{ steps.check.outputs.release_sha }}
+    steps:
+      - name: Check whether CI succeeded on a merged PR or manual dispatch
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          WORKFLOW_EVENT: ${{ github.event.workflow_run.event }}
+          WORKFLOW_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            echo "should_release=true" >> "${GITHUB_OUTPUT}"
+            echo "release_sha=${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
+            echo "Triggered manually via workflow_dispatch at ${GITHUB_SHA}."
+            exit 0
+          fi
+          if [[ "${WORKFLOW_CONCLUSION}" != "success" || "${WORKFLOW_EVENT}" != "push" ]]; then
+            echo "should_release=false" >> "${GITHUB_OUTPUT}"
+            echo "Skipping release (CI conclusion=${WORKFLOW_CONCLUSION}, event=${WORKFLOW_EVENT})."
+            exit 0
+          fi
+          MERGED_PRS="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${WORKFLOW_SHA}/pulls" \
+            --jq '[.[] | select(.merged_at != null)] | length')"
+          echo "Associated merged PR count for ${WORKFLOW_SHA}: ${MERGED_PRS}"
+          if [[ "${MERGED_PRS}" -ge 1 ]]; then
+            echo "should_release=true" >> "${GITHUB_OUTPUT}"
+            echo "release_sha=${WORKFLOW_SHA}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "should_release=false" >> "${GITHUB_OUTPUT}"
+            echo "Skipping automatic release for non-PR direct push to main."
+          fi
+
+  release:
+    name: Build Artifacts & Publish Release
+    needs: check-trigger
+    if: needs.check-trigger.outputs.should_release == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout exact release commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check-trigger.outputs.release_sha }}
+          fetch-depth: 0
+
+      - name: Install Nix (for pinned ARM Cortex-M4F toolchain matching CI)
+        uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Install host and aarch64 build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build g++-aarch64-linux-gnu
+
+      - name: Determine release version
+        id: version
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${INPUT_VERSION}" ]]; then
+            TAG="${INPUT_VERSION}"
+            [[ "${TAG}" == v* ]] || TAG="v${TAG}"
+            if ! [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+              echo "Invalid version tag: ${TAG} (expected SemVer like v0.1.0)" >&2
+              exit 1
+            fi
+          else
+            TAG="$(./tools/release.sh next-version)"
+          fi
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "Tag ${TAG} already exists!" >&2
+            exit 1
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved release tag: ${TAG}"
+
+      - name: Build and package release artifacts
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ./tools/release.sh package "${TAG}" --require-aarch64
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: charon-release-${{ steps.version.outputs.tag }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+          RELEASE_SHA: ${{ needs.check-trigger.outputs.release_sha }}
+          PRERELEASE: ${{ github.event.inputs.prerelease == 'true' && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="$(mktemp)"
+          {
+            echo "## Release Artifacts"
+            echo ""
+            echo "- \`charon-${TAG}-linux-x86_64.tar.gz\` — Linux x86_64 static libraries (\`MinSizeRel\`, verified zero-alloc), public headers, and \`charon_device\`"
+            echo "- \`charon-${TAG}-arm-cortex-m4.tar.gz\` — ARM Cortex-M4F static libraries (\`-Os\`, verified zero-alloc) and public headers"
+            echo "- \`charon-${TAG}-linux-aarch64.tar.gz\` — Linux aarch64 (Raspberry Pi) static libraries, public headers, and \`charon_device\`"
+            echo "- \`SHA256SUMS.txt\` — SHA-256 checksums for all archives"
+            echo ""
+            echo "## Static Footprint (ARM Cortex-M4F, \`-Os\`)"
+            echo ""
+            sed -n '/^| Archive/,$p' build/release-pkg/footprint-arm-cortex-m4.md
+            echo ""
+            if GENERATED="$(gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+              -f tag_name="${TAG}" \
+              -f target_commitish="${RELEASE_SHA}" \
+              --jq '.body')"; then
+              printf '%s\n' "${GENERATED}"
+            else
+              echo "::warning::Failed to generate GitHub release notes via API for ${TAG} at ${RELEASE_SHA}." >&2
+              echo "See commit history at \`${RELEASE_SHA}\` for changes."
+            fi
+          } > "${NOTES_FILE}"
+
+          EXTRA_ARGS=()
+          if [[ "${PRERELEASE}" == "true" ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+
+          gh release create "${TAG}" dist/* \
+            --target "${RELEASE_SHA}" \
+            --title "Charon ${TAG}" \
+            --notes-file "${NOTES_FILE}" \
+            "${EXTRA_ARGS[@]}"
