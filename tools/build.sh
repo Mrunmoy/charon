@@ -19,7 +19,7 @@ Commands:
   sanitizers      Configure, build, and test host-sanitizers preset (ASan + UBSan)
   release         Build MinSizeRel (-DCHARON_BUILD_TESTS=OFF), verify no-alloc, report footprint
   arm             Cross-compile ARM Cortex-M4F (-Os), verify no-alloc, report footprint
-  arm64           Cross-compile Linux aarch64 (Raspberry Pi) charon_device (requires aarch64-linux-gnu-g++)
+  arm64           Cross-compile Linux aarch64 (Raspberry Pi) via rpi-arm64-release preset
   netlab          Run NetLab M1, M2, and M5 (20-device scale) suites against host-debug charon_device
   format          Verify clang-format and static hygiene (no relative includes)
   format-fix      Format all project C++ sources in place with clang-format
@@ -51,12 +51,8 @@ cmd_format() {
     echo "=== [build] Checking clang-format and static hygiene ==="
     if command -v clang-format >/dev/null 2>&1; then
         collect_cpp_files | xargs clang-format --dry-run --Werror
-    elif command -v nix >/dev/null 2>&1; then
-        nix develop --command bash -euo pipefail -c '
-            DIRS="src"
-            for d in examples fuzz benchmarks netlab tests; do [ -d "$d" ] && DIRS="$DIRS $d"; done
-            find $DIRS -type f \( -name "*.hpp" -o -name "*.cpp" \) -exec clang-format --dry-run --Werror {} +
-        '
+    elif [[ "${CHARON_IN_NIX:-0}" != "1" ]] && command -v nix >/dev/null 2>&1; then
+        exec env CHARON_IN_NIX=1 nix develop --command "$0" format
     else
         echo "Error: clang-format not found and nix is unavailable." >&2
         exit 1
@@ -65,7 +61,10 @@ cmd_format() {
     for d in examples fuzz benchmarks netlab tests; do
         [[ -d "$d" ]] && dirs+=("${d}/")
     done
-    ! grep -rn '#include.*\.\.' "${dirs[@]}"
+    if grep -rn '#include.*\.\.' "${dirs[@]}"; then
+        echo "Error: relative #include detected." >&2
+        exit 1
+    fi
     echo "[build] Static hygiene passed."
 }
 
@@ -73,12 +72,8 @@ cmd_format_fix() {
     echo "=== [build] Formatting C++ sources in place ==="
     if command -v clang-format >/dev/null 2>&1; then
         collect_cpp_files | xargs clang-format -i
-    elif command -v nix >/dev/null 2>&1; then
-        nix develop --command bash -euo pipefail -c '
-            DIRS="src"
-            for d in examples fuzz benchmarks netlab tests; do [ -d "$d" ] && DIRS="$DIRS $d"; done
-            find $DIRS -type f \( -name "*.hpp" -o -name "*.cpp" \) -exec clang-format -i {} +
-        '
+    elif [[ "${CHARON_IN_NIX:-0}" != "1" ]] && command -v nix >/dev/null 2>&1; then
+        exec env CHARON_IN_NIX=1 nix develop --command "$0" format-fix
     else
         echo "Error: clang-format not found and nix is unavailable." >&2
         exit 1
@@ -113,21 +108,13 @@ cmd_arm() {
 }
 
 cmd_arm64() {
-    echo "=== [build] Linux aarch64 (Raspberry Pi) charon_device ==="
+    echo "=== [build] Linux aarch64 (Raspberry Pi) ==="
     if ! command -v aarch64-linux-gnu-g++ >/dev/null 2>&1; then
         echo "Error: aarch64-linux-gnu-g++ not found (install g++-aarch64-linux-gnu)." >&2
         exit 1
     fi
-    cmake -S . -B build/rpi-arm64 -G Ninja \
-        -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/aarch64-linux-gnu.cmake \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DCHARON_BUILD_TESTS=OFF \
-        -DCHARON_BUILD_EXAMPLES=OFF \
-        -DCHARON_BUILD_BENCHMARKS=OFF \
-        -DCHARON_BUILD_NETLAB=ON \
-        -DCHARON_ENABLE_LINUX_ADAPTER=ON \
-        -DCHARON_IPV4_REASSEMBLY_MAX_SIZE=4096U
-    cmake --build build/rpi-arm64 --target charon_device -j
+    cmake --preset rpi-arm64-release
+    cmake --build --preset rpi-arm64-release -j
 }
 
 cmd_netlab() {

@@ -52,6 +52,22 @@
                 "CHARON_ENABLE_MBEDTLS": "ON",
                 "CHARON_ENABLE_WOLFSSL": "ON"
             }
+        },
+        {
+            "name": "rpi-arm64-release",
+            "displayName": "Linux aarch64 Release (Raspberry Pi)",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build/rpi-arm64",
+            "toolchainFile": "${sourceDir}/cmake/toolchains/aarch64-linux-gnu.cmake",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release",
+                "CHARON_BUILD_TESTS": "OFF",
+                "CHARON_BUILD_EXAMPLES": "OFF",
+                "CHARON_BUILD_BENCHMARKS": "OFF",
+                "CHARON_BUILD_NETLAB": "ON",
+                "CHARON_ENABLE_LINUX_ADAPTER": "ON",
+                "CHARON_IPV4_REASSEMBLY_MAX_SIZE": "4096U"
+            }
         }
     ],
     "buildPresets": [
@@ -70,6 +86,10 @@
         {
             "name": "netlab-release",
             "configurePreset": "netlab-release"
+        },
+        {
+            "name": "rpi-arm64-release",
+            "configurePreset": "rpi-arm64-release"
         }
     ],
     "testPresets": [

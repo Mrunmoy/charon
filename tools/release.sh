@@ -20,12 +20,12 @@ Commands:
   trigger [VERSION] [--prerelease] [--no-watch]
       Trigger the GitHub Actions Release workflow on main (auto-bumps patch if VERSION omitted).
 
-  package [VERSION]
-      Build and package all release tarballs + SHA256SUMS.txt locally into dist/
-      (Linux x86_64, ARM Cortex-M4F, and Linux aarch64 if aarch64-linux-gnu-g++ is installed).
+  package [VERSION] [--require-aarch64]
+      Build and package all release tarballs + SHA256SUMS.txt into dist/
+      (Linux x86_64, ARM Cortex-M4F, and Linux aarch64).
 
   next-version
-      Print the next auto-bumped SemVer tag based on existing git tags.
+      Print the next auto-bumped stable SemVer tag based on existing git tags.
 
   list
       List published GitHub Releases.
@@ -43,14 +43,15 @@ EOF
 
 resolve_next_version() {
     local latest
-    latest="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)"
+    # Filter to stable vX.Y.Z tags only so prereleases (e.g. v0.2.0-rc.1) never cause a skip.
+    latest="$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
     if [[ -z "${latest}" ]]; then
         echo "v0.1.0"
         return
     fi
     local base="${latest#v}"
     local major minor patch
-    IFS='.' read -r major minor patch <<< "${base%%[-+]*}"
+    IFS='.' read -r major minor patch <<< "${base}"
     echo "v${major}.${minor}.$((patch + 1))"
 }
 
@@ -105,6 +106,9 @@ cmd_trigger() {
         shift
     done
 
+    local dispatch_ts
+    dispatch_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
     local gh_args=(workflow run release.yml --ref main -f "prerelease=${prerelease}")
     if [[ -n "${version}" ]]; then
         gh_args+=(-f "version=${version}")
@@ -116,9 +120,20 @@ cmd_trigger() {
     gh "${gh_args[@]}"
 
     if [[ "${watch}" == "true" ]]; then
-        sleep 4
-        local run_id
-        run_id="$(gh run list --workflow release.yml --event workflow_dispatch --limit 1 --json databaseId -q '.[0].databaseId')"
+        local run_id=""
+        for _ in $(seq 1 15); do
+            sleep 2
+            run_id="$(gh run list --workflow release.yml --event workflow_dispatch --limit 5 \
+                --json databaseId,createdAt \
+                -q "[.[] | select(.createdAt >= \"${dispatch_ts}\")][0].databaseId // empty")"
+            if [[ -n "${run_id}" ]]; then
+                break
+            fi
+        done
+        if [[ -z "${run_id}" ]]; then
+            echo "Error: timed out waiting for dispatched release.yml workflow run to appear." >&2
+            exit 1
+        fi
         echo "[release] Watching workflow run ${run_id}..."
         gh run watch "${run_id}" --exit-status
         echo "[release] Latest releases:"
@@ -128,13 +143,32 @@ cmd_trigger() {
 
 cmd_package() {
     local tag=""
-    if [[ $# -ge 1 ]]; then
-        tag="$(normalize_tag "$1")"
-    else
+    local require_aarch64="false"
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --require-aarch64) require_aarch64="true" ;;
+            -h|--help)         usage; exit 0 ;;
+            -*)
+                echo "Unknown option: $1" >&2
+                exit 1
+                ;;
+            *)
+                if [[ -n "${tag}" ]]; then
+                    echo "Unexpected extra argument: $1" >&2
+                    exit 1
+                fi
+                tag="$(normalize_tag "$1")"
+                ;;
+        esac
+        shift
+    done
+
+    if [[ -z "${tag}" ]]; then
         tag="$(resolve_next_version)"
     fi
 
-    echo "=== [release] Packaging local release artifacts for ${tag} ==="
+    echo "=== [release] Packaging release artifacts for ${tag} ==="
     rm -rf dist build/release-pkg
     mkdir -p dist build/release-pkg
 
@@ -147,11 +181,16 @@ cmd_package() {
         -DCHARON_ENABLE_LINUX_ADAPTER=ON
     cmake --build build/release-pkg/x86_64 -j
     cmake --build build/release-pkg/x86_64 --target charon_verify_no_alloc
-    cmake --build build/release-pkg/x86_64 --target charon_report_footprint | tee build/release-pkg/footprint-x86_64.md
+    mapfile -t x86_archives < <(find build/release-pkg/x86_64/src -name 'libcharon_*.a' | sort)
+    python3 tools/report_footprint.py --arch x86_64 "${x86_archives[@]}" \
+        > build/release-pkg/footprint-x86_64.md
 
     # 2. ARM Cortex-M4F (-Os, no-alloc verified)
     run_in_arm_env '
-        bash tools/ci/arm_build.sh build/release-pkg/arm-m4 | tee build/release-pkg/footprint-arm-cortex-m4.md
+        bash tools/ci/arm_build.sh build/release-pkg/arm-m4
+        mapfile -t arm_archives < <(find build/release-pkg/arm-m4/src -name "libcharon_*.a" | sort)
+        python3 tools/report_footprint.py --size arm-none-eabi-size --arch arm "${arm_archives[@]}" \
+            > build/release-pkg/footprint-arm-cortex-m4.md
     '
 
     stage_headers() {
@@ -179,18 +218,10 @@ cmd_package() {
     tar -C dist -czf "dist/${pkg_m4}.tar.gz" "${pkg_m4}"
     rm -rf "dist/${pkg_m4}"
 
-    # 3. Optional Linux aarch64 (Raspberry Pi) bundle when cross-compiler is installed
+    # 3. Linux aarch64 (Raspberry Pi) bundle — mandatory in CI (--require-aarch64)
     if command -v aarch64-linux-gnu-g++ >/dev/null 2>&1; then
-        cmake -S . -B build/release-pkg/aarch64 -G Ninja \
-            -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/aarch64-linux-gnu.cmake \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCHARON_BUILD_TESTS=OFF \
-            -DCHARON_BUILD_EXAMPLES=OFF \
-            -DCHARON_BUILD_BENCHMARKS=OFF \
-            -DCHARON_BUILD_NETLAB=ON \
-            -DCHARON_ENABLE_LINUX_ADAPTER=ON \
-            -DCHARON_IPV4_REASSEMBLY_MAX_SIZE=4096U
-        cmake --build build/release-pkg/aarch64 --target charon_device -j
+        cmake --preset rpi-arm64-release -B build/release-pkg/aarch64
+        cmake --build build/release-pkg/aarch64 -j
         local pkg_a64="charon-${tag}-linux-aarch64"
         mkdir -p "dist/${pkg_a64}/lib" "dist/${pkg_a64}/bin"
         find build/release-pkg/aarch64/src -name 'libcharon_*.a' -exec cp {} "dist/${pkg_a64}/lib/" \;
@@ -199,6 +230,9 @@ cmd_package() {
         cp LICENSE README.md "dist/${pkg_a64}/"
         tar -C dist -czf "dist/${pkg_a64}.tar.gz" "${pkg_a64}"
         rm -rf "dist/${pkg_a64}"
+    elif [[ "${require_aarch64}" == "true" ]]; then
+        echo "Error: aarch64-linux-gnu-g++ is required when --require-aarch64 is set." >&2
+        exit 1
     else
         echo "[release] Note: aarch64-linux-gnu-g++ not found locally; skipping linux-aarch64 tarball."
     fi
