@@ -8,6 +8,7 @@
 #include "charon/icmp/icmp_layer.hpp"
 #include "charon/icmp/packet.hpp"
 #include "charon/ipv4/ipv4_layer.hpp"
+#include "charon/ipv4/reassembly.hpp"
 #include "charon/netif/address.hpp"
 #include "charon/netif/network_interface.hpp"
 #include "charon/pal/mock_platform.hpp"
@@ -18,6 +19,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <utility>
 
@@ -568,4 +570,152 @@ TEST(icmp_layer, echo_reply_sets_df_within_mtu_and_fragments_above_mtu)
         }
         EXPECT_EQ(frag_count, 2U);
     }
+}
+
+TEST(icmp_layer, oversized_3000b_fragmented_icmp_echo_round_trip)
+{
+    static_assert(charon::ipv4::fragment_reassembler::k_max_datagram_size >= 3008U,
+                  "Default CHARON_IPV4_REASSEMBLY_MAX_SIZE must support 3000 B ICMP echo");
+
+    constexpr size_t k_pool_buf = charon::ipv4::fragment_reassembler::k_max_datagram_size + 64U;
+    charon::pal::mock::mock_clock clk{1000U};
+    charon::core::event_bus<8U, 16U> bus_a;
+    charon::core::event_bus<8U, 16U> bus_b;
+    charon::core::packet_pool<k_pool_buf, 16U, 64U> pool_a;
+    charon::core::packet_pool<k_pool_buf, 16U, 64U> pool_b;
+    charon::pal::mock::mock_frame_driver<16U> drv_a(
+        std::array<uint8_t, 6>{0x02U, 0x00U, 0x00U, 0x00U, 0x00U, 0xA1U});
+    charon::pal::mock::mock_frame_driver<16U> drv_b(
+        std::array<uint8_t, 6>{0x02U, 0x00U, 0x00U, 0x00U, 0x00U, 0xB2U});
+
+    charon::netif::network_interface nif_a(0U, {drv_a, pool_a, bus_a});
+    charon::netif::network_interface nif_b(1U, {drv_b, pool_b, bus_b});
+
+    const charon::netif::ipv4_address ip_a =
+        charon::netif::ipv4_address::from_octets(10U, 10U, 0U, 1U);
+    const charon::netif::ipv4_address ip_b =
+        charon::netif::ipv4_address::from_octets(10U, 10U, 0U, 2U);
+    const charon::netif::ipv4_address mask =
+        charon::netif::ipv4_address::from_octets(255U, 255U, 255U, 0U);
+    ASSERT_EQ(nif_a.set_ipv4_config({ip_a, mask, charon::netif::ipv4_address::any()}),
+              charon::core::error::ok);
+    ASSERT_EQ(nif_b.set_ipv4_config({ip_b, mask, charon::netif::ipv4_address::any()}),
+              charon::core::error::ok);
+
+    charon::eth::ethernet_layer eth_a;
+    charon::eth::ethernet_layer eth_b;
+    charon::arp::arp_layer arp_a({eth_a, bus_a, clk});
+    charon::arp::arp_layer arp_b({eth_b, bus_b, clk});
+    charon::ipv4::ipv4_layer ipv4_a({eth_a, arp_a});
+    charon::ipv4::ipv4_layer ipv4_b({eth_b, arp_b});
+    charon::ipv4::fragment_reassembler reasm_a(clk);
+    charon::ipv4::fragment_reassembler reasm_b(clk);
+    ipv4_a.set_reassembler(&reasm_a);
+    ipv4_b.set_reassembler(&reasm_b);
+
+    struct full_echo_recorder final : charon::icmp::echo_reply_observer
+    {
+        size_t count{0U};
+        uint16_t last_id{0U};
+        uint16_t last_seq{0U};
+        size_t last_len{0U};
+        std::array<uint8_t, 3000U> last_payload{};
+
+        void on_echo_reply(const charon::icmp::echo_reply_info& reply) noexcept override
+        {
+            ++count;
+            last_id = reply.id;
+            last_seq = reply.seq;
+            last_len = reply.payload.size();
+            const size_t n = std::min(reply.payload.size(), last_payload.size());
+            std::copy_n(reply.payload.begin(), n, last_payload.begin());
+        }
+    };
+
+    charon::icmp::icmp_layer icmp_a(ipv4_a);
+    charon::icmp::icmp_layer icmp_b(ipv4_b);
+    full_echo_recorder rec_a;
+    icmp_a.set_echo_reply_observer(&rec_a);
+
+    ASSERT_EQ(eth_a.register_handler(charon::eth::ethertype::arp, arp_a), charon::core::error::ok);
+    ASSERT_EQ(eth_a.register_handler(charon::eth::ethertype::ipv4, ipv4_a),
+              charon::core::error::ok);
+    ASSERT_EQ(ipv4_a.register_handler(charon::ipv4::protocol::icmp, icmp_a),
+              charon::core::error::ok);
+    ASSERT_EQ(eth_b.register_handler(charon::eth::ethertype::arp, arp_b), charon::core::error::ok);
+    ASSERT_EQ(eth_b.register_handler(charon::eth::ethertype::ipv4, ipv4_b),
+              charon::core::error::ok);
+    ASSERT_EQ(ipv4_b.register_handler(charon::ipv4::protocol::icmp, icmp_b),
+              charon::core::error::ok);
+
+    auto pump = [&]()
+    {
+        for (size_t round = 0U; round < 8U; ++round)
+        {
+            bool moved = false;
+            charon::pal::mock::captured_frame f{};
+            while (drv_a.pop_tx(f))
+            {
+                moved = true;
+                ASSERT_EQ(drv_b.inject_rx(f.span()), charon::core::error::ok);
+                charon::core::result<charon::core::packet_lease> rx = nif_b.poll_rx();
+                ASSERT_TRUE(rx.has_value());
+                ASSERT_EQ(eth_b.on_rx(nif_b, std::move(rx.value())), charon::core::error::ok);
+            }
+            while (drv_b.pop_tx(f))
+            {
+                moved = true;
+                ASSERT_EQ(drv_a.inject_rx(f.span()), charon::core::error::ok);
+                charon::core::result<charon::core::packet_lease> rx = nif_a.poll_rx();
+                ASSERT_TRUE(rx.has_value());
+                ASSERT_EQ(eth_a.on_rx(nif_a, std::move(rx.value())), charon::core::error::ok);
+            }
+            EXPECT_EQ(reasm_a.expire_timeouts(), 0U);
+            EXPECT_EQ(reasm_b.expire_timeouts(), 0U);
+            if (!moved)
+            {
+                break;
+            }
+        }
+    };
+
+    // Prime ARP in both directions via a small ping first.
+    const std::array<uint8_t, 8U> warm{1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U};
+    ASSERT_EQ(icmp_a.send_echo_request(nif_a, {ip_b, 0x1234U, 1U}, warm), charon::core::error::ok);
+    ASSERT_NO_FATAL_FAILURE(pump());
+    ASSERT_EQ(rec_a.count, 1U);
+
+    // Send a 3000-byte ICMP echo payload (3008 B ICMP -> 3 IPv4 fragments each way).
+    std::array<uint8_t, 3000U> payload{};
+    for (size_t i = 0U; i < payload.size(); ++i)
+    {
+        payload[i] = static_cast<uint8_t>((i * 37U + 11U) & 0xFFU);
+    }
+    charon::core::result<charon::core::packet_lease> req = pool_a.acquire(64U);
+    ASSERT_TRUE(req.has_value());
+    ASSERT_TRUE(req.value()->append(charon::icmp::k_header_size + payload.size()).has_value());
+    std::memcpy(req.value()->data().data() + charon::icmp::k_header_size, payload.data(),
+                payload.size());
+    const charon::icmp::header eq_hdr{
+        static_cast<uint8_t>(charon::icmp::message_type::echo_request), 0U, 0U, 0x1234U, 2U};
+    ASSERT_EQ(charon::icmp::write_message_header(eq_hdr, req.value()->data()),
+              charon::core::error::ok);
+
+    charon::ipv4::tx_params params{};
+    params.dst = ip_b;
+    params.proto = charon::ipv4::protocol::icmp;
+    params.dont_fragment = false;
+    ASSERT_EQ(ipv4_a.transmit(nif_a, params, std::move(req.value())), charon::core::error::ok);
+    ASSERT_NO_FATAL_FAILURE(pump());
+
+    EXPECT_EQ(ipv4_b.stats().rx_reassembled, 1U);
+    EXPECT_EQ(ipv4_a.stats().rx_reassembled, 1U);
+    EXPECT_EQ(icmp_b.stats().tx_echo_replies, 2U);
+    EXPECT_EQ(rec_a.count, 2U);
+    EXPECT_EQ(rec_a.last_id, 0x1234U);
+    EXPECT_EQ(rec_a.last_seq, 2U);
+    EXPECT_EQ(rec_a.last_len, payload.size());
+    EXPECT_EQ(rec_a.last_payload, payload);
+    EXPECT_EQ(pool_a.available(), pool_a.capacity());
+    EXPECT_EQ(pool_b.available(), pool_b.capacity());
 }

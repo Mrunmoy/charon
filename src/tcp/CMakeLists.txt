@@ -19,6 +19,8 @@ charon_add_module(charon_tcp
         charon::eth
 )
 
+set(CHARON_TCP_MAX_CONNECTIONS "8U" CACHE STRING
+    "Fixed compile-time capacity of concurrent TCP control blocks (2..64, default 8U)")
 set(CHARON_TCP_TX_BUFFER_SIZE "8192U" CACHE STRING
     "Per-connection static TCP TX ring buffer size in bytes (default 8192U; +32 KiB per tcp_layer vs 4096U across 8 TCBs)")
 set(CHARON_TCP_RX_WINDOW_SIZE "8192U" CACHE STRING
@@ -28,6 +30,7 @@ set(CHARON_TCP_OOO_SLOTS "4U" CACHE STRING
 
 target_compile_definitions(charon_tcp
     PUBLIC
+        CHARON_TCP_MAX_CONNECTIONS=${CHARON_TCP_MAX_CONNECTIONS}
         CHARON_TCP_TX_BUFFER_SIZE=${CHARON_TCP_TX_BUFFER_SIZE}
         CHARON_TCP_RX_WINDOW_SIZE=${CHARON_TCP_RX_WINDOW_SIZE}
         CHARON_TCP_OOO_SLOTS=${CHARON_TCP_OOO_SLOTS}

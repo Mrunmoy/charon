@@ -8,7 +8,7 @@
 |---|---|---|
 | Checksum | RFC 1071 | Implemented & Tested (`src/core/checksum.cpp`, `src/core/tests/test_core.cpp`) |
 | Ethernet / ARP / ACD | RFC 894, 826, 5227 | Implemented & Tested (`src/eth/`, `src/arp/`, `src/acd/`) |
-| IPv4 / ICMPv4 | RFC 791, 792, 919, 922, 6633, 6864, 6918 | Implemented & Tested (`src/ipv4/`, `src/icmp/`) — reassembly deferred |
+| IPv4 / ICMPv4 | RFC 791, 792, 815, 919, 922, 6633, 6864, 6918 | Implemented & Tested (`src/ipv4/`, `src/icmp/`) including RFC 815 fragment reassembly |
 | UDP | RFC 768, 1122 §4.1, 6056, 8085 | Implemented & Tested (`src/udp/`) |
 | DHCPv4 | RFC 2131, 2132 | Implemented & Tested (`src/dhcp/`) |
 | DNS | RFC 1034, 1035, 2181, 2308, 4343, 5452, 6891 | Implemented & Tested (`src/dns/`) |

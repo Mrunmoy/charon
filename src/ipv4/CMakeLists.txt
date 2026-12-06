@@ -14,12 +14,12 @@ charon_add_module(charon_ipv4
         charon::pal
 )
 
-if(CHARON_BUILD_NETLAB AND CHARON_ENABLE_LINUX_ADAPTER AND NOT CMAKE_CROSSCOMPILING)
-    set(CHARON_IPV4_REASSEMBLY_MAX_SIZE 4096U CACHE STRING
-        "Maximum IPv4 reassembly payload size in bytes")
+if(NOT CMAKE_CROSSCOMPILING)
+    set(CHARON_IPV4_REASSEMBLY_MAX_SIZE "4096U" CACHE STRING
+        "Maximum IPv4 reassembled L4 payload size in bytes (host default 4096U; cross-compile default 1500U)")
 else()
-    set(CHARON_IPV4_REASSEMBLY_MAX_SIZE 1500U CACHE STRING
-        "Maximum IPv4 reassembly payload size in bytes")
+    set(CHARON_IPV4_REASSEMBLY_MAX_SIZE "1500U" CACHE STRING
+        "Maximum IPv4 reassembled L4 payload size in bytes (cross-compile default 1500U; set 4096U to support ping -s 3000)")
 endif()
 target_compile_definitions(charon_ipv4
     PUBLIC

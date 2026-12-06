@@ -12,10 +12,17 @@ namespace charon::pal
 {
 
 /// @brief Monotonic time source injected into the networking stack.
+/// @note Implementations MUST track real monotonic wall time (e.g. hardware timer / microsecond
+///       counter with fractional sub-millisecond remainder accumulation). When polled faster than
+///       1 ms, @ref now_ms MUST return the unchanged millisecond count until a real millisecond
+///       elapses — NEVER synthesize a fallback increment (e.g. `+10 ms` on zero-delta polls), as
+///       accelerating stack time silently expires ARP neighbor entries
+///       (@ref charon::arp::arp_stats::cache_expirations), IPv4 reassembly slots
+///       (@ref charon::ipv4::reassembly_stats::reassembly_timeouts), and TCP RTO/TIME-WAIT timers.
 class monotonic_clock
 {
 public:
-    /// @brief Return the current monotonic timestamp in milliseconds.
+    /// @brief Return the current monotonic timestamp in real wall-clock milliseconds.
     [[nodiscard]] virtual core::timestamp_ms now_ms() const noexcept = 0;
 
 protected:
