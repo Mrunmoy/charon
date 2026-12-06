@@ -1,0 +1,229 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Mrunmoy <mrunmoy@gmail.com>
+
+name: Release
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag (e.g. v0.1.0). Leave empty to auto-bump patch version."
+        required: false
+        default: ""
+      prerelease:
+        description: "Mark release as prerelease"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  check-trigger:
+    name: Verify Release Trigger
+    runs-on: ubuntu-24.04
+    outputs:
+      should_release: ${{ steps.check.outputs.should_release }}
+    steps:
+      - name: Check whether push came from a merged PR or manual dispatch
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            echo "should_release=true" >> "${GITHUB_OUTPUT}"
+            echo "Triggered manually via workflow_dispatch."
+            exit 0
+          fi
+          MERGED_PRS="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" \
+            --jq '[.[] | select(.merged_at != null)] | length')"
+          echo "Associated merged PR count for ${GITHUB_SHA}: ${MERGED_PRS}"
+          if [[ "${MERGED_PRS}" -ge 1 ]]; then
+            echo "should_release=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "should_release=false" >> "${GITHUB_OUTPUT}"
+            echo "Skipping automatic release for non-PR direct push to main."
+          fi
+
+  release:
+    name: Build Artifacts & Publish Release
+    needs: check-trigger
+    if: needs.check-trigger.outputs.should_release == 'true'
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout merged main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Install build toolchains
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build gcc-arm-none-eabi libnewlib-arm-none-eabi g++-aarch64-linux-gnu
+
+      - name: Determine release version
+        id: version
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${INPUT_VERSION}" ]]; then
+            TAG="${INPUT_VERSION}"
+            [[ "${TAG}" == v* ]] || TAG="v${TAG}"
+            if ! [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+              echo "Invalid version tag: ${TAG} (expected SemVer like v0.1.0)" >&2
+              exit 1
+            fi
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              echo "Tag ${TAG} already exists!" >&2
+              exit 1
+            fi
+          else
+            LATEST="$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)"
+            if [[ -z "${LATEST}" ]]; then
+              TAG="v0.1.0"
+            else
+              BASE="${LATEST#v}"
+              IFS='.' read -r MAJOR MINOR PATCH <<< "${BASE%%[-+]*}"
+              TAG="v${MAJOR}.${MINOR}.$((PATCH + 1))"
+            fi
+          fi
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved release tag: ${TAG}"
+
+      - name: Build Linux x86_64 libraries and charon_device (MinSizeRel)
+        run: |
+          set -euo pipefail
+          cmake -S . -B build/x86_64 -G Ninja \
+            -DCMAKE_BUILD_TYPE=MinSizeRel \
+            -DCHARON_BUILD_TESTS=OFF \
+            -DCHARON_BUILD_EXAMPLES=OFF \
+            -DCHARON_BUILD_NETLAB=ON \
+            -DCHARON_ENABLE_LINUX_ADAPTER=ON
+          cmake --build build/x86_64 -j
+          cmake --build build/x86_64 --target charon_verify_no_alloc
+          cmake --build build/x86_64 --target charon_report_footprint | tee build/footprint-x86_64.md
+
+      - name: Cross-compile ARM Cortex-M4F libraries (-Os)
+        run: |
+          set -euo pipefail
+          bash tools/ci/arm_build.sh build/arm-m4 | tee build/footprint-arm-cortex-m4.md
+
+      - name: Cross-compile Linux aarch64 (Raspberry Pi) libraries and charon_device
+        run: |
+          set -euo pipefail
+          cmake -S . -B build/aarch64 -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/aarch64-linux-gnu.cmake \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCHARON_BUILD_TESTS=OFF \
+            -DCHARON_BUILD_EXAMPLES=OFF \
+            -DCHARON_BUILD_BENCHMARKS=OFF \
+            -DCHARON_BUILD_NETLAB=ON \
+            -DCHARON_ENABLE_LINUX_ADAPTER=ON \
+            -DCHARON_IPV4_REASSEMBLY_MAX_SIZE=4096U
+          cmake --build build/aarch64 --target charon_device -j
+
+      - name: Package release artifacts
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          stage_headers() {
+            local dest="$1"
+            mkdir -p "${dest}/include"
+            while IFS= read -r inc; do
+              cp -a "${inc}/." "${dest}/include/"
+            done < <(find src -type d -name include | sort)
+          }
+
+          # 1. Linux x86_64 bundle (static libs + headers + charon_device)
+          PKG_X86="charon-${TAG}-linux-x86_64"
+          mkdir -p "dist/${PKG_X86}/lib" "dist/${PKG_X86}/bin"
+          find build/x86_64/src -name 'libcharon_*.a' -exec cp {} "dist/${PKG_X86}/lib/" \;
+          cp build/x86_64/netlab/charon_device "dist/${PKG_X86}/bin/"
+          stage_headers "dist/${PKG_X86}"
+          cp LICENSE README.md build/footprint-x86_64.md "dist/${PKG_X86}/"
+          tar -C dist -czf "dist/${PKG_X86}.tar.gz" "${PKG_X86}"
+          rm -rf "dist/${PKG_X86}"
+
+          # 2. ARM Cortex-M4F bundle
+          PKG_M4="charon-${TAG}-arm-cortex-m4"
+          mkdir -p "dist/${PKG_M4}/lib"
+          find build/arm-m4/src -name 'libcharon_*.a' -exec cp {} "dist/${PKG_M4}/lib/" \;
+          stage_headers "dist/${PKG_M4}"
+          cp LICENSE README.md build/footprint-arm-cortex-m4.md "dist/${PKG_M4}/"
+          tar -C dist -czf "dist/${PKG_M4}.tar.gz" "${PKG_M4}"
+          rm -rf "dist/${PKG_M4}"
+
+          # 3. Linux aarch64 (Raspberry Pi) bundle
+          PKG_A64="charon-${TAG}-linux-aarch64"
+          mkdir -p "dist/${PKG_A64}/lib" "dist/${PKG_A64}/bin"
+          find build/aarch64/src -name 'libcharon_*.a' -exec cp {} "dist/${PKG_A64}/lib/" \;
+          cp build/aarch64/netlab/charon_device "dist/${PKG_A64}/bin/"
+          stage_headers "dist/${PKG_A64}"
+          cp LICENSE README.md "dist/${PKG_A64}/"
+          tar -C dist -czf "dist/${PKG_A64}.tar.gz" "${PKG_A64}"
+          rm -rf "dist/${PKG_A64}"
+
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS.txt)
+          ls -lh dist/
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: charon-release-${{ steps.version.outputs.tag }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+          PRERELEASE: ${{ github.event.inputs.prerelease == 'true' && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="$(mktemp)"
+          {
+            echo "## Release Artifacts"
+            echo ""
+            echo "- \`charon-${TAG}-linux-x86_64.tar.gz\` — Linux x86_64 static libraries (\`MinSizeRel\`, verified zero-alloc), public headers, and \`charon_device\`"
+            echo "- \`charon-${TAG}-arm-cortex-m4.tar.gz\` — ARM Cortex-M4F static libraries (\`-Os\`, verified zero-alloc) and public headers"
+            echo "- \`charon-${TAG}-linux-aarch64.tar.gz\` — Linux aarch64 (Raspberry Pi) static libraries, public headers, and \`charon_device\`"
+            echo "- \`SHA256SUMS.txt\` — SHA-256 checksums for all archives"
+            echo ""
+            echo "## Static Footprint (ARM Cortex-M4F, \`-Os\`)"
+            echo ""
+            sed -n '/^| Archive/,$p' build/footprint-arm-cortex-m4.md
+            echo ""
+            gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+              -f tag_name="${TAG}" \
+              -f target_commitish="main" \
+              --jq '.body' || true
+          } > "${NOTES_FILE}"
+
+          EXTRA_ARGS=()
+          if [[ "${PRERELEASE}" == "true" ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+
+          gh release create "${TAG}" dist/* \
+            --target main \
+            --title "Charon ${TAG}" \
+            --notes-file "${NOTES_FILE}" \
+            "${EXTRA_ARGS[@]}"

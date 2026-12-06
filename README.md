@@ -85,6 +85,16 @@ cmake --build build/bench --target charon_ram_report bench_charon_vs_lwip
 ./build/bench/benchmarks/bench_charon_vs_lwip
 ```
 
+Or use the convenience scripts for local verification and releases:
+
+```bash
+./tools/build.sh                  # host-debug, host-sanitizers, MinSizeRel no-alloc, ARM Cortex-M4F
+./tools/build.sh format           # clang-format + static hygiene check
+./tools/build.sh netlab           # NetLab M1, M2, and 20-device scale suites
+./tools/release.sh package        # build & package release tarballs locally into dist/
+./tools/release.sh trigger        # trigger a GitHub Release on main (auto-bumps patch SemVer)
+```
+
 ## Embedded Integration Checklist
 
 When integrating Charon into a bare-metal or RTOS application (see `netlab/device/charon_device.cpp` for a complete reference wiring):
