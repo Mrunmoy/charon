@@ -12,9 +12,9 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License: MIT"></a>
 </p>
 
-# charon
-
-Native modern C++20 embedded networking stack designed for bare-metal microcontrollers, RTOS environments, and Linux host simulation.
+<p align="center">
+  Native modern C++20 embedded networking stack designed for bare-metal microcontrollers, RTOS environments, and Linux host simulation.
+</p>
 
 ## Design Pillars
 
