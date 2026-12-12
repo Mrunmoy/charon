@@ -41,7 +41,18 @@ Examples:
 EOF
 }
 
+resolve_cmake_version() {
+    awk '/^project\(charon/{f=1} f && /VERSION[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+/{print $2; exit}' CMakeLists.txt
+}
+
 resolve_next_version() {
+    local cmake_ver
+    cmake_ver="$(resolve_cmake_version || true)"
+    if [[ -n "${cmake_ver}" ]] && ! git rev-parse -q --verify "refs/tags/v${cmake_ver}" >/dev/null 2>&1; then
+        echo "v${cmake_ver}"
+        return
+    fi
+
     local latest
     # Filter to stable vX.Y.Z tags only so prereleases (e.g. v0.2.0-rc.1) never cause a skip.
     latest="$(git tag --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
@@ -202,18 +213,16 @@ cmd_package() {
     }
 
     local pkg_x86="charon-${tag}-linux-x86_64"
-    mkdir -p "dist/${pkg_x86}/lib" "dist/${pkg_x86}/bin"
-    find build/release-pkg/x86_64/src -name 'libcharon_*.a' -exec cp {} "dist/${pkg_x86}/lib/" \;
+    mkdir -p "dist/${pkg_x86}/bin"
+    cmake --install build/release-pkg/x86_64 --prefix "${ROOT_DIR}/dist/${pkg_x86}"
     cp build/release-pkg/x86_64/netlab/charon_device "dist/${pkg_x86}/bin/"
-    stage_headers "dist/${pkg_x86}"
     cp LICENSE README.md build/release-pkg/footprint-x86_64.md "dist/${pkg_x86}/"
     tar -C dist -czf "dist/${pkg_x86}.tar.gz" "${pkg_x86}"
     rm -rf "dist/${pkg_x86}"
 
     local pkg_m4="charon-${tag}-arm-cortex-m4"
-    mkdir -p "dist/${pkg_m4}/lib"
-    find build/release-pkg/arm-m4/src -name 'libcharon_*.a' -exec cp {} "dist/${pkg_m4}/lib/" \;
-    stage_headers "dist/${pkg_m4}"
+    mkdir -p "dist/${pkg_m4}"
+    cmake --install build/release-pkg/arm-m4 --prefix "${ROOT_DIR}/dist/${pkg_m4}"
     cp LICENSE README.md build/release-pkg/footprint-arm-cortex-m4.md "dist/${pkg_m4}/"
     tar -C dist -czf "dist/${pkg_m4}.tar.gz" "${pkg_m4}"
     rm -rf "dist/${pkg_m4}"
@@ -223,10 +232,9 @@ cmd_package() {
         cmake --preset rpi-arm64-release -B build/release-pkg/aarch64
         cmake --build build/release-pkg/aarch64 -j
         local pkg_a64="charon-${tag}-linux-aarch64"
-        mkdir -p "dist/${pkg_a64}/lib" "dist/${pkg_a64}/bin"
-        find build/release-pkg/aarch64/src -name 'libcharon_*.a' -exec cp {} "dist/${pkg_a64}/lib/" \;
+        mkdir -p "dist/${pkg_a64}/bin"
+        cmake --install build/release-pkg/aarch64 --prefix "${ROOT_DIR}/dist/${pkg_a64}"
         cp build/release-pkg/aarch64/netlab/charon_device "dist/${pkg_a64}/bin/"
-        stage_headers "dist/${pkg_a64}"
         cp LICENSE README.md "dist/${pkg_a64}/"
         tar -C dist -czf "dist/${pkg_a64}.tar.gz" "${pkg_a64}"
         rm -rf "dist/${pkg_a64}"
@@ -237,7 +245,42 @@ cmd_package() {
         echo "[release] Note: aarch64-linux-gnu-g++ not found locally; skipping linux-aarch64 tarball."
     fi
 
-    (cd dist && sha256sum *.tar.gz > SHA256SUMS.txt)
+    python3 - "${tag}" "${ROOT_DIR}" <<'PYEOF'
+import hashlib, json, os, platform, subprocess, sys
+from datetime import datetime, timezone
+
+tag, root = sys.argv[1], sys.argv[2]
+dist_dir = os.path.join(root, "dist")
+commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+cmake_ver = subprocess.check_output(
+    ["awk", "/^project\\(charon/{f=1} f && /VERSION[[:space:]]+[0-9]+\\.[0-9]+\\.[0-9]+/{print $2; exit}", "CMakeLists.txt"],
+    cwd=root, text=True
+).strip()
+
+artifacts = {}
+for fname in sorted(os.listdir(dist_dir)):
+    if fname.endswith(".tar.gz"):
+        fpath = os.path.join(dist_dir, fname)
+        h = hashlib.sha256(open(fpath, "rb").read()).hexdigest()
+        artifacts[fname] = {"sha256": h, "size_bytes": os.path.getsize(fpath)}
+
+prov = {
+    "schema_version": 1,
+    "project": "charon",
+    "release_tag": tag,
+    "cmake_version": cmake_ver,
+    "git_commit": commit,
+    "built_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "builder_os": platform.platform(),
+    "builder_arch": platform.machine(),
+    "artifacts": artifacts,
+}
+with open(os.path.join(dist_dir, "PROVENANCE.json"), "w", encoding="utf-8") as f:
+    json.dump(prov, f, indent=2)
+    f.write("\n")
+PYEOF
+
+    (cd dist && sha256sum *.tar.gz PROVENANCE.json > SHA256SUMS.txt)
     echo ""
     echo "=== [release] Packaged artifacts in dist/ ==="
     ls -lh dist/

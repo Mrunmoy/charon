@@ -83,14 +83,18 @@ Finite qualification logs: `hw_qual/stm32f746/{freertos,threadx,zephyr}/qual_log
 
 ## 5. Physical Performance & Resource Measurements
 
-Measured via `tools/hw_qual/run_benchmarks.py` over physical 100 Mbps Ethernet (`enp0s31f6`). **Note:** Observed maximum RTT values represent empirical benchmark samples and are **not** formal worst-case execution time (WCET) guarantees.
+Measured via `tools/hw_qual/run_benchmarks.py` over physical 100BASE-TX full-duplex Ethernet (`enp0s31f6`).
+- **Observed Latency vs. WCET:** Observed maximum RTT values represent empirical benchmark samples and are **not** formal worst-case execution time (WCET) guarantees.
+- **Directional vs. Aggregate Full-Duplex Throughput:** On 100BASE-TX full-duplex links (100 Mbps TX + 100 Mbps RX concurrently), single-direction TCP goodput (`TX` and `RX`) is reported separately from aggregate full-duplex throughput (`TX + RX`). Peak single-protocol benchmark throughput is distinct from sustained mixed-workload 8-hour endurance throughput (`~0.22 Mbps` verified application payload / `~0.48 Mbps` wire across mixed TCP, UDP, fragmented ICMP, HTTP, HTTPS, and periodic link bounces).
+- **Core Zero-Allocation vs. TLS Working Arenas:** Charon's core protocol libraries (`libcharon_*.a`) and TLS adapter libraries (`libcharon_tls_mbedtls.a`, `libcharon_tls_wolfssl.a`) contain **zero** dynamic allocation symbols (`tools/check_no_alloc.py`). Third-party TLS engines require working memory; on bare-metal targets Mbed TLS 3.6 is backed by a **caller-provided static memory arena** (`MBEDTLS_MEMORY_BUFFER_ALLOC_C`: `48 KiB` DTCM on NUCLEO-F746ZG, `256 KiB` DDR on PYNQ-Z2) rather than general-purpose `malloc`/heap (`_sbrk` trap recorded `0` heap allocations on both boards).
 
 | Metric | NUCLEO-F746ZG (216 MHz Cortex-M7) | PYNQ-Z2 (650 MHz Cortex-A9) |
 | :--- | ---: | ---: |
-| **Full-Duplex TCP Echo Throughput (TX / RX / Bidir)** | **49.29 / 49.29 / 98.58 Mbps** | **94.85 / 94.84 / 189.69 Mbps** *(100M wire-rate)* |
-| **UDP Echo 64 B (PPS / Mbps / Corrupt)** | 33,350 PPS / 17.08 Mbps / 0 | 72,950 PPS / 37.35 Mbps / 0 |
-| **UDP Echo 512 B (PPS / Mbps / Corrupt)** | 19,047 PPS / 78.02 Mbps / 0 | 19,524 PPS / 79.97 Mbps / 0 |
-| **UDP Echo 1400 B (PPS / Mbps / Loss / Corrupt)** | 7,873 PPS / **88.18 Mbps** / 0.0% / 0 | 7,864 PPS / **88.08 Mbps** / 0.0% / 0 |
+| **TCP Echo Directional Throughput (TX / RX)** | **49.29 / 49.29 Mbps** | **94.85 / 94.84 Mbps** *(100M line-rate)* |
+| **TCP Echo Aggregate Full-Duplex (TX + RX)** | **98.58 Mbps** | **189.69 Mbps** *(100BASE-TX full-duplex)* |
+| **UDP Echo 64 B (RX PPS / Directional Mbps / Corrupt)** | 33,350 PPS / 17.08 Mbps / 0 | 72,950 PPS / 37.35 Mbps / 0 |
+| **UDP Echo 512 B (RX PPS / Directional Mbps / Corrupt)** | 19,047 PPS / 78.02 Mbps / 0 | 19,524 PPS / 79.97 Mbps / 0 |
+| **UDP Echo 1400 B (RX PPS / Directional Mbps / Loss / Corrupt)** | 7,873 PPS / **88.18 Mbps** / 0.0% / 0 | 7,864 PPS / **88.08 Mbps** / 0.0% / 0 |
 | **ICMPv4 64 B Observed RTT (min / p50 / p95 / max)** | 0.110 / 0.164 / 0.201 / 0.204 ms | 0.108 / 0.155 / 0.200 / 56.8 ms |
 | **UDP Echo 64 B Observed RTT (min / p50 / p95 / p99 / max)** | 0.097 / 0.107 / 0.179 / 0.207 / 0.211 ms | 0.093 / 0.107 / 0.142 / 0.173 / 0.182 ms |
 | **TCP Echo 64 B Observed RTT (min / p50 / p95 / p99 / max)** | 0.109 / 0.126 / 0.143 / 0.152 / 0.153 ms | 0.106 / 0.111 / 0.147 / 0.154 / 0.159 ms |
@@ -100,15 +104,15 @@ Measured via `tools/hw_qual/run_benchmarks.py` over physical 100 Mbps Ethernet (
 | **Peak Benchmark CPU Utilisation** | 78% | 51% |
 | **Link-Bounce Recovery Latency (Board / Host)** | 2,000 ms / 2,754 ms | 2,703 ms / 4,006 ms |
 | **Stack HWM (Benchmark / 8h Endurance)** | 7,080 B / 7,124 B (of 16,384 B) | 9,816 B / 33,720 B (of 131,072 B) |
-| **Dynamic Heap Allocations (`_sbrk`)** | **0** | **0** |
+| **General-Purpose Heap Allocations (`_sbrk`)** | **0** | **0** |
 
-> **Baseline Comparison Context:** On host `-O3` microbenchmarks (`docs/PERFORMANCE_REPORT.md`), Charon outperforms `lwIP 2.2.0` (`NO_SYS=1`) by 1.15–1.18× on full-stack TCP echo and 1.07–1.20× on RFC 1071 checksums while maintaining strict runtime bounds checking and zero global mutable state. On physical 100 Mbps hardware, PYNQ-Z2 saturates full-duplex 100 Mbps Ethernet (`189.69 Mbps` bidirectional TCP echo, matching native lwIP/Linux wire limits on 100FD), and NUCLEO-F746ZG achieves `98.58 Mbps` bidirectional TCP echo and `88.18 Mbps` zero-loss 1400 B UDP echo on a 216 MHz Cortex-M7.
+> **Baseline Comparison Context:** On host `-O3` microbenchmarks (`docs/PERFORMANCE_REPORT.md`), Charon outperforms `lwIP 2.2.0` (`NO_SYS=1`) by 1.15–1.18× on full-stack TCP echo and 1.07–1.20× on RFC 1071 checksums while maintaining strict runtime bounds checking and zero global mutable state. On physical 100BASE-TX hardware, PYNQ-Z2 saturates full-duplex 100 Mbps Ethernet (`94.85 Mbps` per direction / `189.69 Mbps` aggregate full-duplex), and NUCLEO-F746ZG achieves `49.29 Mbps` per direction (`98.58 Mbps` aggregate full-duplex) TCP echo and `88.18 Mbps` directional zero-loss 1400 B UDP echo on a 216 MHz Cortex-M7.
 
 ---
 
 ## 6. Concurrent 8-Hour Physical Endurance Campaigns (Frozen Candidate `e021422`)
 
-Both boards executed independent, concurrent 8-hour (`28,800 s`) campaigns with mixed sustained TCP/UDP streams (seq + CRC32), periodic 3000 B fragmented ICMPv4, HTTPS TLS 1.2/1.3 checks, TCP connection churn, 15-minute checkpoints, 30-minute controlled PHY link bounces, 15-minute packet-pool exhaustion checks, and continuous 115200 8N1 UART logging:
+Both boards executed independent, concurrent 8-hour (`28,800 s`) bare-metal campaigns with sustained mixed traffic (TCP/UDP streams with sequence + CRC32, periodic 3000 B fragmented ICMPv4, HTTPS TLS 1.2/1.3 checks, TCP connection churn, 15-minute checkpoints, 30-minute controlled PHY link bounces, 15-minute packet-pool exhaustion checks, and continuous 115200 8N1 UART logging):
 
 | Metric | NUCLEO-F746ZG | PYNQ-Z2 |
 | :--- | ---: | ---: |
@@ -118,10 +122,10 @@ Both boards executed independent, concurrent 8-hour (`28,800 s`) campaigns with 
 | **Periodic Checkpoints Recorded** | 32 (every 900 s) | 32 (every 900 s) |
 | **UART Telemetry Lines / Faults** | `2,912` / **`0`** | `2,910` / **`0`** |
 | **TCP Packets Sent / Verified (CRC32)** | `565,143` / `565,143` | `566,027` / `566,027` |
-| **UDP Packets Sent / Verified (CRC32)** | `565,240` / `565,239` *(1 transient drop during link bounce)* | `567,708` / `567,708` |
-| **App Payload Bytes Sent / Recv** | `777,130,368` / `777,130,212 B` | `779,286,104` / `779,286,104 B` |
+| **UDP Packets Sent / Verified (CRC32)** | `565,240` / `565,239` *(see reconciliation below)* | `567,708` / `567,708` |
+| **App Payload Bytes Sent / Recv** | `777,130,368` / `777,130,212 B` (~0.22 Mbps sustained) | `779,286,104` / `779,286,104 B` (~0.22 Mbps sustained) |
 | **Wire Ethernet Frames (RX / TX)** | `1,767,901` / `1,180,739` (`rx_drops=0`) | `1,771,838` / `1,184,468` (`rx_drops=0`) |
-| **Wire Ethernet Bytes (RX / TX)** | `878.6 MB` / `845.9 MB` | `880.7 MB` / `847.9 MB` |
+| **Wire Ethernet Bytes (RX / TX)** | `878.6 MB` / `845.9 MB` (~0.48 Mbps wire) | `880.7 MB` / `847.9 MB` (~0.48 Mbps wire) |
 | **TCP Connections Opened / Closed (Host)** | `3,856` / `3,856` | `3,844` / `3,844` |
 | **HTTPS (TLS 1.2/1.3) Checks OK** | `479` / `479` | `478` / `478` |
 | **Fragmented 3000 B ICMPv4 OK** | `928` / `928` (`ipv4_reasm_drops=0`) | `928` / `928` (`ipv4_reasm_drops=0`) |
@@ -131,7 +135,20 @@ Both boards executed independent, concurrent 8-hour (`28,800 s`) campaigns with 
 | **Heap Allocs / DMA Ownership Errors / Reboots** | **`0`** / **`0`** / **`0`** | **`0`** / **`0`** / **`0`** |
 | **Peak Stack HWM (flat after warm-up)** | `7,124 / 16,384 B` (43.5%) | `33,720 / 131,072 B` (25.7%) |
 
+### Reconciliation of STM32F746 UDP Delta (`565,239 / 565,240`)
+Checkpoint inspection (`docs/evidence/physical-qual-e021422/stm32f746-endurance-8h/checkpoints.jsonl`) isolates the single unreceived UDP packet to **checkpoint 4** (`t = 4500.61 s`, window `[3600.5 s, 4500.6 s]`: `delta_sent = 17,612`, `delta_verified = 17,611`, `link_bounces_in_window = 1` — controlled PHY link-down #2). All remaining 27 checkpoints over the final 6.75 hours (`476,949` UDP packets) matched `476,949 / 476,949` with zero further drops. The single unreceived packet is therefore **expected unreliable-transport loss of an in-flight UDP datagram during controlled PHY power-down**, not an outstanding packet at termination and not a stack defect.
+
+### Pre-Freeze Bring-Up Findings Resolved Before Candidate `e021422`
+Initial physical qualification runs prior to candidate freeze surfaced six firmware/integration issues (zero core `src/` protocol defects), all resolved and re-verified `22/22 PASS` before launching the 8-hour campaigns:
+1. **PYNQ-Z2 `TIME_WAIT` TCB exhaustion** (`CHARON_TCP_MAX_CONNECTIONS=16U` exhausted under rapid churn + simultaneous HTTPS client/server) → increased to `64U` (`2aae7f0`).
+2. **PYNQ-Z2 16 KiB TCP echo backpressure timeout** → added static 32 KiB per-connection echo rings and `CHARON_TCP_TX_BUFFER_SIZE=32768U` (`2aae7f0`).
+3. **PYNQ-Z2 TLS 1.3 X.509 verify stack peak (`33,720 B`)** exceeding initial `32 KiB` SYS stack → expanded SYS stack to `128 KiB` in `hw_qual/pynq_z2/linker.ld` (`2aae7f0`).
+4. **Fragmented UDPv4 TX echo (`2500 B` / `3500 B`)** rejected due to default `udp::send_params::dont_fragment = true` → set `dont_fragment = false` in both boards' UDP echo services (`2aae7f0`, `6fca725`).
+5. **STM32F746 `/cmd/dns` port parameter** hardcoded port 53 → parsed optional `port` query parameter (`6fca725`).
+6. **Code-review endurance hardening** → added 10 s HTTPS session idle timeouts, binary-safe `POST /echo`, clamped `snprintf` lengths, and stale async reply handle invalidation on both boards (`ef23237`, `a0b077d`).
+
 Full artifacts (JSON reports, `checkpoints.jsonl`, `uart.log`, Markdown summaries): `docs/evidence/physical-qual-e021422/{stm32f746-endurance-8h,pynq-z2-endurance-8h}/`.
+Production source equivalence: `git diff e021422..HEAD -- src/` is empty (core protocol sources are byte-for-byte identical between endurance-qualified `e021422` and release `v0.2.0`).
 
 ---
 

@@ -101,12 +101,13 @@ Unlike lwIP (which allocates global pools such as `memp_memory[]` and `ram_heap[
 
 Measured directly over physical Ethernet (`tools/hw_qual/run_benchmarks.py`, candidate `e021422`) with caches enabled and zero dynamic heap allocation. Observed maximum RTTs are empirical benchmark samples and **not** formal WCET guarantees. Full methodology, cycle breakdowns, RTOS footprints, and 8-hour endurance data are in [PHYSICAL_QUALIFICATION_REPORT.md](PHYSICAL_QUALIFICATION_REPORT.md).
 
-| Metric (Physical 100 Mbps Ethernet) | NUCLEO-F746ZG (216 MHz Cortex-M7) | PYNQ-Z2 (650 MHz Cortex-A9) |
+| Metric (Physical 100BASE-TX Full-Duplex Ethernet) | NUCLEO-F746ZG (216 MHz Cortex-M7) | PYNQ-Z2 (650 MHz Cortex-A9) |
 | :--- | ---: | ---: |
-| Full-Duplex TCP Echo (TX / RX / Bidir) | **49.29 / 49.29 / 98.58 Mbps** | **94.85 / 94.84 / 189.69 Mbps** |
-| UDP Echo 64 B / 1400 B (0% loss @ 1400 B) | 33,350 PPS / **88.18 Mbps** | 72,950 PPS / **88.08 Mbps** |
-| Observed RTT p50 / p99 (UDP 64 B) | 0.107 ms / 0.207 ms | 0.107 ms / 0.173 ms |
-| Observed RTT p50 / p99 (TCP 64 B) | 0.126 ms / 0.152 ms | 0.111 ms / 0.154 ms |
+| TCP Echo Directional Throughput (TX / RX) | **49.29 / 49.29 Mbps** | **94.85 / 94.84 Mbps** |
+| TCP Echo Aggregate Full-Duplex (TX + RX) | **98.58 Mbps** | **189.69 Mbps** |
+| UDP Echo 64 B / 1400 B Directional RX (0% loss @ 1400 B) | 33,350 PPS / **88.18 Mbps** | 72,950 PPS / **88.08 Mbps** |
+| Observed RTT p50 / p99 (UDP 64 B — not WCET) | 0.107 ms / 0.207 ms | 0.107 ms / 0.173 ms |
+| Observed RTT p50 / p99 (TCP 64 B — not WCET) | 0.126 ms / 0.152 ms | 0.111 ms / 0.154 ms |
 | Avg Packet Processing / Cache / DMA RX Cost | 8,936 / 274 / 1,997 cyc | 13,239 / 528 / 3,216 cyc |
-| Dynamic Heap Allocations (`_sbrk`) | **0** | **0** |
+| General-Purpose Heap Allocations (`_sbrk`) | **0** | **0** |
 

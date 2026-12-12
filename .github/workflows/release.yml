@@ -77,6 +77,8 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
 
     steps:
       - name: Checkout exact release commit
@@ -123,6 +125,29 @@ jobs:
           set -euo pipefail
           ./tools/release.sh package "${TAG}" --require-aarch64
 
+      - name: Verify extracted linux-x86_64 release package with standalone CMake consumer
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          WORK_DIR="$(mktemp -d)"
+          tar -xzf "dist/charon-${TAG}-linux-x86_64.tar.gz" -C "${WORK_DIR}"
+          PREFIX="${WORK_DIR}/charon-${TAG}-linux-x86_64"
+          cmake -S tests/package_consumer -B "${WORK_DIR}/consumer-build" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${PREFIX}"
+          cmake --build "${WORK_DIR}/consumer-build" -j
+          "${WORK_DIR}/consumer-build/charon_package_consumer"
+          rm -rf "${WORK_DIR}"
+
+      - name: Generate cryptographic build provenance attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS.txt
+            dist/PROVENANCE.json
+
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -142,10 +167,11 @@ jobs:
           {
             echo "## Release Artifacts"
             echo ""
-            echo "- \`charon-${TAG}-linux-x86_64.tar.gz\` — Linux x86_64 static libraries (\`MinSizeRel\`, verified zero-alloc), public headers, and \`charon_device\`"
-            echo "- \`charon-${TAG}-arm-cortex-m4.tar.gz\` — ARM Cortex-M4F static libraries (\`-Os\`, verified zero-alloc) and public headers"
-            echo "- \`charon-${TAG}-linux-aarch64.tar.gz\` — Linux aarch64 (Raspberry Pi) static libraries, public headers, and \`charon_device\`"
-            echo "- \`SHA256SUMS.txt\` — SHA-256 checksums for all archives"
+            echo "- \`charon-${TAG}-linux-x86_64.tar.gz\` — Linux x86_64 CMake package (\`lib/cmake/charon\`), static libraries (\`MinSizeRel\`, verified zero-alloc), public headers, and \`charon_device\`"
+            echo "- \`charon-${TAG}-arm-cortex-m4.tar.gz\` — ARM Cortex-M4F CMake package (\`lib/cmake/charon\`), static libraries (\`-Os\`, verified zero-alloc), and public headers"
+            echo "- \`charon-${TAG}-linux-aarch64.tar.gz\` — Linux aarch64 (Raspberry Pi) CMake package (\`lib/cmake/charon\`), static libraries, public headers, and \`charon_device\`"
+            echo "- \`SHA256SUMS.txt\` — SHA-256 checksums for all release archives and provenance manifest"
+            echo "- \`PROVENANCE.json\` — Machine-readable build provenance manifest (commit, version, toolchains, checksums)"
             echo ""
             echo "## Static Footprint (ARM Cortex-M4F, \`-Os\`)"
             echo ""
