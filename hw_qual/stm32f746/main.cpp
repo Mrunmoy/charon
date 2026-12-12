@@ -728,6 +728,16 @@ size_t format_status_json(const stack_refs& r, char* const out, const size_t cap
 
 // ── Async Outbound Command Helpers (DNS / HTTP Client / HTTPS Client) ────────
 
+size_t clamp_snprintf(const int n, const size_t cap) noexcept
+{
+    if (n <= 0 || cap == 0U)
+    {
+        return 0U;
+    }
+    const size_t len = static_cast<size_t>(n);
+    return (len < cap) ? len : (cap - 1U);
+}
+
 class async_dns_cmd final : public charon::dns::resolve_observer
 {
 public:
@@ -752,10 +762,19 @@ public:
         const auto err = r.dns.resolve_a(r.nif, host, *this);
         if (err != charon::core::error::ok)
         {
+            m_reply_handle = {};
             m_active = false;
             return false;
         }
         return true;
+    }
+
+    void on_reply_handle_closed(const charon::tcp::connection_handle handle) noexcept
+    {
+        if (m_active && m_reply_handle == handle)
+        {
+            m_reply_handle = {};
+        }
     }
 
     void on_dns_result(const std::string_view /*hostname*/,
@@ -781,34 +800,44 @@ public:
         {
             return;
         }
-        char body[192];
-        int blen = 0;
-        if (m_result.status == charon::core::error::ok && m_result.address_count > 0U)
+        if (m_reply_handle.valid())
         {
-            char ip_s[20];
-            format_ipv4(m_result.addresses[0], ip_s, sizeof(ip_s));
-            blen = std::snprintf(body, sizeof(body),
-                                 "{\"ok\":true,\"ip\":\"%s\",\"ttl\":%lu,\"cached\":%s}", ip_s,
-                                 static_cast<unsigned long>(m_result.ttl_s),
-                                 m_result.from_cache ? "true" : "false");
+            char body[192];
+            size_t blen = 0U;
+            if (m_result.status == charon::core::error::ok && m_result.address_count > 0U)
+            {
+                char ip_s[20];
+                format_ipv4(m_result.addresses[0], ip_s, sizeof(ip_s));
+                blen = clamp_snprintf(
+                    std::snprintf(body, sizeof(body),
+                                  "{\"ok\":true,\"ip\":\"%s\",\"ttl\":%lu,\"cached\":%s}", ip_s,
+                                  static_cast<unsigned long>(m_result.ttl_s),
+                                  m_result.from_cache ? "true" : "false"),
+                    sizeof(body));
+            }
+            else
+            {
+                blen = clamp_snprintf(
+                    std::snprintf(body, sizeof(body), "{\"ok\":false,\"error\":\"%s\"}",
+                                  charon::core::to_string(m_result.status).data()),
+                    sizeof(body));
+            }
+            char resp[320];
+            const size_t rlen = clamp_snprintf(
+                std::snprintf(resp, sizeof(resp),
+                              "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                              "Content-Length: %lu\r\nConnection: close\r\n\r\n%.*s",
+                              static_cast<unsigned long>(blen), static_cast<int>(blen), body),
+                sizeof(resp));
+            if (rlen > 0U)
+            {
+                (void)r.tcp.send(r.nif, m_reply_handle,
+                                 std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(resp),
+                                                          rlen));
+            }
+            (void)r.tcp.close(r.nif, m_reply_handle);
         }
-        else
-        {
-            blen = std::snprintf(body, sizeof(body), "{\"ok\":false,\"error\":\"%s\"}",
-                                 charon::core::to_string(m_result.status).data());
-        }
-        char resp[320];
-        const int rlen = std::snprintf(resp, sizeof(resp),
-                                       "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-                                       "Content-Length: %d\r\nConnection: close\r\n\r\n%s",
-                                       blen, body);
-        if (rlen > 0)
-        {
-            (void)r.tcp.send(r.nif, m_reply_handle,
-                             std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(resp),
-                                                      static_cast<size_t>(rlen)));
-        }
-        (void)r.tcp.close(r.nif, m_reply_handle);
+        m_reply_handle = {};
         m_active = false;
     }
 
@@ -871,11 +900,20 @@ public:
         const auto conn = m_tcp.connect(m_nif, {host_ip, port, 0U, *this});
         if (!conn)
         {
+            m_reply_handle = {};
             return false;
         }
         m_cli_handle = conn.value();
         m_active = true;
         return true;
+    }
+
+    void on_reply_handle_closed(const charon::tcp::connection_handle handle) noexcept
+    {
+        if (m_active && m_reply_handle == handle)
+        {
+            m_reply_handle = {};
+        }
     }
 
     void on_tcp_connected(const charon::tcp::connection_handle handle) noexcept override
@@ -887,7 +925,8 @@ public:
         if (m_use_tls)
         {
             m_tls_transport.set_handle(handle);
-            const charon::tls::tls_config cfg{std::string_view(m_host.data(), m_host_len), false};
+            // Verify host certificate against canonical test CA with SNI charon.test.local.
+            const charon::tls::tls_config cfg{"charon.test.local", true};
             if (m_tls_session.start_handshake(cfg) != charon::core::error::ok)
             {
                 m_done = true;
@@ -973,29 +1012,37 @@ public:
             body_len = parsed.value().body.size();
         }
 
-        char body[192];
-        const int blen = std::snprintf(
-            body, sizeof(body),
-            "{\"ok\":%s,\"tls\":%s,\"status\":%u,\"rx_bytes\":%lu,\"body_bytes\":%lu}",
-            m_ok ? "true" : "false", m_use_tls ? "true" : "false",
-            static_cast<unsigned>(status_code), static_cast<unsigned long>(m_rx_len),
-            static_cast<unsigned long>(body_len));
-        char resp[320];
-        const int rlen = std::snprintf(resp, sizeof(resp),
-                                       "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-                                       "Content-Length: %d\r\nConnection: close\r\n\r\n%s",
-                                       blen, body);
-        if (rlen > 0)
+        if (m_reply_handle.valid())
         {
-            (void)m_tcp.send(m_nif, m_reply_handle,
-                             std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(resp),
-                                                      static_cast<size_t>(rlen)));
+            char body[192];
+            const size_t blen = clamp_snprintf(
+                std::snprintf(
+                    body, sizeof(body),
+                    "{\"ok\":%s,\"tls\":%s,\"status\":%u,\"rx_bytes\":%lu,\"body_bytes\":%lu}",
+                    m_ok ? "true" : "false", m_use_tls ? "true" : "false",
+                    static_cast<unsigned>(status_code), static_cast<unsigned long>(m_rx_len),
+                    static_cast<unsigned long>(body_len)),
+                sizeof(body));
+            char resp[320];
+            const size_t rlen = clamp_snprintf(
+                std::snprintf(resp, sizeof(resp),
+                              "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                              "Content-Length: %lu\r\nConnection: close\r\n\r\n%.*s",
+                              static_cast<unsigned long>(blen), static_cast<int>(blen), body),
+                sizeof(resp));
+            if (rlen > 0U)
+            {
+                (void)m_tcp.send(m_nif, m_reply_handle,
+                                 std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(resp),
+                                                          rlen));
+            }
+            (void)m_tcp.close(m_nif, m_reply_handle);
         }
-        (void)m_tcp.close(m_nif, m_reply_handle);
         if (m_use_tls)
         {
             m_tls_session.reset();
         }
+        m_reply_handle = {};
         m_active = false;
     }
 
@@ -1182,13 +1229,15 @@ public:
             {
                 held[i].reset();
             }
-            const int n = std::snprintf(
-                m_body.data(), m_body.size(),
-                "{\"ok\":true,\"held\":%lu,\"pool_free\":%lu,\"pool_exhausted\":%lu}",
-                static_cast<unsigned long>(count), static_cast<unsigned long>(m_refs.pool.available()),
-                static_cast<unsigned long>(m_refs.pool.exhausted_count()));
+            const size_t n = clamp_snprintf(
+                std::snprintf(m_body.data(), m_body.size(),
+                              "{\"ok\":true,\"held\":%lu,\"pool_free\":%lu,\"pool_exhausted\":%lu}",
+                              static_cast<unsigned long>(count),
+                              static_cast<unsigned long>(m_refs.pool.available()),
+                              static_cast<unsigned long>(m_refs.pool.exhausted_count())),
+                m_body.size());
             send_response(handle, 200U, "OK", "application/json",
-                          std::string_view(m_body.data(), n > 0 ? static_cast<size_t>(n) : 0U));
+                          std::string_view(m_body.data(), n));
         }
         else if (method == "POST" && path == "/cmd/dns")
         {
@@ -1229,6 +1278,8 @@ public:
                        const charon::core::error /*reason*/) noexcept override
     {
         ++m_refs.tel.tcp_closed;
+        m_dns_cmd.on_reply_handle_closed(handle);
+        m_http_cmd.on_reply_handle_closed(handle);
         (void)m_refs.tcp.close(m_refs.nif, handle);
     }
 
@@ -1238,16 +1289,18 @@ private:
                        const std::string_view body) noexcept
     {
         char hdr[192];
-        const int hlen = std::snprintf(
-            hdr, sizeof(hdr),
-            "HTTP/1.1 %u %s\r\nContent-Type: %s\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
-            static_cast<unsigned>(code), reason, content_type,
-            static_cast<unsigned long>(body.size()));
-        if (hlen > 0)
+        const size_t hlen = clamp_snprintf(
+            std::snprintf(
+                hdr, sizeof(hdr),
+                "HTTP/1.1 %u %s\r\nContent-Type: %s\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
+                static_cast<unsigned>(code), reason, content_type,
+                static_cast<unsigned long>(body.size())),
+            sizeof(hdr));
+        if (hlen > 0U)
         {
             (void)m_refs.tcp.send(m_refs.nif, handle,
                                   std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(hdr),
-                                                           static_cast<size_t>(hlen)));
+                                                           hlen));
         }
         if (!body.empty())
         {
@@ -1273,6 +1326,8 @@ private:
 class https_qual_server final : public charon::tcp::tcp_observer, public charon::tls::tls_observer
 {
 public:
+    static constexpr uint32_t k_session_timeout_ms = 10000U;
+
     explicit https_qual_server(stack_refs& refs) noexcept
         : m_refs(refs)
         , m_transport(refs.tcp, refs.nif)
@@ -1305,12 +1360,13 @@ public:
         m_busy = true;
         m_handle = handle;
         m_rx_len = 0U;
+        m_started_ms = stm32f746::systick_ms();
         m_session.reset();
         m_transport.set_handle(handle);
         const charon::tls::tls_config cfg{{}, false};
         if (m_session.start_handshake(cfg) != charon::core::error::ok)
         {
-            cleanup();
+            cleanup(false);
         }
     }
 
@@ -1321,9 +1377,10 @@ public:
         {
             return;
         }
+        m_started_ms = stm32f746::systick_ms();
         if (m_session.feed_ciphertext(data) != charon::core::error::ok)
         {
-            cleanup();
+            cleanup(false);
         }
     }
 
@@ -1333,7 +1390,7 @@ public:
         ++m_refs.tel.tcp_closed;
         if (m_busy && handle == m_handle)
         {
-            cleanup();
+            cleanup(false);
         }
         else
         {
@@ -1352,37 +1409,80 @@ public:
             std::memcpy(m_rx.data() + m_rx_len, plaintext.data(), take);
             m_rx_len += take;
         }
-        const std::string_view req(m_rx.data(), m_rx_len);
+        const std::string_view req(reinterpret_cast<const char*>(m_rx.data()), m_rx_len);
         const size_t hdr_end = req.find("\r\n\r\n");
         if (hdr_end == std::string_view::npos)
         {
             return;
         }
+
+        // Parse Content-Length so POST /echo waits for the complete binary body.
+        size_t content_len = 0U;
+        const size_t cl_pos = req.find("Content-Length:");
+        const size_t cl_pos_l = req.find("content-length:");
+        const size_t cl_at = (cl_pos != std::string_view::npos) ? cl_pos : cl_pos_l;
+        if (cl_at != std::string_view::npos && cl_at < hdr_end)
+        {
+            size_t v = cl_at + 15U;
+            while (v < hdr_end && req[v] == ' ')
+            {
+                ++v;
+            }
+            size_t vend = v;
+            while (vend < hdr_end && req[vend] >= '0' && req[vend] <= '9')
+            {
+                ++vend;
+            }
+            content_len = parse_u32(req.substr(v, vend - v), 0U);
+        }
+
+        const size_t body_start = hdr_end + 4U;
+        if (m_rx_len < body_start + content_len && m_rx_len < m_rx.size())
+        {
+            return; // Wait for remaining body bytes
+        }
+
         if (req.starts_with("GET /status "))
         {
             const size_t jlen = format_status_json(m_refs, m_body.data(), m_body.size());
-            send_tls_http(200U, "OK", "application/json", std::string_view(m_body.data(), jlen));
+            send_tls_http(200U, "OK", "application/json",
+                          std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(m_body.data()),
+                                                   jlen));
         }
         else if (req.starts_with("POST /echo "))
         {
-            send_tls_http(200U, "OK", "application/octet-stream", req.substr(hdr_end + 4U));
+            const size_t body_bytes = std::min(content_len, m_rx_len - body_start);
+            send_tls_http(200U, "OK", "application/octet-stream",
+                          std::span<const uint8_t>(m_rx.data() + body_start, body_bytes));
         }
         else
         {
-            send_tls_http(404U, "Not Found", "text/plain", "not found");
+            static constexpr char k_nf[] = "not found";
+            send_tls_http(404U, "Not Found", "text/plain",
+                          std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(k_nf),
+                                                   sizeof(k_nf) - 1U));
         }
         (void)m_session.close_notify();
-        cleanup();
+        cleanup(false);
     }
 
     void on_tls_closed(const charon::core::error /*reason*/) noexcept override
     {
-        cleanup();
+        cleanup(false);
     }
 
     void service() noexcept
     {
-        if (m_busy && m_session.state() == charon::tls::tls_state::handshaking)
+        if (!m_busy)
+        {
+            return;
+        }
+        if ((stm32f746::systick_ms() - m_started_ms) > k_session_timeout_ms)
+        {
+            cleanup(true);
+            return;
+        }
+        if (m_session.state() == charon::tls::tls_state::handshaking)
         {
             (void)m_session.service();
         }
@@ -1390,35 +1490,43 @@ public:
 
 private:
     void send_tls_http(const uint16_t code, const char* const reason, const char* const ct,
-                       const std::string_view body) noexcept
+                       const std::span<const uint8_t> body) noexcept
     {
         char hdr[192];
-        const int hlen = std::snprintf(
-            hdr, sizeof(hdr),
-            "HTTP/1.1 %u %s\r\nContent-Type: %s\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
-            static_cast<unsigned>(code), reason, ct, static_cast<unsigned long>(body.size()));
-        if (hlen > 0)
+        const size_t hlen = clamp_snprintf(
+            std::snprintf(
+                hdr, sizeof(hdr),
+                "HTTP/1.1 %u %s\r\nContent-Type: %s\r\nContent-Length: %lu\r\nConnection: close\r\n\r\n",
+                static_cast<unsigned>(code), reason, ct,
+                static_cast<unsigned long>(body.size())),
+            sizeof(hdr));
+        if (hlen > 0U)
         {
             (void)m_session.write_plaintext(
-                std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(hdr),
-                                         static_cast<size_t>(hlen)));
+                std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(hdr), hlen));
         }
         if (!body.empty())
         {
-            (void)m_session.write_plaintext(
-                std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(body.data()),
-                                         body.size()));
+            (void)m_session.write_plaintext(body);
         }
     }
 
-    void cleanup() noexcept
+    void cleanup(const bool abort_tcp) noexcept
     {
         if (m_busy)
         {
-            (void)m_refs.tcp.close(m_refs.nif, m_handle);
+            if (abort_tcp)
+            {
+                (void)m_refs.tcp.abort(m_refs.nif, m_handle);
+            }
+            else
+            {
+                (void)m_refs.tcp.close(m_refs.nif, m_handle);
+            }
             m_session.reset();
             m_busy = false;
             m_rx_len = 0U;
+            m_started_ms = 0U;
         }
     }
 
@@ -1426,9 +1534,10 @@ private:
     charon::tls::tcp_ciphertext_transport m_transport;
     charon::tls::mbedtls_session m_session;
     charon::tcp::connection_handle m_handle{};
-    std::array<char, 512U> m_rx{};
+    std::array<uint8_t, 1024U> m_rx{};
     size_t m_rx_len{0U};
     std::array<char, 1280U> m_body{};
+    uint64_t m_started_ms{0U};
     bool m_busy{false};
 };
 
