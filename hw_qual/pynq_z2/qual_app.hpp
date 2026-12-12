@@ -209,6 +209,17 @@ private:
 
     // ── Service slots ────────────────────────────────────────
 
+    struct echo_conn_slot
+    {
+        bool active{false};
+        bool is_v6{false};
+        bool peer_closed{false};
+        charon::tcp::connection_handle handle{};
+        std::array<std::uint8_t, 32768U> buf{};
+        std::size_t head{0U};
+        std::size_t len{0U};
+    };
+
     struct tx_source_slot
     {
         bool active{false};
@@ -265,6 +276,10 @@ private:
                             std::size_t body_len) noexcept;
     void handle_https_request() noexcept;
     void reset_https_server() noexcept;
+    void enqueue_tcp_echo(bool is_v6, charon::tcp::connection_handle handle,
+                          std::span<const std::uint8_t> data) noexcept;
+    void close_tcp_echo(bool is_v6, charon::tcp::connection_handle handle) noexcept;
+    void service_echo_queues() noexcept;
     void service_tx_sources() noexcept;
     void service_async_cmds(std::uint64_t now_ms) noexcept;
     void finish_dns_cmd(bool ok, const charon::netif::ipv4_address& ip, int rcode) noexcept;
@@ -323,6 +338,7 @@ private:
     charon::tls::mbedtls_session m_https_cli_tls;
 
     // ── Service slot tables ──────────────────────────────────
+    std::array<echo_conn_slot, 8U> m_echo_conns{};
     std::array<tx_source_slot, 4U> m_tx_sources{};
     std::array<http_conn_slot, 4U> m_http_conns{};
     dns_cmd_state m_dns_cmd{};

@@ -465,7 +465,8 @@ void qual_app::poll() noexcept
         (void)m_https_cli_tls.service();
     }
 
-    // 3. Service streaming TCP TX sources and async HTTP commands.
+    // 3. Service queued TCP echo backpressure, streaming TCP TX sources, and async HTTP commands.
+    service_echo_queues();
     service_tx_sources();
     service_async_cmds(now_ms);
 
@@ -737,7 +738,8 @@ void qual_app::on_tcp_conn_closed() noexcept
 void qual_app::udp4_echo_obs::on_udp_datagram(const charon::udp::datagram_info& info,
                                               std::span<const std::uint8_t> payload) noexcept
 {
-    const charon::udp::send_params tx{k_port_udp_echo, info.src_ip, info.src_port};
+    charon::udp::send_params tx{k_port_udp_echo, info.src_ip, info.src_port};
+    tx.dont_fragment = false;
     (void)m_app.m_udp4.send(info.nif, tx, payload);
 }
 
@@ -750,6 +752,157 @@ void qual_app::udp6_echo_obs::on_udp6_datagram(const charon::udp::datagram6_info
 
 // ── TCP Echo (:9001, IPv4 & IPv6) ────────────────────────────────────────────
 
+void qual_app::enqueue_tcp_echo(bool is_v6, charon::tcp::connection_handle handle,
+                                std::span<const std::uint8_t> data) noexcept
+{
+    if (data.empty())
+    {
+        return;
+    }
+
+    echo_conn_slot* slot = nullptr;
+    for (auto& s : m_echo_conns)
+    {
+        if (s.active && s.is_v6 == is_v6 && s.handle == handle)
+        {
+            slot = &s;
+            break;
+        }
+    }
+
+    // Fast path: if no bytes are queued yet, try direct send first.
+    std::size_t offset = 0U;
+    if (slot == nullptr || slot->len == 0U)
+    {
+        const auto res = is_v6 ? m_tcp6.send(m_nif, handle, data) : m_tcp4.send(m_nif, handle, data);
+        if (res)
+        {
+            offset = res.value();
+            if (offset >= data.size())
+            {
+                return;
+            }
+        }
+        else if (res.err() != charon::core::error::would_block)
+        {
+            return;
+        }
+    }
+
+    // Queue any unsent tail in a per-connection static ring buffer.
+    if (slot == nullptr)
+    {
+        for (auto& s : m_echo_conns)
+        {
+            if (!s.active)
+            {
+                s.active = true;
+                s.is_v6 = is_v6;
+                s.peer_closed = false;
+                s.handle = handle;
+                s.head = 0U;
+                s.len = 0U;
+                slot = &s;
+                break;
+            }
+        }
+    }
+    if (slot == nullptr)
+    {
+        return;
+    }
+
+    const std::size_t rem = data.size() - offset;
+    const std::size_t cap = slot->buf.size();
+    const std::size_t avail = cap - slot->len;
+    const std::size_t take = (rem < avail) ? rem : avail;
+    if (take == 0U)
+    {
+        return;
+    }
+    const std::size_t tail = (slot->head + slot->len) % cap;
+    const std::size_t first = (take < (cap - tail)) ? take : (cap - tail);
+    std::memcpy(slot->buf.data() + tail, data.data() + offset, first);
+    if (take > first)
+    {
+        std::memcpy(slot->buf.data(), data.data() + offset + first, take - first);
+    }
+    slot->len += take;
+}
+
+void qual_app::close_tcp_echo(bool is_v6, charon::tcp::connection_handle handle) noexcept
+{
+    for (auto& s : m_echo_conns)
+    {
+        if (s.active && s.is_v6 == is_v6 && s.handle == handle)
+        {
+            if (s.len > 0U)
+            {
+                s.peer_closed = true;
+                return;
+            }
+            s.active = false;
+            break;
+        }
+    }
+    if (is_v6)
+    {
+        (void)m_tcp6.close(m_nif, handle);
+    }
+    else
+    {
+        (void)m_tcp4.close(m_nif, handle);
+    }
+    on_tcp_conn_closed();
+}
+
+void qual_app::service_echo_queues() noexcept
+{
+    for (auto& s : m_echo_conns)
+    {
+        if (!s.active)
+        {
+            continue;
+        }
+        const std::size_t cap = s.buf.size();
+        while (s.len > 0U)
+        {
+            const std::size_t chunk = (s.len < (cap - s.head)) ? s.len : (cap - s.head);
+            const std::span<const std::uint8_t> view(s.buf.data() + s.head, chunk);
+            const auto res =
+                s.is_v6 ? m_tcp6.send(m_nif, s.handle, view) : m_tcp4.send(m_nif, s.handle, view);
+            if (res && res.value() > 0U)
+            {
+                s.head = (s.head + res.value()) % cap;
+                s.len -= res.value();
+            }
+            else if (!res && res.err() != charon::core::error::would_block)
+            {
+                s.len = 0U;
+                s.peer_closed = true;
+                break;
+            }
+            else
+            {
+                break;
+            }
+        }
+        if (s.len == 0U && s.peer_closed)
+        {
+            if (s.is_v6)
+            {
+                (void)m_tcp6.close(m_nif, s.handle);
+            }
+            else
+            {
+                (void)m_tcp4.close(m_nif, s.handle);
+            }
+            s.active = false;
+            on_tcp_conn_closed();
+        }
+    }
+}
+
 void qual_app::tcp4_echo_obs::on_tcp_connected(charon::tcp::connection_handle /*handle*/) noexcept
 {
     m_app.on_tcp_conn_opened();
@@ -758,14 +911,13 @@ void qual_app::tcp4_echo_obs::on_tcp_connected(charon::tcp::connection_handle /*
 void qual_app::tcp4_echo_obs::on_tcp_data(charon::tcp::connection_handle handle,
                                           std::span<const std::uint8_t> data) noexcept
 {
-    (void)m_app.m_tcp4.send(m_app.m_nif, handle, data);
+    m_app.enqueue_tcp_echo(false, handle, data);
 }
 
 void qual_app::tcp4_echo_obs::on_tcp_closed(charon::tcp::connection_handle handle,
                                             charon::core::error /*reason*/) noexcept
 {
-    (void)m_app.m_tcp4.close(m_app.m_nif, handle);
-    m_app.on_tcp_conn_closed();
+    m_app.close_tcp_echo(false, handle);
 }
 
 void qual_app::tcp6_echo_obs::on_tcp_connected(charon::tcp::connection_handle /*handle*/) noexcept
@@ -776,14 +928,13 @@ void qual_app::tcp6_echo_obs::on_tcp_connected(charon::tcp::connection_handle /*
 void qual_app::tcp6_echo_obs::on_tcp_data(charon::tcp::connection_handle handle,
                                           std::span<const std::uint8_t> data) noexcept
 {
-    (void)m_app.m_tcp6.send(m_app.m_nif, handle, data);
+    m_app.enqueue_tcp_echo(true, handle, data);
 }
 
 void qual_app::tcp6_echo_obs::on_tcp_closed(charon::tcp::connection_handle handle,
                                             charon::core::error /*reason*/) noexcept
 {
-    (void)m_app.m_tcp6.close(m_app.m_nif, handle);
-    m_app.on_tcp_conn_closed();
+    m_app.close_tcp_echo(true, handle);
 }
 
 // ── TCP RX Sink (:9002, IPv4) ────────────────────────────────────────────────
