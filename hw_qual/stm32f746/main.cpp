@@ -277,7 +277,9 @@ public:
     void on_udp_datagram(const charon::udp::datagram_info& info,
                          const std::span<const uint8_t> payload) noexcept override
     {
-        (void)m_udp.send(info.nif, {info.dst_port, info.src_ip, info.src_port}, payload);
+        charon::udp::send_params sp{info.dst_port, info.src_ip, info.src_port};
+        sp.dont_fragment = false;
+        (void)m_udp.send(info.nif, sp, payload);
     }
 
 private:
@@ -738,34 +740,88 @@ size_t clamp_snprintf(const int n, const size_t cap) noexcept
     return (len < cap) ? len : (cap - 1U);
 }
 
-class async_dns_cmd final : public charon::dns::resolve_observer
+class async_dns_cmd final : public charon::dns::resolve_observer,
+                            public charon::udp::datagram_observer
 {
 public:
     bool start(const stack_refs& r, const charon::tcp::connection_handle reply_handle,
-               const std::string_view host, const std::string_view server_str) noexcept
+               const std::string_view host, const std::string_view server_str,
+               const uint16_t port) noexcept
     {
         if (m_active)
         {
             return false;
         }
         charon::netif::ipv4_address srv{};
-        if (!server_str.empty() && parse_ipv4(server_str, srv))
-        {
-            const std::array<charon::netif::ipv4_address, 1U> sv = {srv};
-            (void)r.dns.cancel_all();
-            (void)r.dns.set_servers(sv);
-        }
+        const bool has_srv = !server_str.empty() && parse_ipv4(server_str, srv);
         m_reply_handle = reply_handle;
         m_done = false;
-        m_active = true;
+        m_custom_udp = false;
+        m_local_port = 0U;
         m_started_ms = stm32f746::systick_ms();
-        const auto err = r.dns.resolve_a(r.nif, host, *this);
-        if (err != charon::core::error::ok)
+
+        if (port == charon::dns::k_dns_port)
+        {
+            if (has_srv)
+            {
+                const std::array<charon::netif::ipv4_address, 1U> sv = {srv};
+                (void)r.dns.cancel_all();
+                (void)r.dns.set_servers(sv);
+            }
+            m_active = true;
+            const auto err = r.dns.resolve_a(r.nif, host, *this);
+            if (err != charon::core::error::ok)
+            {
+                m_reply_handle = {};
+                m_active = false;
+                return false;
+            }
+            return true;
+        }
+
+        // Non-53 DNS test server (e.g., 192.168.8.243:5353): use Charon DNS wire codec over UDP.
+        if (!has_srv)
         {
             m_reply_handle = {};
-            m_active = false;
             return false;
         }
+        const auto bound = r.udp.bind({0U, charon::netif::ipv4_address::any(), *this});
+        if (!bound)
+        {
+            m_reply_handle = {};
+            return false;
+        }
+        m_local_port = bound.value();
+        m_server_ip = srv;
+        m_server_port = port;
+        std::array<uint8_t, 2U> id_bytes{};
+        (void)stm32f746::rng_fill(id_bytes);
+        m_txid = static_cast<uint16_t>((static_cast<uint16_t>(id_bytes[0]) << 8U) | id_bytes[1]);
+        if (m_txid == 0U)
+        {
+            m_txid = 0x4348U;
+        }
+
+        std::array<uint8_t, 512U> pkt{};
+        const auto qlen = charon::dns::write_query({m_txid, host, charon::dns::qtype::a, true}, pkt);
+        if (!qlen)
+        {
+            (void)r.udp.unbind(m_local_port);
+            m_local_port = 0U;
+            m_reply_handle = {};
+            return false;
+        }
+        const auto serr = r.udp.send(r.nif, {m_local_port, m_server_ip, m_server_port},
+                                     std::span<const uint8_t>(pkt.data(), qlen.value()));
+        if (serr != charon::core::error::ok)
+        {
+            (void)r.udp.unbind(m_local_port);
+            m_local_port = 0U;
+            m_reply_handle = {};
+            return false;
+        }
+        m_custom_udp = true;
+        m_active = true;
         return true;
     }
 
@@ -784,6 +840,37 @@ public:
         m_done = true;
     }
 
+    void on_udp_datagram(const charon::udp::datagram_info& info,
+                         const std::span<const uint8_t> payload) noexcept override
+    {
+        if (!m_active || !m_custom_udp || info.src_ip != m_server_ip ||
+            info.src_port != m_server_port)
+        {
+            return;
+        }
+        const auto parsed = charon::dns::parse_response(payload);
+        if (!parsed || parsed.value().id != m_txid)
+        {
+            return;
+        }
+        const auto& pr = parsed.value();
+        m_result = {};
+        m_result.dns_rcode = pr.code;
+        m_result.truncated = pr.truncated;
+        if (pr.code == charon::dns::rcode::no_error && pr.address_count > 0U)
+        {
+            m_result.status = charon::core::error::ok;
+            m_result.addresses = pr.addresses;
+            m_result.address_count = pr.address_count;
+            m_result.ttl_s = pr.min_ttl_s;
+        }
+        else
+        {
+            m_result.status = charon::core::error::not_found;
+        }
+        m_done = true;
+    }
+
     void service(const stack_refs& r) noexcept
     {
         if (!m_active)
@@ -799,6 +886,12 @@ public:
         if (!m_done)
         {
             return;
+        }
+        if (m_custom_udp && m_local_port != 0U)
+        {
+            (void)r.udp.unbind(m_local_port);
+            m_local_port = 0U;
+            m_custom_udp = false;
         }
         if (m_reply_handle.valid())
         {
@@ -844,6 +937,11 @@ public:
 private:
     bool m_active{false};
     bool m_done{false};
+    bool m_custom_udp{false};
+    uint16_t m_local_port{0U};
+    uint16_t m_server_port{charon::dns::k_dns_port};
+    uint16_t m_txid{0U};
+    charon::netif::ipv4_address m_server_ip{};
     uint64_t m_started_ms{0U};
     charon::tcp::connection_handle m_reply_handle{};
     charon::dns::resolve_result m_result{};
@@ -1243,7 +1341,9 @@ public:
         {
             const std::string_view host = query_param(query, "host");
             const std::string_view srv = query_param(query, "server");
-            if (host.empty() || !m_dns_cmd.start(m_refs, handle, host, srv))
+            const uint16_t port = static_cast<uint16_t>(
+                parse_u32(query_param(query, "port"), charon::dns::k_dns_port));
+            if (host.empty() || !m_dns_cmd.start(m_refs, handle, host, srv, port))
             {
                 send_response(handle, 400U, "Bad Request", "application/json",
                               "{\"ok\":false,\"error\":\"dns_start_failed\"}");
