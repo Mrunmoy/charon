@@ -39,6 +39,11 @@ Full measured tables (all 18 ARM Cortex-M4F archives, caller-owned instance `siz
 | **ICMPv4 Echo 64 B (full stack)** | 98.6 ns (10.14 M pkt/s) | **85.9 ns (11.64 M pkt/s)** | `lwIP` 1.15× faster (12.7 ns) |
 | **ARP Request → Reply (full stack)** | 82.4 ns (12.14 M pkt/s) | **58.1 ns (17.23 M pkt/s)** | `lwIP` 1.42× faster (24.3 ns) |
 
+### Physical Embedded Ethernet Qualification
+
+Charon's production stack is physically qualified over real 100 Mbps Ethernet controllers on **NUCLEO-F746ZG** (STM32F746ZG Cortex-M7 @ 216 MHz, bare-metal + FreeRTOS + ThreadX + Zephyr) and **PYNQ-Z2** (Zynq-7020 Cortex-A9 @ 650 MHz, bare-metal GEM0) with caches enabled, hardware DMA rings, dual-stack IPv4/IPv6, Mbed TLS 3.6 (TLS 1.2/1.3), and zero dynamic heap allocation: **22/22** protocol & wire-level tests passing on both boards, **98.58 Mbps** (STM32F746) / **189.69 Mbps** (PYNQ-Z2) full-duplex TCP echo throughput, and concurrent **8-hour (`28,800 s`) physical endurance campaigns** passing on both targets with **0 integrity errors, 0 leaks, 0 heap allocations, and 0 DMA ownership errors**. See **[docs/PHYSICAL_QUALIFICATION_REPORT.md](docs/PHYSICAL_QUALIFICATION_REPORT.md)** for full evidence.
+
+
 ## Architecture Overview
 
 ```mermaid
