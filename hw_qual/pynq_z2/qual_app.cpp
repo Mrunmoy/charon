@@ -994,9 +994,12 @@ void qual_app::send_http_response(charon::tcp::connection_handle handle, int sta
         status_code, reason, content_type, static_cast<unsigned>(body_len));
     if (hdr_n > 0)
     {
+        const std::size_t clamped =
+            (static_cast<std::size_t>(hdr_n) < sizeof(s_hdr)) ? static_cast<std::size_t>(hdr_n)
+                                                              : (sizeof(s_hdr) - 1U);
         (void)m_tcp4.send(m_nif, handle,
                           std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s_hdr),
-                                                        static_cast<std::size_t>(hdr_n)));
+                                                        clamped));
     }
     if (body != nullptr && body_len > 0U)
     {
@@ -1091,8 +1094,11 @@ void qual_app::handle_http_request(http_conn_slot& slot) noexcept
             static_cast<unsigned>(m_pool.exhausted_count()),
             static_cast<unsigned>(m_pool.available()),
             static_cast<unsigned>(m_pool.capacity()));
-        send_http_response(slot.handle, 200, "OK", "application/json", resp,
-                           (n > 0) ? static_cast<std::size_t>(n) : 0U);
+        const std::size_t resp_len =
+            (n <= 0) ? 0U
+                     : ((static_cast<std::size_t>(n) < sizeof(resp)) ? static_cast<std::size_t>(n)
+                                                                     : (sizeof(resp) - 1U));
+        send_http_response(slot.handle, 200, "OK", "application/json", resp, resp_len);
         slot.active = false;
         return;
     }
@@ -1111,7 +1117,9 @@ void qual_app::handle_http_request(http_conn_slot& slot) noexcept
         std::string_view server_sv{};
         std::string_view port_sv{};
         if (!extract_query_param(query, "host", host_sv) || host_sv.empty() ||
-            host_sv.size() >= m_dns_cmd.host.size())
+            host_sv.size() >= m_dns_cmd.host.size() ||
+            host_sv.find('"') != std::string_view::npos ||
+            host_sv.find('\\') != std::string_view::npos)
         {
             constexpr std::string_view bad = "{\"ok\":false,\"error\":\"missing_host\"}";
             send_http_response(slot.handle, 400, "Bad Request", "application/json", bad.data(),
@@ -1290,8 +1298,11 @@ void qual_app::finish_dns_cmd(bool ok, const charon::netif::ipv4_address& ip, in
             s.waiting_async = false;
         }
     }
-    send_http_response(h, 200, "OK", "application/json", resp,
-                       (n > 0) ? static_cast<std::size_t>(n) : 0U);
+    const std::size_t resp_len =
+        (n <= 0) ? 0U
+                 : ((static_cast<std::size_t>(n) < sizeof(resp)) ? static_cast<std::size_t>(n)
+                                                                 : (sizeof(resp) - 1U));
+    send_http_response(h, 200, "OK", "application/json", resp, resp_len);
 }
 
 void qual_app::finish_http_cli_cmd(bool ok, std::uint16_t status, std::size_t body_len,
@@ -1334,8 +1345,11 @@ void qual_app::finish_http_cli_cmd(bool ok, std::uint16_t status, std::size_t bo
             s.waiting_async = false;
         }
     }
-    send_http_response(h, 200, "OK", "application/json", resp,
-                       (n > 0) ? static_cast<std::size_t>(n) : 0U);
+    const std::size_t resp_len =
+        (n <= 0) ? 0U
+                 : ((static_cast<std::size_t>(n) < sizeof(resp)) ? static_cast<std::size_t>(n)
+                                                                 : (sizeof(resp) - 1U));
+    send_http_response(h, 200, "OK", "application/json", resp, resp_len);
 }
 
 void qual_app::service_async_cmds(std::uint64_t now_ms) noexcept
@@ -1347,6 +1361,10 @@ void qual_app::service_async_cmds(std::uint64_t now_ms) noexcept
     if (m_http_cli.active && now_ms >= m_http_cli.deadline_ms)
     {
         finish_http_cli_cmd(false, 0U, 0U, "timeout");
+    }
+    if (m_https_srv_active && m_https_srv_deadline_ms != 0ULL && now_ms >= m_https_srv_deadline_ms)
+    {
+        reset_https_server();
     }
 }
 
@@ -1462,10 +1480,10 @@ void qual_app::https_cli_obs::on_tcp_connected(charon::tcp::connection_handle ha
     }
     m_app.m_https_cli_tls.reset();
     m_app.m_https_cli_transport.set_handle(handle);
-    // Allow self-signed test servers without hostname mismatch failure during qual tests.
+    // Verify host HTTPS server certificate chain against canonical kCaCertPem (SAN charon.test.local).
     const charon::tls::tls_config cfg{
-        std::string_view(m_app.m_http_cli.host.data(), m_app.m_http_cli.host_len),
-        false,
+        "charon.test.local",
+        true,
     };
     if (m_app.m_https_cli_tls.start_handshake(cfg) != charon::core::error::ok)
     {
@@ -1590,6 +1608,7 @@ void qual_app::reset_https_server() noexcept
         m_https_srv_handle = {};
     }
     m_https_srv_active = false;
+    m_https_srv_deadline_ms = 0ULL;
     m_https_srv_rx_len = 0U;
 }
 
@@ -1602,6 +1621,7 @@ void qual_app::https_srv_obs::on_tcp_connected(charon::tcp::connection_handle ha
         return;
     }
     m_app.m_https_srv_active = true;
+    m_app.m_https_srv_deadline_ms = m_app.m_clk.now_ms() + 10000ULL;
     m_app.m_https_srv_handle = handle;
     m_app.m_https_srv_rx_len = 0U;
     m_app.m_https_srv_tls.reset();
@@ -1685,40 +1705,44 @@ void qual_app::handle_https_request() noexcept
     const std::string_view body =
         (hdr_end != std::string_view::npos) ? raw.substr(hdr_end + 4U) : std::string_view{};
 
-    static char s_resp[2048U];
-    int resp_len = 0;
+    static char s_hdr[256U];
+    static char s_json[1536U];
+    const char* content_type = "application/json";
+    const std::uint8_t* payload_ptr = nullptr;
+    std::size_t payload_len = 0U;
 
     if (raw.starts_with("POST /echo "))
     {
-        resp_len = std::snprintf(
-            s_resp, sizeof(s_resp),
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: application/octet-stream\r\n"
-            "Content-Length: %u\r\n"
-            "Connection: close\r\n\r\n%.*s",
-            static_cast<unsigned>(body.size()), static_cast<int>(body.size()), body.data());
+        content_type = "application/octet-stream";
+        payload_ptr = reinterpret_cast<const std::uint8_t*>(body.data());
+        payload_len = body.size();
     }
     else
     {
-        static char s_json[1536U];
-        const std::size_t jn = format_status_json(s_json, sizeof(s_json));
-        resp_len = std::snprintf(
-            s_resp, sizeof(s_resp),
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: application/json\r\n"
-            "Content-Length: %u\r\n"
-            "Connection: close\r\n\r\n%.*s",
-            static_cast<unsigned>(jn), static_cast<int>(jn), s_json);
+        payload_len = format_status_json(s_json, sizeof(s_json));
+        payload_ptr = reinterpret_cast<const std::uint8_t*>(s_json);
     }
 
-    if (resp_len > 0)
+    const int hdr_n = std::snprintf(
+        s_hdr, sizeof(s_hdr),
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: %s\r\n"
+        "Content-Length: %u\r\n"
+        "Connection: close\r\n\r\n",
+        content_type, static_cast<unsigned>(payload_len));
+
+    if (hdr_n > 0)
     {
-        const std::size_t n =
-            (static_cast<std::size_t>(resp_len) < sizeof(s_resp))
-                ? static_cast<std::size_t>(resp_len)
-                : (sizeof(s_resp) - 1U);
+        const std::size_t clamped_hdr =
+            (static_cast<std::size_t>(hdr_n) < sizeof(s_hdr)) ? static_cast<std::size_t>(hdr_n)
+                                                              : (sizeof(s_hdr) - 1U);
+        (void)m_https_srv_tls.write_plaintext(std::span<const std::uint8_t>(
+            reinterpret_cast<const std::uint8_t*>(s_hdr), clamped_hdr));
+    }
+    if (payload_ptr != nullptr && payload_len > 0U)
+    {
         (void)m_https_srv_tls.write_plaintext(
-            std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s_resp), n));
+            std::span<const std::uint8_t>(payload_ptr, payload_len));
     }
     (void)m_https_srv_tls.close_notify();
     reset_https_server();

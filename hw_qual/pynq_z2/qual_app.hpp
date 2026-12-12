@@ -315,6 +315,7 @@ private:
     charon::tls::mbedtls_session m_https_srv_tls;
     charon::tcp::connection_handle m_https_srv_handle{};
     bool m_https_srv_active{false};
+    std::uint64_t m_https_srv_deadline_ms{0ULL};
     std::array<char, 2048U> m_https_srv_rx{};
     std::size_t m_https_srv_rx_len{0U};
 
