@@ -37,10 +37,12 @@ DEFAULT_DNS_NAME = "charon.test.local"
 DEFAULT_DNS_PORT = 5353
 DEFAULT_HTTP_PORT = 8088
 DEFAULT_HTTPS_PORT = 8443
-DEFAULT_BOARD_HTTP_PORT = 80
+DEFAULT_BOARD_HTTP_PORT = 8080
 DEFAULT_BOARD_HTTPS_PORT = 8443
-DEFAULT_BOARD_TCP_ECHO_PORT = 7000
-DEFAULT_BOARD_UDP_ECHO_PORT = 7001
+DEFAULT_BOARD_UDP_ECHO_PORT = 9000
+DEFAULT_BOARD_TCP_ECHO_PORT = 9001
+DEFAULT_BOARD_TCP_SINK_PORT = 9002
+DEFAULT_BOARD_TCP_SOURCE_PORT = 9003
 DEFAULT_VIRTUAL_PEER_IP4 = "192.168.8.249"
 DEFAULT_VIRTUAL_PEER_MAC = "02:43:48:52:4e:01"
 DEFAULT_DOCKER_IMAGE = "charon-netlab:latest"
@@ -266,20 +268,27 @@ def extract_telemetry_fields(status: Dict[str, Any]) -> Dict[str, Any]:
         "ip6_global": pick("ip6_global", "ipv6_global", "slaac_ip", "ip6_slaac"),
         "dhcp_bound": pick("dhcp_bound", "dhcp_ok", "dhcp_lease_active"),
         "link_up": pick("link_up", "phy_link_up"),
-        "pkt_proc_cycles": pick("pkt_proc_cycles", "rx_proc_cycles", "pkt_cycles"),
-        "cache_maint_cycles": pick("cache_maint_cycles", "cache_cycles"),
-        "dma_cycles": pick("dma_cycles", "eth_dma_cycles"),
-        "cpu_pct": pick("cpu_pct", "cpu_load_pct", "cpu_utilization"),
+        "pkt_proc_cycles": pick("pkt_proc_avg_cycles", "pkt_proc_cycles", "rx_proc_cycles", "pkt_cycles"),
+        "pkt_proc_max_cycles": pick("pkt_proc_max_cycles"),
+        "cache_maint_cycles": pick("cache_maint_avg_cycles", "cache_maint_cycles", "cache_cycles"),
+        "dma_cycles": pick("dma_rx_avg_cycles", "dma_cycles", "eth_dma_cycles"),
+        "cpu_pct": pick("cpu_busy_pct", "cpu_pct", "cpu_load_pct", "cpu_utilization"),
         "pool_free": pick("pool_free", "pbuf_free", "buf_free"),
+        "pool_min_free": pick("pool_min_free"),
         "pool_total": pick("pool_total", "pbuf_total", "buf_total"),
+        "pool_exhausted": pick("pool_exhausted"),
         "pool_util_pct": pick("pool_util_pct", "pool_utilization"),
         "stack_hwm_bytes": pick("stack_hwm_bytes", "stack_hwm", "max_stack_bytes"),
+        "stack_total_bytes": pick("stack_total_bytes"),
         "heap_alloc_count": pick("heap_alloc_count", "heap_allocs", "malloc_count", default=0),
-        "active_tcp": pick("active_tcp", "tcp_active", "tcp_connections"),
-        "rx_packets": pick("rx_packets", "rx_pkts"),
-        "tx_packets": pick("tx_packets", "tx_pkts"),
+        "dma_ownership_errors": pick("dma_ownership_errors", default=0),
+        "active_tcp": pick("tcp_active", "active_tcp", "tcp_connections"),
+        "tcp_retransmits": pick("tcp_retransmits"),
+        "rx_packets": pick("rx_frames", "rx_packets", "rx_pkts"),
+        "tx_packets": pick("tx_frames", "tx_packets", "tx_pkts"),
         "rx_drops": pick("rx_drops", "drops"),
-        "link_bounces": pick("link_bounces", "link_down_count"),
+        "ipv4_reasm_ok": pick("ipv4_reasm_ok"),
+        "link_bounces": pick("link_drops", "link_bounces", "link_down_count"),
         "last_link_recovery_ms": pick("last_link_recovery_ms", "link_recovery_ms"),
     }
 

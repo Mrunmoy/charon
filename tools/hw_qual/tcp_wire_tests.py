@@ -18,6 +18,7 @@ Safety guarantees:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import ipaddress
 import json
 import os
@@ -27,6 +28,7 @@ import struct
 import subprocess
 import sys
 import time
+import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -40,6 +42,17 @@ TCP_SYN = 0x02
 TCP_RST = 0x04
 TCP_PSH = 0x08
 TCP_ACK = 0x10
+
+SOL_PACKET = 263
+PACKET_ADD_MEMBERSHIP = 1
+PACKET_MR_PROMISC = 1
+
+
+def _enable_promisc(sock: socket.socket, iface: str) -> None:
+    """Enable temporary promiscuous mode on AF_PACKET socket (reverted automatically on close)."""
+    ifindex = socket.if_nametoindex(iface)
+    mreq = struct.pack("IHH8s", ifindex, PACKET_MR_PROMISC, 0, b"")
+    sock.setsockopt(SOL_PACKET, PACKET_ADD_MEMBERSHIP, mreq)
 
 
 def mac_str_to_bytes(mac: str) -> bytes:
@@ -300,6 +313,7 @@ class RawTcpSession:
         self._ip_id = random.randint(1, 0xFFFF)
         self._sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ALL))
         self._sock.bind((self.iface, 0))
+        _enable_promisc(self._sock, self.iface)
         self._sock.settimeout(0.1)
 
     def close_socket(self) -> None:
@@ -642,6 +656,569 @@ def run_tcp_zero_window_test(
         sess.close_socket()
 
 
+# --- Physical-Wire Unicast IPv6 Tests (NDP, ICMPv6, UDPv6, TCPv6) ---
+
+_FRAME_MAGIC = b"CHRN"
+_FRAME_HDR_FMT = "!4sII"
+_FRAME_HDR_SIZE = struct.calcsize(_FRAME_HDR_FMT)
+_FRAME_TRL_FMT = "!I"
+_FRAME_TRL_SIZE = struct.calcsize(_FRAME_TRL_FMT)
+_FRAME_OVERHEAD = _FRAME_HDR_SIZE + _FRAME_TRL_SIZE
+
+
+def _wire_build_framed_packet(seq: int, payload_len: int) -> bytes:
+    out = bytearray()
+    counter = 0
+    while len(out) < payload_len:
+        out.extend(hashlib.sha256(struct.pack("!II", (0xC4A204 ^ seq) & 0xFFFFFFFF, counter)).digest())
+        counter += 1
+    payload = bytes(out[:payload_len])
+    body = struct.pack(_FRAME_HDR_FMT, _FRAME_MAGIC, seq & 0xFFFFFFFF, payload_len) + payload
+    crc = zlib.crc32(body) & 0xFFFFFFFF
+    return body + struct.pack(_FRAME_TRL_FMT, crc)
+
+
+def _wire_verify_framed_packet(data: bytes, expected_seq: int) -> Tuple[bool, str]:
+    if len(data) < _FRAME_OVERHEAD:
+        return False, f"short packet ({len(data)}B)"
+    magic, seq, plen = struct.unpack(_FRAME_HDR_FMT, data[:_FRAME_HDR_SIZE])
+    if magic != _FRAME_MAGIC:
+        return False, f"bad magic {magic!r}"
+    if len(data) != _FRAME_OVERHEAD + plen:
+        return False, f"len mismatch ({len(data)} != {_FRAME_OVERHEAD + plen})"
+    if seq != (expected_seq & 0xFFFFFFFF):
+        return False, f"seq mismatch ({seq} != {expected_seq})"
+    exp_crc = struct.unpack(_FRAME_TRL_FMT, data[-_FRAME_TRL_SIZE:])[0]
+    act_crc = zlib.crc32(data[:-_FRAME_TRL_SIZE]) & 0xFFFFFFFF
+    if act_crc != exp_crc:
+        return False, f"crc32 mismatch (0x{act_crc:08x} != 0x{exp_crc:08x})"
+    return True, "ok"
+
+
+def _ipv6_pseudo_checksum(src_ip6_b: bytes, dst_ip6_b: bytes, next_hdr: int, payload: bytes) -> int:
+    pseudo = struct.pack("!16s16sI3xB", src_ip6_b, dst_ip6_b, len(payload), next_hdr)
+    return inet_checksum(pseudo + payload)
+
+
+def build_ipv6_eth_frame(
+    src_mac: bytes,
+    dst_mac: bytes,
+    src_ip6: str,
+    dst_ip6: str,
+    next_hdr: int,
+    payload: bytes,
+    hop_limit: int = 64,
+) -> bytes:
+    """Build a unicast Ethernet + IPv6 frame."""
+    src_b = ipaddress.IPv6Address(src_ip6).packed
+    dst_b = ipaddress.IPv6Address(dst_ip6).packed
+    ip6_hdr = struct.pack("!IHBB16s16s", 0x60000000, len(payload), next_hdr, hop_limit, src_b, dst_b)
+    eth_hdr = struct.pack("!6s6sH", dst_mac, src_mac, ETH_P_IPV6)
+    return eth_hdr + ip6_hdr + payload
+
+
+def build_ndp_ns_frame(
+    src_mac: bytes,
+    dst_mac: bytes,
+    src_ip6: str,
+    dst_ip6: str,
+    target_ip6: str,
+) -> bytes:
+    """Build a unicast ICMPv6 Neighbor Solicitation (Type 135) with SLLA option."""
+    src_b = ipaddress.IPv6Address(src_ip6).packed
+    dst_b = ipaddress.IPv6Address(dst_ip6).packed
+    tgt_b = ipaddress.IPv6Address(target_ip6).packed
+    opt_slla = struct.pack("!BB6s", 1, 1, src_mac)
+    body_no_csum = struct.pack("!BBHI16s", 135, 0, 0, 0, tgt_b) + opt_slla
+    csum = _ipv6_pseudo_checksum(src_b, dst_b, 58, body_no_csum)
+    icmp = struct.pack("!BBHI16s", 135, 0, csum, 0, tgt_b) + opt_slla
+    return build_ipv6_eth_frame(src_mac, dst_mac, src_ip6, dst_ip6, 58, icmp, hop_limit=255)
+
+
+def build_ndp_na_frame(
+    src_mac: bytes,
+    dst_mac: bytes,
+    src_ip6: str,
+    dst_ip6: str,
+    target_ip6: str,
+) -> bytes:
+    """Build a unicast ICMPv6 Neighbor Advertisement (Type 136, Solicited+Override) with TLLA option."""
+    src_b = ipaddress.IPv6Address(src_ip6).packed
+    dst_b = ipaddress.IPv6Address(dst_ip6).packed
+    tgt_b = ipaddress.IPv6Address(target_ip6).packed
+    flags = 0x60000000  # Solicited (S) + Override (O)
+    opt_tlla = struct.pack("!BB6s", 2, 1, src_mac)
+    body_no_csum = struct.pack("!BBHI16s", 136, 0, 0, flags, tgt_b) + opt_tlla
+    csum = _ipv6_pseudo_checksum(src_b, dst_b, 58, body_no_csum)
+    icmp = struct.pack("!BBHI16s", 136, 0, csum, flags, tgt_b) + opt_tlla
+    return build_ipv6_eth_frame(src_mac, dst_mac, src_ip6, dst_ip6, 58, icmp, hop_limit=255)
+
+
+def build_icmpv6_echo_frame(
+    src_mac: bytes,
+    dst_mac: bytes,
+    src_ip6: str,
+    dst_ip6: str,
+    ident: int,
+    seq: int,
+    payload: bytes,
+) -> bytes:
+    """Build a unicast ICMPv6 Echo Request (Type 128)."""
+    src_b = ipaddress.IPv6Address(src_ip6).packed
+    dst_b = ipaddress.IPv6Address(dst_ip6).packed
+    body_no_csum = struct.pack("!BBHHH", 128, 0, 0, ident & 0xFFFF, seq & 0xFFFF) + payload
+    csum = _ipv6_pseudo_checksum(src_b, dst_b, 58, body_no_csum)
+    icmp = struct.pack("!BBHHH", 128, 0, csum, ident & 0xFFFF, seq & 0xFFFF) + payload
+    return build_ipv6_eth_frame(src_mac, dst_mac, src_ip6, dst_ip6, 58, icmp, hop_limit=64)
+
+
+def build_udpv6_frame(
+    src_mac: bytes,
+    dst_mac: bytes,
+    src_ip6: str,
+    dst_ip6: str,
+    src_port: int,
+    dst_port: int,
+    payload: bytes,
+) -> bytes:
+    """Build a unicast Ethernet + IPv6 + UDP frame."""
+    src_b = ipaddress.IPv6Address(src_ip6).packed
+    dst_b = ipaddress.IPv6Address(dst_ip6).packed
+    udp_len = 8 + len(payload)
+    udp_no_csum = struct.pack("!HHHH", src_port, dst_port, udp_len, 0) + payload
+    csum = _ipv6_pseudo_checksum(src_b, dst_b, 17, udp_no_csum)
+    if csum == 0:
+        csum = 0xFFFF
+    udp = struct.pack("!HHHH", src_port, dst_port, udp_len, csum) + payload
+    return build_ipv6_eth_frame(src_mac, dst_mac, src_ip6, dst_ip6, 17, udp, hop_limit=64)
+
+
+def build_tcpv6_frame(
+    src_mac: bytes,
+    dst_mac: bytes,
+    src_ip6: str,
+    dst_ip6: str,
+    src_port: int,
+    dst_port: int,
+    seq: int,
+    ack: int,
+    flags: int,
+    window: int,
+    payload: bytes = b"",
+) -> bytes:
+    """Build a unicast Ethernet + IPv6 + TCP frame."""
+    src_b = ipaddress.IPv6Address(src_ip6).packed
+    dst_b = ipaddress.IPv6Address(dst_ip6).packed
+    tcp_no_csum = struct.pack(
+        "!HHIIBBHHH",
+        src_port,
+        dst_port,
+        seq & 0xFFFFFFFF,
+        ack & 0xFFFFFFFF,
+        (5 << 4),
+        flags & 0x3F,
+        window & 0xFFFF,
+        0,
+        0,
+    )
+    csum = _ipv6_pseudo_checksum(src_b, dst_b, 6, tcp_no_csum + payload)
+    tcp = (
+        struct.pack(
+            "!HHIIBBHHH",
+            src_port,
+            dst_port,
+            seq & 0xFFFFFFFF,
+            ack & 0xFFFFFFFF,
+            (5 << 4),
+            flags & 0x3F,
+            window & 0xFFFF,
+            csum,
+            0,
+        )
+        + payload
+    )
+    return build_ipv6_eth_frame(src_mac, dst_mac, src_ip6, dst_ip6, 6, tcp, hop_limit=64)
+
+
+class RawIpv6Session:
+    """Targeted unicast IPv6 raw-socket session with automatic NDP NS->NA responder."""
+
+    def __init__(
+        self,
+        iface: str,
+        target_mac: str,
+        target_ip6: str,
+        virtual_mac: str = "02:43:48:52:4e:02",
+        virtual_ip6_ll: str = "fe80::43:48ff:fe52:4e02",
+        virtual_ip6_ula: str = "fd43:4852:4e00::249",
+    ) -> None:
+        self.iface = iface
+        self.target_mac_b = mac_str_to_bytes(target_mac)
+        self.target_ip6 = str(ipaddress.IPv6Address(target_ip6))
+        self.virtual_mac_b = mac_str_to_bytes(virtual_mac)
+        self.virtual_ip6_ll = str(ipaddress.IPv6Address(virtual_ip6_ll))
+        self.virtual_ip6_ula = str(ipaddress.IPv6Address(virtual_ip6_ula))
+        # Match address scope of target (link-local vs ULA)
+        self.src_ip6 = (
+            self.virtual_ip6_ll
+            if self.target_ip6.lower().startswith("fe80:")
+            else self.virtual_ip6_ula
+        )
+        self._my_ips = {self.virtual_ip6_ll, self.virtual_ip6_ula}
+        self._sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ALL))
+        self._sock.bind((self.iface, 0))
+        _enable_promisc(self._sock, self.iface)
+        self._sock.settimeout(0.1)
+
+    def close(self) -> None:
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+    def send(self, frame: bytes) -> None:
+        self._sock.send(frame)
+
+    def _parse_ipv6_frame(self, frame: bytes) -> Optional[Dict[str, Any]]:
+        if len(frame) < 14 + 40:
+            return None
+        eth_type = struct.unpack("!H", frame[12:14])[0]
+        if eth_type != ETH_P_IPV6:
+            return None
+        if (frame[14] >> 4) != 6:
+            return None
+        plen = struct.unpack("!H", frame[18:20])[0]
+        nh = frame[20]
+        src_ip = str(ipaddress.IPv6Address(frame[22:38]))
+        dst_ip = str(ipaddress.IPv6Address(frame[38:54]))
+        end = 54 + plen
+        if end > len(frame):
+            return None
+        return {
+            "src_mac": frame[6:12],
+            "dst_mac": frame[0:6],
+            "src_ip": src_ip,
+            "dst_ip": dst_ip,
+            "next_hdr": nh,
+            "payload": frame[54:end],
+        }
+
+    def _maybe_answer_ndp_ns(self, pkt: Dict[str, Any]) -> bool:
+        """If the target board sends an NS asking for our virtual IPv6, answer unicast NA."""
+        if pkt["next_hdr"] != 58 or len(pkt["payload"]) < 24:
+            return False
+        icmp_type = pkt["payload"][0]
+        if icmp_type != 135:  # Neighbor Solicitation
+            return False
+        if pkt["src_mac"] != self.target_mac_b:
+            return False
+        target = str(ipaddress.IPv6Address(pkt["payload"][8:24]))
+        if target in self._my_ips:
+            na = build_ndp_na_frame(
+                src_mac=self.virtual_mac_b,
+                dst_mac=self.target_mac_b,
+                src_ip6=target,
+                dst_ip6=pkt["src_ip"],
+                target_ip6=target,
+            )
+            self.send(na)
+            return True
+        return False
+
+    def recv_ipv6(self, timeout: float = 2.0, next_hdr: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            rem = max(0.01, min(0.1, deadline - time.monotonic()))
+            self._sock.settimeout(rem)
+            try:
+                frame = self._sock.recv(65535)
+            except socket.timeout:
+                continue
+            pkt = self._parse_ipv6_frame(frame)
+            if pkt is None:
+                continue
+            if self._maybe_answer_ndp_ns(pkt):
+                continue
+            if pkt["src_mac"] != self.target_mac_b:
+                continue
+            if pkt["dst_ip"] not in self._my_ips:
+                continue
+            if next_hdr is not None and pkt["next_hdr"] != next_hdr:
+                continue
+            return pkt
+        return None
+
+
+def run_ndp_ns_test(iface: str, target_mac: str, target_ip6: str) -> Dict[str, Any]:
+    """Verify NDP Neighbor Solicitation -> Neighbor Advertisement over physical wire."""
+    sess = RawIpv6Session(iface, target_mac, target_ip6)
+    try:
+        ns = build_ndp_ns_frame(
+            src_mac=sess.virtual_mac_b,
+            dst_mac=sess.target_mac_b,
+            src_ip6=sess.src_ip6,
+            dst_ip6=sess.target_ip6,
+            target_ip6=sess.target_ip6,
+        )
+        t0 = time.monotonic()
+        sess.send(ns)
+        deadline = t0 + 2.5
+        while time.monotonic() < deadline:
+            pkt = sess.recv_ipv6(timeout=max(0.1, deadline - time.monotonic()), next_hdr=58)
+            if pkt is None or len(pkt["payload"]) < 24:
+                continue
+            if pkt["payload"][0] == 136:  # Neighbor Advertisement
+                na_target = str(ipaddress.IPv6Address(pkt["payload"][8:24]))
+                if na_target == sess.target_ip6:
+                    rtt_ms = round((time.monotonic() - t0) * 1000.0, 3)
+                    return {
+                        "test": "ndp_ns_na_wire",
+                        "passed": True,
+                        "target_ip6": sess.target_ip6,
+                        "replied_mac": mac_bytes_to_str(pkt["src_mac"]),
+                        "rtt_ms": rtt_ms,
+                        "reason": "ok",
+                    }
+        return {
+            "test": "ndp_ns_na_wire",
+            "passed": False,
+            "target_ip6": sess.target_ip6,
+            "reason": "timeout waiting for Neighbor Advertisement",
+        }
+    finally:
+        sess.close()
+
+
+def run_icmpv6_echo_test(
+    iface: str, target_mac: str, target_ip6: str, count: int = 5
+) -> Dict[str, Any]:
+    """Verify ICMPv6 Echo Request -> Echo Reply over physical wire."""
+    sess = RawIpv6Session(iface, target_mac, target_ip6)
+    ident = random.randint(1, 0xFFFF)
+    rtts: List[float] = []
+    rx = 0
+    try:
+        for seq in range(1, count + 1):
+            payload = f"CHARON-ICMP6-{seq:04d}".encode("ascii") + b"X" * 32
+            frame = build_icmpv6_echo_frame(
+                src_mac=sess.virtual_mac_b,
+                dst_mac=sess.target_mac_b,
+                src_ip6=sess.src_ip6,
+                dst_ip6=sess.target_ip6,
+                ident=ident,
+                seq=seq,
+                payload=payload,
+            )
+            t0 = time.monotonic()
+            sess.send(frame)
+            deadline = t0 + 2.0
+            while time.monotonic() < deadline:
+                pkt = sess.recv_ipv6(timeout=max(0.1, deadline - time.monotonic()), next_hdr=58)
+                if pkt is None or len(pkt["payload"]) < 8:
+                    continue
+                if pkt["payload"][0] == 129:  # Echo Reply
+                    r_id, r_seq = struct.unpack("!HH", pkt["payload"][4:8])
+                    if r_id == ident and r_seq == seq and pkt["payload"][8:] == payload:
+                        rtts.append(round((time.monotonic() - t0) * 1000.0, 3))
+                        rx += 1
+                        break
+        passed = rx == count
+        return {
+            "test": "icmpv6_echo_wire",
+            "passed": passed,
+            "target_ip6": sess.target_ip6,
+            "src_ip6": sess.src_ip6,
+            "tx": count,
+            "rx": rx,
+            "rtts_ms": rtts,
+            "reason": "ok" if passed else f"received {rx}/{count} echo replies",
+        }
+    finally:
+        sess.close()
+
+
+def run_udpv6_echo_test(
+    iface: str,
+    target_mac: str,
+    target_ip6: str,
+    target_port: int = 9000,
+    sizes: Tuple[int, ...] = (64, 512),
+    count_per_size: int = 5,
+) -> Dict[str, Any]:
+    """Verify UDPv6 echo with seq+CRC32 integrity over physical wire."""
+    sess = RawIpv6Session(iface, target_mac, target_ip6)
+    local_port = random.randint(41000, 59000)
+    sent = 0
+    ok_cnt = 0
+    corrupt = 0
+    rtts: List[float] = []
+    seq = 1
+    try:
+        for sz in sizes:
+            plen = max(1, sz - _FRAME_OVERHEAD)
+            for _ in range(count_per_size):
+                body = _wire_build_framed_packet(seq, plen)
+                frame = build_udpv6_frame(
+                    src_mac=sess.virtual_mac_b,
+                    dst_mac=sess.target_mac_b,
+                    src_ip6=sess.src_ip6,
+                    dst_ip6=sess.target_ip6,
+                    src_port=local_port,
+                    dst_port=target_port,
+                    payload=body,
+                )
+                t0 = time.monotonic()
+                sess.send(frame)
+                sent += 1
+                deadline = t0 + 2.0
+                while time.monotonic() < deadline:
+                    pkt = sess.recv_ipv6(timeout=max(0.1, deadline - time.monotonic()), next_hdr=17)
+                    if pkt is None or len(pkt["payload"]) < 8:
+                        continue
+                    sp, dp, ulen, _ = struct.unpack("!HHHH", pkt["payload"][:8])
+                    if sp == target_port and dp == local_port:
+                        echo_body = pkt["payload"][8:ulen]
+                        rtts.append(round((time.monotonic() - t0) * 1000.0, 3))
+                        valid, _ = _wire_verify_framed_packet(echo_body, expected_seq=seq)
+                        if valid:
+                            ok_cnt += 1
+                        else:
+                            corrupt += 1
+                        break
+                seq += 1
+        passed = ok_cnt == sent and corrupt == 0
+        return {
+            "test": "udpv6_echo_wire",
+            "passed": passed,
+            "target_ip6": sess.target_ip6,
+            "target_port": target_port,
+            "sent": sent,
+            "ok": ok_cnt,
+            "corrupt": corrupt,
+            "rtts_ms": rtts,
+            "reason": "ok" if passed else f"{ok_cnt}/{sent} OK, corrupt={corrupt}",
+        }
+    finally:
+        sess.close()
+
+
+def run_tcpv6_echo_test(
+    iface: str,
+    target_mac: str,
+    target_ip6: str,
+    target_port: int = 9001,
+    sizes: Tuple[int, ...] = (64, 512, 1024),
+) -> Dict[str, Any]:
+    """Verify TCPv6 3-way handshake, framed echo with seq+CRC32, and FIN teardown over physical wire."""
+    sess = RawIpv6Session(iface, target_mac, target_ip6)
+    local_port = random.randint(41000, 59000)
+    seq = random.randint(100000, 0x7FFFFFFF)
+    ack = 0
+
+    def send_tcp(flags: int, payload: bytes = b"", window: int = 8192) -> None:
+        frame = build_tcpv6_frame(
+            src_mac=sess.virtual_mac_b,
+            dst_mac=sess.target_mac_b,
+            src_ip6=sess.src_ip6,
+            dst_ip6=sess.target_ip6,
+            src_port=local_port,
+            dst_port=target_port,
+            seq=seq,
+            ack=ack,
+            flags=flags,
+            window=window,
+            payload=payload,
+        )
+        sess.send(frame)
+
+    def recv_tcp(timeout: float = 2.5) -> Optional[Dict[str, Any]]:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            pkt = sess.recv_ipv6(timeout=max(0.05, deadline - time.monotonic()), next_hdr=6)
+            if pkt is None or len(pkt["payload"]) < 20:
+                continue
+            sp, dp, s_seq, s_ack, off_res, flg, win, _, _ = struct.unpack("!HHIIBBHHH", pkt["payload"][:20])
+            if sp != target_port or dp != local_port:
+                continue
+            hlen = (off_res >> 4) * 4
+            return {
+                "seq": s_seq,
+                "ack": s_ack,
+                "flags": flg,
+                "window": win,
+                "payload": pkt["payload"][hlen:],
+            }
+        return None
+
+    try:
+        # 3-way handshake
+        send_tcp(TCP_SYN)
+        syn_ack = recv_tcp(timeout=3.0)
+        if syn_ack is None:
+            return {"test": "tcpv6_echo_wire", "passed": False, "reason": "timeout waiting for SYN-ACK"}
+        if (syn_ack["flags"] & (TCP_SYN | TCP_ACK)) != (TCP_SYN | TCP_ACK):
+            return {"test": "tcpv6_echo_wire", "passed": False, "reason": f"unexpected flags 0x{syn_ack['flags']:02x}"}
+        seq = (seq + 1) & 0xFFFFFFFF
+        ack = (syn_ack["seq"] + 1) & 0xFFFFFFFF
+        send_tcp(TCP_ACK)
+
+        ok_cnt = 0
+        corrupt = 0
+        rtts: List[float] = []
+        for idx, sz in enumerate(sizes, start=1):
+            plen = max(1, sz - _FRAME_OVERHEAD)
+            body = _wire_build_framed_packet(idx, plen)
+            t0 = time.monotonic()
+            send_tcp(TCP_PSH | TCP_ACK, payload=body)
+            seq = (seq + len(body)) & 0xFFFFFFFF
+
+            received = bytearray()
+            deadline = t0 + 3.0
+            while len(received) < len(body) and time.monotonic() < deadline:
+                seg = recv_tcp(timeout=max(0.1, deadline - time.monotonic()))
+                if seg is None:
+                    break
+                if seg["flags"] & TCP_RST:
+                    return {"test": "tcpv6_echo_wire", "passed": False, "reason": "received RST"}
+                if seg["payload"]:
+                    if seg["seq"] == ack:
+                        received.extend(seg["payload"])
+                        ack = (ack + len(seg["payload"])) & 0xFFFFFFFF
+                    send_tcp(TCP_ACK)
+            rtts.append(round((time.monotonic() - t0) * 1000.0, 3))
+            valid, _ = _wire_verify_framed_packet(bytes(received), expected_seq=idx)
+            if valid:
+                ok_cnt += 1
+            else:
+                corrupt += 1
+
+        # Graceful FIN teardown
+        send_tcp(TCP_FIN | TCP_ACK)
+        seq = (seq + 1) & 0xFFFFFFFF
+        fin_resp = recv_tcp(timeout=1.5)
+        fin_clean = False
+        if fin_resp and (fin_resp["flags"] & TCP_FIN):
+            ack = (fin_resp["seq"] + len(fin_resp["payload"]) + 1) & 0xFFFFFFFF
+            send_tcp(TCP_ACK)
+            fin_clean = True
+
+        passed = ok_cnt == len(sizes) and corrupt == 0
+        return {
+            "test": "tcpv6_echo_wire",
+            "passed": passed,
+            "target_ip6": sess.target_ip6,
+            "target_port": target_port,
+            "frames": len(sizes),
+            "ok": ok_cnt,
+            "corrupt": corrupt,
+            "fin_teardown_clean": fin_clean,
+            "rtts_ms": rtts,
+            "reason": "ok" if passed else f"{ok_cnt}/{len(sizes)} frames OK, corrupt={corrupt}",
+        }
+    finally:
+        sess.close()
+
+
 def run_wire_test_via_docker(
     subcommand: str,
     docker_image: str,
@@ -694,6 +1271,29 @@ def main() -> int:
     p_slaac.add_argument("--target-ip6-ll", required=True)
     p_slaac.add_argument("--prefix", default="fd43:4852:4e00::")
 
+    p_ndp = sub.add_parser("ndp-ns", help="Verify NDP NS -> NA over physical wire.")
+    p_ndp.add_argument("--iface", required=True)
+    p_ndp.add_argument("--target-mac", required=True)
+    p_ndp.add_argument("--target-ip6", required=True)
+
+    p_icmp6 = sub.add_parser("icmpv6-echo", help="Verify ICMPv6 Echo over physical wire.")
+    p_icmp6.add_argument("--iface", required=True)
+    p_icmp6.add_argument("--target-mac", required=True)
+    p_icmp6.add_argument("--target-ip6", required=True)
+    p_icmp6.add_argument("--count", type=int, default=5)
+
+    p_udp6 = sub.add_parser("udpv6-echo", help="Verify UDPv6 Echo with seq+CRC32 over physical wire.")
+    p_udp6.add_argument("--iface", required=True)
+    p_udp6.add_argument("--target-mac", required=True)
+    p_udp6.add_argument("--target-ip6", required=True)
+    p_udp6.add_argument("--target-port", type=int, default=9000)
+
+    p_tcp6 = sub.add_parser("tcpv6-echo", help="Verify TCPv6 handshake + echo + FIN over physical wire.")
+    p_tcp6.add_argument("--iface", required=True)
+    p_tcp6.add_argument("--target-mac", required=True)
+    p_tcp6.add_argument("--target-ip6", required=True)
+    p_tcp6.add_argument("--target-port", type=int, default=9001)
+
     for name in ("tcp-ooo", "tcp-rto", "tcp-zero-window", "all"):
         p = sub.add_parser(name, help=f"Run {name} wire test.")
         p.add_argument("--iface", required=True)
@@ -701,12 +1301,20 @@ def main() -> int:
         p.add_argument("--virtual-mac", default="02:43:48:52:4e:01")
         p.add_argument("--target-ip", required=True)
         p.add_argument("--target-mac", required=True)
-        p.add_argument("--target-port", type=int, default=7000)
+        p.add_argument("--target-port", type=int, default=9001)
 
     args = parser.parse_args()
 
     if args.cmd == "slaac":
         res = run_slaac_ra(args.iface, args.target_mac, args.target_ip6_ll, args.prefix)
+    elif args.cmd == "ndp-ns":
+        res = run_ndp_ns_test(args.iface, args.target_mac, args.target_ip6)
+    elif args.cmd == "icmpv6-echo":
+        res = run_icmpv6_echo_test(args.iface, args.target_mac, args.target_ip6, args.count)
+    elif args.cmd == "udpv6-echo":
+        res = run_udpv6_echo_test(args.iface, args.target_mac, args.target_ip6, args.target_port)
+    elif args.cmd == "tcpv6-echo":
+        res = run_tcpv6_echo_test(args.iface, args.target_mac, args.target_ip6, args.target_port)
     elif args.cmd == "tcp-ooo":
         res = run_tcp_ooo_test(
             args.iface, args.virtual_ip, args.virtual_mac, args.target_ip, args.target_mac, args.target_port

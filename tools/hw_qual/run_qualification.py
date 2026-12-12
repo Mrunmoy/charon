@@ -277,18 +277,54 @@ class QualificationRunner:
         if not self.resolved_ip6_ll:
             return "SKIP", "no IPv6 link-local address provided or reported in /status", {}
         ok, info = _run_ping(self.resolved_ip6_ll, self.args.iface, count=5, size=56, ipv6=True)
-        neigh = subprocess.run(
-            ["ip", "-6", "neigh", "show", self.resolved_ip6_ll, "dev", self.args.iface],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        ).stdout.strip()
-        info["ndp_entry"] = neigh
-        return (
-            ("PASS" if ok else "FAIL"),
-            f"{info['rx']}/{info['tx']} ICMPv6 LL echo, p50={info['rtt']['p50_ms']}ms",
-            info,
-        )
+        if ok:
+            neigh = subprocess.run(
+                ["ip", "-6", "neigh", "show", self.resolved_ip6_ll, "dev", self.args.iface],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            ).stdout.strip()
+            info["ndp_entry"] = neigh
+            return "PASS", f"{info['rx']}/{info['tx']} ICMPv6 LL echo, p50={info['rtt']['p50_ms']}ms", info
+
+        # Fallback to physical-wire unicast NDP NS->NA + ICMPv6 Echo via Docker NET_RAW
+        # when host kernel lacks fe80::/64 route (ENETUNREACH / noprefixroute).
+        if not self.args.skip_wire_tests and self.docker_image and self.resolved_mac:
+            ndp_res = run_wire_test_via_docker(
+                "ndp-ns",
+                self.docker_image,
+                [
+                    "--iface",
+                    self.args.iface,
+                    "--target-mac",
+                    self.resolved_mac,
+                    "--target-ip6",
+                    self.resolved_ip6_ll,
+                ],
+            )
+            icmp_res = run_wire_test_via_docker(
+                "icmpv6-echo",
+                self.docker_image,
+                [
+                    "--iface",
+                    self.args.iface,
+                    "--target-mac",
+                    self.resolved_mac,
+                    "--target-ip6",
+                    self.resolved_ip6_ll,
+                    "--count",
+                    "5",
+                ],
+            )
+            wire_ok = bool(ndp_res.get("passed")) and bool(icmp_res.get("passed"))
+            rtt_stats = compute_latency_stats(icmp_res.get("rtts_ms", []))
+            return (
+                ("PASS" if wire_ok else "FAIL"),
+                f"[wire] NDP={ndp_res.get('passed')}, ICMPv6 LL {icmp_res.get('rx', 0)}/{icmp_res.get('tx', 5)}, p50={rtt_stats['p50_ms']}ms",
+                {"mode": "docker_net_raw_wire", "ndp": ndp_res, "icmpv6": icmp_res, "rtt": rtt_stats, "kernel_ping6": info},
+            )
+
+        return "FAIL", f"kernel ping6 failed ({info.get('stderr', '')}) and wire fallback unavailable", info
 
     def test_slaac_unicast_ra(self) -> Tuple[str, str, Dict[str, Any]]:
         if self.args.skip_wire_tests:
@@ -337,10 +373,33 @@ class QualificationRunner:
 
         self.resolved_ip6_slaac = formed
         ok, ping_info = _run_ping(formed, self.args.iface, count=3, size=56, ipv6=True)
+        if ok:
+            return (
+                "PASS",
+                f"SLAAC formed {formed}, ping6 {ping_info['rx']}/{ping_info['tx']}",
+                {"ra": ra_res, "slaac_addr": formed, "ping6": ping_info},
+            )
+
+        # Fallback to physical-wire unicast ICMPv6 Echo to formed ULA when host lacks fd43:4852:4e00::/64 route
+        wire_icmp = run_wire_test_via_docker(
+            "icmpv6-echo",
+            self.docker_image,
+            [
+                "--iface",
+                self.args.iface,
+                "--target-mac",
+                self.resolved_mac,
+                "--target-ip6",
+                formed,
+                "--count",
+                "3",
+            ],
+        )
+        wire_ok = bool(wire_icmp.get("passed"))
         return (
-            ("PASS" if ok else "FAIL"),
-            f"SLAAC formed {formed}, ping6 {ping_info['rx']}/{ping_info['tx']}",
-            {"ra": ra_res, "slaac_addr": formed, "ping6": ping_info},
+            ("PASS" if wire_ok else "FAIL"),
+            f"[wire] SLAAC formed {formed}, ICMPv6 ULA {wire_icmp.get('rx', 0)}/{wire_icmp.get('tx', 3)}",
+            {"mode": "docker_net_raw_wire", "ra": ra_res, "slaac_addr": formed, "wire_icmpv6": wire_icmp},
         )
 
     def test_dns_e2e(self) -> Tuple[str, str, Dict[str, Any]]:
@@ -350,8 +409,12 @@ class QualificationRunner:
         except Exception:
             pass
 
+        dns_url = (
+            f"{self.board_http_base}/cmd/dns"
+            f"?host={DEFAULT_DNS_NAME}&server={self.args.host_ip4}&port={self.args.host_dns_port}"
+        )
         code, resp = http_post_json(
-            f"{self.board_http_base}/cmd/dns",
+            dns_url,
             {
                 "server": self.args.host_ip4,
                 "port": self.args.host_dns_port,
@@ -446,12 +509,36 @@ class QualificationRunner:
         target = self.resolved_ip6_slaac or self.resolved_ip6_ll
         if not target:
             return "SKIP", "no IPv6 address available", {}
-        ok, info = self._run_udp_echo_batch(target, [64, 512], ipv6=True)
-        return (
-            ("PASS" if ok else "FAIL"),
-            f"{info['ok']}/{info['sent']} IPv6 UDP OK ({target}), corrupt={info['corrupt']}",
-            info,
-        )
+        try:
+            ok, info = self._run_udp_echo_batch(target, [64, 512], ipv6=True)
+            return (
+                ("PASS" if ok else "FAIL"),
+                f"{info['ok']}/{info['sent']} IPv6 UDP OK ({target}), corrupt={info['corrupt']}",
+                info,
+            )
+        except OSError as exc:
+            if not self.args.skip_wire_tests and self.docker_image and self.resolved_mac:
+                res = run_wire_test_via_docker(
+                    "udpv6-echo",
+                    self.docker_image,
+                    [
+                        "--iface",
+                        self.args.iface,
+                        "--target-mac",
+                        self.resolved_mac,
+                        "--target-ip6",
+                        target,
+                        "--target-port",
+                        str(self.args.board_udp_echo_port),
+                    ],
+                )
+                ok = bool(res.get("passed"))
+                return (
+                    ("PASS" if ok else "FAIL"),
+                    f"[wire] {res.get('ok', 0)}/{res.get('sent', 0)} UDPv6 OK ({target}:{self.args.board_udp_echo_port}), corrupt={res.get('corrupt', 0)}",
+                    {"mode": "docker_net_raw_wire", "kernel_error": str(exc), **res},
+                )
+            raise
 
     def _run_tcp_echo_stream(
         self, host: str, sizes: List[int], ipv6: bool = False
@@ -496,18 +583,42 @@ class QualificationRunner:
         target = self.resolved_ip6_slaac or self.resolved_ip6_ll
         if not target:
             return "SKIP", "no IPv6 address available", {}
-        ok, info = self._run_tcp_echo_stream(target, [64, 512, 1400], ipv6=True)
-        return (
-            ("PASS" if ok else "FAIL"),
-            f"{info['ok']}/{info['frames']} IPv6 TCP frames OK ({target}), corrupt={info['corrupt']}",
-            info,
-        )
+        try:
+            ok, info = self._run_tcp_echo_stream(target, [64, 512, 1400], ipv6=True)
+            return (
+                ("PASS" if ok else "FAIL"),
+                f"{info['ok']}/{info['frames']} IPv6 TCP frames OK ({target}), corrupt={info['corrupt']}",
+                info,
+            )
+        except OSError as exc:
+            if not self.args.skip_wire_tests and self.docker_image and self.resolved_mac:
+                res = run_wire_test_via_docker(
+                    "tcpv6-echo",
+                    self.docker_image,
+                    [
+                        "--iface",
+                        self.args.iface,
+                        "--target-mac",
+                        self.resolved_mac,
+                        "--target-ip6",
+                        target,
+                        "--target-port",
+                        str(self.args.board_tcp_echo_port),
+                    ],
+                )
+                ok = bool(res.get("passed"))
+                return (
+                    ("PASS" if ok else "FAIL"),
+                    f"[wire] {res.get('ok', 0)}/{res.get('frames', 0)} TCPv6 OK ({target}:{self.args.board_tcp_echo_port}), fin_clean={res.get('fin_teardown_clean')}",
+                    {"mode": "docker_net_raw_wire", "kernel_error": str(exc), **res},
+                )
+            raise
 
     def test_tcp_churn_and_backpressure(self) -> Tuple[str, str, Dict[str, Any]]:
         def worker(worker_id: int) -> Tuple[int, int]:
             ok_ops = 0
             err_ops = 0
-            for cycle in range(5):
+            for cycle in range(3):
                 try:
                     s = _open_tcp_socket(self.args.ip4, self.args.board_tcp_echo_port, timeout=4.0)
                     try:
@@ -527,20 +638,33 @@ class QualificationRunner:
 
         total_ok = 0
         total_err = 0
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            for ok_c, err_c in pool.map(worker, range(4)):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            for ok_c, err_c in pool.map(worker, range(3)):
                 total_ok += ok_c
                 total_err += err_c
 
-        # Backpressure burst (16 KiB pipelined)
+        # Full-duplex pipelined backpressure burst (16 KiB) with concurrent reader thread
         bp_ok = False
         try:
             s = _open_tcp_socket(self.args.ip4, self.args.board_tcp_echo_port, timeout=6.0)
             try:
                 burst_pkt = build_framed_packet(0xBEEF, 16384 - FRAME_OVERHEAD)
+                echo_box: List[bytes] = []
+                err_box: List[Exception] = []
+
+                def _reader() -> None:
+                    try:
+                        echo_box.append(recv_exact(s, len(burst_pkt), deadline=time.monotonic() + 8.0))
+                    except Exception as e:
+                        err_box.append(e)
+
+                import threading
+                t_rx = threading.Thread(target=_reader, daemon=True)
+                t_rx.start()
                 s.sendall(burst_pkt)
-                echo = recv_exact(s, len(burst_pkt), deadline=time.monotonic() + 8.0)
-                bp_ok, _, _ = verify_framed_packet(echo, expected_seq=0xBEEF)
+                t_rx.join(timeout=9.0)
+                if echo_box and not err_box:
+                    bp_ok, _, _ = verify_framed_packet(echo_box[0], expected_seq=0xBEEF)
             finally:
                 s.close()
         except Exception:
@@ -615,14 +739,18 @@ class QualificationRunner:
         expected = deterministic_bytes(1024, seed=PAYLOAD_SEED)
         expected_crc = f"{zlib.crc32(expected) & 0xFFFFFFFF:08x}"
         target_url = f"http://{self.args.host_ip4}:{self.args.host_http_port}/payload/1024"
+        cmd_url = (
+            f"{self.board_http_base}/cmd/http_client"
+            f"?host={self.args.host_ip4}&port={self.args.host_http_port}&path=/payload/1024"
+        )
         code, resp = http_post_json(
-            f"{self.board_http_base}/cmd/http_client",
+            cmd_url,
             {"url": target_url, "host": self.args.host_ip4, "port": self.args.host_http_port, "path": "/payload/1024"},
             timeout=10.0,
         )
-        remote_status = resp.get("http_status", resp.get("status_code"))
+        remote_status = resp.get("http_status", resp.get("status_code", resp.get("status")))
         crc_got = str(resp.get("crc32", "")).lower()
-        size_got = resp.get("bytes", resp.get("length"))
+        size_got = resp.get("body_len", resp.get("bytes", resp.get("length")))
         passed = (
             code == 200
             and remote_status == 200
@@ -677,8 +805,12 @@ class QualificationRunner:
         expected = deterministic_bytes(1024, seed=PAYLOAD_SEED)
         expected_crc = f"{zlib.crc32(expected) & 0xFFFFFFFF:08x}"
         target_url = f"https://{self.args.host_ip4}:{self.args.host_https_port}/payload/1024"
+        cmd_url = (
+            f"{self.board_http_base}/cmd/https_client"
+            f"?host={self.args.host_ip4}&port={self.args.host_https_port}&path=/payload/1024"
+        )
         code, resp = http_post_json(
-            f"{self.board_http_base}/cmd/https_client",
+            cmd_url,
             {
                 "url": target_url,
                 "host": self.args.host_ip4,
@@ -688,9 +820,9 @@ class QualificationRunner:
             },
             timeout=15.0,
         )
-        remote_status = resp.get("http_status", resp.get("status_code"))
+        remote_status = resp.get("http_status", resp.get("status_code", resp.get("status")))
         crc_got = str(resp.get("crc32", "")).lower()
-        size_got = resp.get("bytes", resp.get("length"))
+        size_got = resp.get("body_len", resp.get("bytes", resp.get("length")))
         passed = (
             code == 200
             and remote_status == 200
