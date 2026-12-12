@@ -69,8 +69,8 @@ jobs:
       - name: Configure and test (host-tsan)
         run: |
           cmake --preset host-tsan
-          cmake --build --preset host-tsan
-          ctest --preset host-tsan --output-on-failure
+          setarch "$(uname -m)" -R cmake --build --preset host-tsan
+          setarch "$(uname -m)" -R ctest --preset host-tsan --output-on-failure
 
       - name: Build MinSizeRel (no tests), verify no-alloc and report footprint
         run: |
