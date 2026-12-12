@@ -28,6 +28,10 @@ function(charon_apply_embedded_flags target)
         target_compile_options(${target} PRIVATE -fsanitize=address,undefined -fno-sanitize=vptr -fno-omit-frame-pointer)
         target_link_options(${target} PRIVATE -fsanitize=address,undefined -fno-sanitize=vptr)
     endif()
+    if(CHARON_ENABLE_TSAN AND NOT CMAKE_CROSSCOMPILING)
+        target_compile_options(${target} PRIVATE -fsanitize=thread -fno-omit-frame-pointer)
+        target_link_options(${target} PRIVATE -fsanitize=thread)
+    endif()
 endfunction()
 
 function(charon_add_module name)
@@ -51,7 +55,10 @@ function(charon_add_module name)
     if(ARG_INTERFACE)
         add_library(${name} INTERFACE)
         if(_has_inc)
-            target_include_directories(${name} INTERFACE "${_inc_dir}")
+            target_include_directories(${name} INTERFACE
+                $<BUILD_INTERFACE:${_inc_dir}>
+                $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+            )
         endif()
         target_compile_features(${name} INTERFACE cxx_std_20)
         if(ARG_PUBLIC_DEPS)
@@ -60,7 +67,10 @@ function(charon_add_module name)
     else()
         add_library(${name} STATIC ${ARG_SOURCES})
         if(_has_inc)
-            target_include_directories(${name} PUBLIC "${_inc_dir}")
+            target_include_directories(${name} PUBLIC
+                $<BUILD_INTERFACE:${_inc_dir}>
+                $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+            )
         endif()
         target_compile_features(${name} PUBLIC cxx_std_20)
         charon_apply_warnings(${name})
@@ -72,6 +82,19 @@ function(charon_add_module name)
             target_link_libraries(${name} PRIVATE ${ARG_PRIVATE_DEPS})
         endif()
         set_property(GLOBAL APPEND PROPERTY CHARON_LIBRARY_TARGETS ${name})
+    endif()
+
+    string(REGEX REPLACE "^charon::" "" _export_name "${ARG_ALIAS}")
+    set_target_properties(${name} PROPERTIES EXPORT_NAME "${_export_name}")
+    set_property(GLOBAL APPEND PROPERTY CHARON_EXPORT_TARGETS ${name})
+
+    if(CHARON_INSTALL AND _has_inc)
+        install(DIRECTORY "${_inc_dir}/"
+            DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+            FILES_MATCHING
+                PATTERN "*.hpp"
+                PATTERN "*.h"
+        )
     endif()
 
     add_library(${ARG_ALIAS} ALIAS ${name})
@@ -116,6 +139,10 @@ function(charon_add_test_executable name)
     if(CHARON_ENABLE_SANITIZERS AND NOT CMAKE_CROSSCOMPILING)
         target_compile_options(${name} PRIVATE -fsanitize=address,undefined -fno-sanitize=vptr -fno-omit-frame-pointer)
         target_link_options(${name} PRIVATE -fsanitize=address,undefined -fno-sanitize=vptr)
+    endif()
+    if(CHARON_ENABLE_TSAN AND NOT CMAKE_CROSSCOMPILING)
+        target_compile_options(${name} PRIVATE -fsanitize=thread -fno-omit-frame-pointer)
+        target_link_options(${name} PRIVATE -fsanitize=thread)
     endif()
     target_link_libraries(${name} PRIVATE ${ARG_DEPS} GTest::gtest_main GTest::gmock)
     gtest_discover_tests(${name} DISCOVERY_TIMEOUT 30)
