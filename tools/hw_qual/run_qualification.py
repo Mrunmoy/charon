@@ -750,7 +750,7 @@ class QualificationRunner:
         )
         remote_status = resp.get("http_status", resp.get("status_code", resp.get("status")))
         crc_got = str(resp.get("crc32", "")).lower()
-        size_got = resp.get("body_len", resp.get("bytes", resp.get("length")))
+        size_got = resp.get("body_len", resp.get("rx_bytes", resp.get("bytes", resp.get("length"))))
         passed = (
             code == 200
             and remote_status == 200
@@ -822,7 +822,7 @@ class QualificationRunner:
         )
         remote_status = resp.get("http_status", resp.get("status_code", resp.get("status")))
         crc_got = str(resp.get("crc32", "")).lower()
-        size_got = resp.get("body_len", resp.get("bytes", resp.get("length")))
+        size_got = resp.get("body_len", resp.get("rx_bytes", resp.get("bytes", resp.get("length"))))
         passed = (
             code == 200
             and remote_status == 200
