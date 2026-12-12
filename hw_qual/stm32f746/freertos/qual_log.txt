@@ -1,0 +1,20 @@
+=== UART BOOT ===
+{"board":"stm32f746zg","runtime":"baremetal","uptime_ms":21788,"ip4":"192.168.8.112","ip6_ll":"fe80:0:0:0:43:48ff:fe46:746","ip6_global":"::","link_up":true,"link_drops":0,"rx_frames":16,"tx_frames":12,"rx_bytes":1714,"tx_bytes":1502,"rx_drops":0,"tx_busy":0,"pool_free":10,"pool_min_free":7,"pool_total":10,"pool_exhausted":0,"tCHARON_STAT {"board":"stm32f746zg","runtime":"baremetal","uptime_ms":261538,"ip4":"192.168.8.112","ip6_ll":"fe80:0:0:0:43:48ff:fe46:746","ip6_global":"::","link_up":true,"link_drops":1,"rx_frames":232,"tx_frames":114,"rx_bytes":16633,"tx_bytes":19474,"rx_drops":0,"tx_busy":0,"pool_free":10,"pool_min_free":7,"pool_total":10,"pool_exhausted":0,"tcp_active":6,"tcp_accepted":14,"tcp_closed":14,"tcp_retransmits":0,"udp_rx":2,"udp_tx":3,"icmp_rx":3,"icmpv6_rx":0,"ipv4_reasm_ok":0,"ipv4_reasm_drops":0,"pkt_proc_avg_cycles":179982,"pkt_proc_max_cycles":37871660,"cache_maint_avg_cycles":191,"dma_rx_avg_cycles":855,"cpu_busy_pct":2,"stack_hwm_bytes":6024,"stack_total_bytes":16384,"heap_alloc_count":0,"dma_ownership_errors":0,"last_link_recovery_ms":2000}
+
+=== Charon STM32F746ZG freertos Physical Ethernet Qualification ===
+[ETH] LAN8742A OK PHYID1=0x0007 PHYID2=0xC131 MAC=02:43:48:46:07:46
+[NET] freertos Charon task running (DHCPv4 + IPv6 SLAAC)
+[IPv6] SLAAC ready: fe80:0:0:0:43:48ff:fe46:746
+=== ICMPv4 64B ===
+--- 192.168.8.112 ping statistics ---
+4 packets transmitted, 3 received, 25% packet loss, time 3051ms
+rtt min/avg/max/mdev = 0.165/0.810/2.091/0.905 ms
+=== ICMPv4 3000B ===
+--- 192.168.8.112 ping statistics ---
+4 packets transmitted, 4 received, 0% packet loss, time 3048ms
+rtt min/avg/max/mdev = 0.884/1.418/1.664/0.311 ms
+=== UDPv4 :9000 === OK
+=== TCPv4 :9001 === OK
+=== HTTP :8080/status ===
+{"board":"stm32f746zg","runtime":"freertos","uptime_ms":12318,"ip4":"192.168.8.112","ip6_ll":"fe80:0:0:0:43:48ff:fe46:746","link_up":true,"link_drops":0,"rx_frames":40,"tx_frames":34,"rx_bytes":15147,"tx_bytes":14949,"rx_drops":0,"tx_busy":0,"pool_free":9,"pool_min_free":7,"pool_total":10,"pool_exhausted":0,"tcp_active":5,"tcp_accepted":2,"tcp_closed":1,"udp_rx":3,"udp_tx":4,"icmp_rx":12,"icmpv6_rx":0,"ipv4_reasm_ok":4,"pkt_proc_avg_cycles":28550,"cache_maint_avg_cycles":242,"stack_hwm_bytes":2968,"stack_total_bytes":8192,"heap_alloc_count":0,"dma_ownership_errors":0}
+FREERTOS_QUAL: ALL PASS

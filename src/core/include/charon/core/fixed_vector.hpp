@@ -178,17 +178,18 @@ public:
     erase_swap(const size_t idx) noexcept(std::is_nothrow_move_assignable_v<T> &&
                                           std::is_nothrow_destructible_v<T>)
     {
-        if (idx >= m_size)
+        const size_t n = (m_size <= k_capacity) ? m_size : k_capacity;
+        if (idx >= n)
         {
             return error::invalid_argument;
         }
-        const size_t last = m_size - 1U;
+        const size_t last = n - 1U;
         if (idx != last)
         {
             *elem_ptr(idx) = std::move(*elem_ptr(last));
         }
         elem_ptr(last)->~T();
-        --m_size;
+        m_size = last;
         return error::ok;
     }
 

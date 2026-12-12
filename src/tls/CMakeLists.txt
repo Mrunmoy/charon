@@ -6,22 +6,37 @@ add_library(charon_tls INTERFACE)
 add_library(charon::tls ALIAS charon_tls)
 target_include_directories(charon_tls
     INTERFACE
-        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
+target_compile_features(charon_tls INTERFACE cxx_std_20)
 target_link_libraries(charon_tls
     INTERFACE
         charon::core
 )
+set_target_properties(charon_tls PROPERTIES EXPORT_NAME tls)
+set_property(GLOBAL APPEND PROPERTY CHARON_EXPORT_TARGETS charon_tls)
+if(CHARON_INSTALL)
+    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/include/"
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+        FILES_MATCHING
+            PATTERN "*.hpp"
+            PATTERN "*.h"
+    )
+endif()
 
 # Optional TCP ciphertext_transport adapter layered over charon::tcp.
 add_library(charon_tls_tcp INTERFACE)
 add_library(charon::tls_tcp ALIAS charon_tls_tcp)
+target_compile_features(charon_tls_tcp INTERFACE cxx_std_20)
 target_link_libraries(charon_tls_tcp
     INTERFACE
         charon::tls
         charon::netif
         charon::tcp
 )
+set_target_properties(charon_tls_tcp PROPERTIES EXPORT_NAME tls_tcp)
+set_property(GLOBAL APPEND PROPERTY CHARON_EXPORT_TARGETS charon_tls_tcp)
 
 # Shared header-only test & benchmark harness (certs + 2-peer TCP/TLS bridge).
 add_library(charon_tls_test_support INTERFACE)

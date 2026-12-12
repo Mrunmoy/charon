@@ -1,0 +1,629 @@
+{
+  "schema_version": 1,
+  "metadata": {
+    "board": "stm32f746zg",
+    "ip4": "192.168.8.112",
+    "ip6_ll": "fe80::43:48ff:fe46:746",
+    "ip6_slaac": "fd43:4852:4e00:0:43:48ff:fe46:746",
+    "mac": "02:43:48:46:07:46",
+    "iface": "enp0s31f6",
+    "host_ip4": "192.168.8.243",
+    "docker_wire_image": "charon-netlab:latest",
+    "timestamp_utc": "2026-12-12T12:14:44Z",
+    "git_revision": "b9ac17bc917c"
+  },
+  "summary": {
+    "overall": "PASS",
+    "total": 22,
+    "passed": 22,
+    "failed": 0,
+    "skipped": 0
+  },
+  "uart": null,
+  "results": [
+    {
+      "name": "arp_icmpv4_64b",
+      "status": "PASS",
+      "duration_s": 0.838,
+      "summary": "5/5 echo + ARP resolved (02:43:48:46:07:46), p50=0.183ms",
+      "details": {
+        "cmd": "ping -I enp0s31f6 -c 5 -W 2 -i 0.2 -s 56 192.168.8.112",
+        "tx": 5,
+        "rx": 5,
+        "loss_pct": 0.0,
+        "rtt": {
+          "metric_type": "observed_latency_ms_not_formal_wcet",
+          "count": 5,
+          "min_ms": 0.119,
+          "p50_ms": 0.183,
+          "p95_ms": 0.217,
+          "p99_ms": 0.223,
+          "max_ms": 0.225,
+          "mean_ms": 0.173
+        },
+        "stderr": "",
+        "arp_mac": "02:43:48:46:07:46"
+      }
+    },
+    {
+      "name": "icmpv4_1472b_mtu",
+      "status": "PASS",
+      "duration_s": 0.828,
+      "summary": "5/5 1472B DF echo, p50=0.482ms",
+      "details": {
+        "cmd": "ping -I enp0s31f6 -M do -c 5 -W 2 -i 0.2 -s 1472 192.168.8.112",
+        "tx": 5,
+        "rx": 5,
+        "loss_pct": 0.0,
+        "rtt": {
+          "metric_type": "observed_latency_ms_not_formal_wcet",
+          "count": 5,
+          "min_ms": 0.453,
+          "p50_ms": 0.482,
+          "p95_ms": 0.584,
+          "p99_ms": 0.601,
+          "max_ms": 0.605,
+          "mean_ms": 0.5
+        },
+        "stderr": ""
+      }
+    },
+    {
+      "name": "icmpv4_fragmentation_3000b",
+      "status": "PASS",
+      "duration_s": 0.832,
+      "summary": "5/5 3000B fragmented echo, p50=0.807ms",
+      "details": {
+        "cmd": "ping -I enp0s31f6 -c 5 -W 3 -i 0.2 -s 3000 192.168.8.112",
+        "tx": 5,
+        "rx": 5,
+        "loss_pct": 0.0,
+        "rtt": {
+          "metric_type": "observed_latency_ms_not_formal_wcet",
+          "count": 5,
+          "min_ms": 0.794,
+          "p50_ms": 0.807,
+          "p95_ms": 0.821,
+          "p99_ms": 0.821,
+          "max_ms": 0.821,
+          "mean_ms": 0.809
+        },
+        "stderr": ""
+      }
+    },
+    {
+      "name": "dhcp_lease_verification",
+      "status": "PASS",
+      "duration_s": 0.002,
+      "summary": "HTTP 200, ip4=192.168.8.112, dhcp_bound=None",
+      "details": {
+        "http_status": 200,
+        "telemetry": {
+          "uptime_ms": 67968,
+          "ip4": "192.168.8.112",
+          "ip6_ll": "fe80:0:0:0:43:48ff:fe46:746",
+          "ip6_global": "::",
+          "dhcp_bound": null,
+          "link_up": true,
+          "pkt_proc_cycles": 23547,
+          "pkt_proc_max_cycles": 1440602,
+          "cache_maint_cycles": 263,
+          "dma_cycles": 1713,
+          "cpu_pct": 2,
+          "pool_free": 9,
+          "pool_min_free": 6,
+          "pool_total": 10,
+          "pool_exhausted": 0,
+          "pool_util_pct": null,
+          "stack_hwm_bytes": 6720,
+          "stack_total_bytes": 16384,
+          "heap_alloc_count": 0,
+          "dma_ownership_errors": 0,
+          "active_tcp": 7,
+          "tcp_retransmits": 0,
+          "rx_packets": 90,
+          "tx_packets": 56,
+          "rx_drops": 0,
+          "ipv4_reasm_ok": 8,
+          "link_bounces": 0,
+          "last_link_recovery_ms": 0
+        },
+        "raw_status": {
+          "board": "stm32f746zg",
+          "runtime": "baremetal",
+          "uptime_ms": 67968,
+          "ip4": "192.168.8.112",
+          "ip6_ll": "fe80:0:0:0:43:48ff:fe46:746",
+          "ip6_global": "::",
+          "link_up": true,
+          "link_drops": 0,
+          "rx_frames": 90,
+          "tx_frames": 56,
+          "rx_bytes": 36920,
+          "tx_bytes": 32986,
+          "rx_drops": 0,
+          "tx_busy": 0,
+          "pool_free": 9,
+          "pool_min_free": 6,
+          "pool_total": 10,
+          "pool_exhausted": 0,
+          "tcp_active": 7,
+          "tcp_accepted": 2,
+          "tcp_closed": 1,
+          "tcp_retransmits": 0,
+          "udp_rx": 5,
+          "udp_tx": 4,
+          "icmp_rx": 21,
+          "icmpv6_rx": 0,
+          "ipv4_reasm_ok": 8,
+          "ipv4_reasm_drops": 0,
+          "pkt_proc_avg_cycles": 23547,
+          "pkt_proc_max_cycles": 1440602,
+          "cache_maint_avg_cycles": 263,
+          "dma_rx_avg_cycles": 1713,
+          "cpu_busy_pct": 2,
+          "stack_hwm_bytes": 6720,
+          "stack_total_bytes": 16384,
+          "heap_alloc_count": 0,
+          "dma_ownership_errors": 0,
+          "last_link_recovery_ms": 0
+        }
+      }
+    },
+    {
+      "name": "ndp_icmpv6_link_local",
+      "status": "PASS",
+      "duration_s": 3.4,
+      "summary": "[wire] NDP=True, ICMPv6 LL 5/5, p50=0.191ms",
+      "details": {
+        "mode": "docker_net_raw_wire",
+        "ndp": {
+          "test": "ndp_ns_na_wire",
+          "passed": true,
+          "target_ip6": "fe80::43:48ff:fe46:746",
+          "replied_mac": "02:43:48:46:07:46",
+          "rtt_ms": 0.224,
+          "reason": "ok"
+        },
+        "icmpv6": {
+          "test": "icmpv6_echo_wire",
+          "passed": true,
+          "target_ip6": "fe80::43:48ff:fe46:746",
+          "src_ip6": "fe80::43:48ff:fe52:4e02",
+          "tx": 5,
+          "rx": 5,
+          "rtts_ms": [
+            0.254,
+            0.191,
+            0.176,
+            0.196,
+            0.14
+          ],
+          "reason": "ok"
+        },
+        "rtt": {
+          "metric_type": "observed_latency_ms_not_formal_wcet",
+          "count": 5,
+          "min_ms": 0.14,
+          "p50_ms": 0.191,
+          "p95_ms": 0.242,
+          "p99_ms": 0.252,
+          "max_ms": 0.254,
+          "mean_ms": 0.191
+        },
+        "kernel_ping6": {
+          "cmd": "ping -6 -c 5 -W 2 -i 0.2 -s 56 fe80::43:48ff:fe46:746%enp0s31f6",
+          "tx": 5,
+          "rx": 0,
+          "loss_pct": 100.0,
+          "rtt": {
+            "metric_type": "observed_latency_ms_not_formal_wcet",
+            "count": 0,
+            "min_ms": null,
+            "p50_ms": null,
+            "p95_ms": null,
+            "p99_ms": null,
+            "max_ms": null,
+            "mean_ms": null
+          },
+          "stderr": ""
+        }
+      }
+    },
+    {
+      "name": "slaac_unicast_ra",
+      "status": "PASS",
+      "duration_s": 1.306,
+      "summary": "[wire] SLAAC formed fd43:4852:4e00:0:43:48ff:fe46:746, ICMPv6 ULA 3/3",
+      "details": {
+        "mode": "docker_net_raw_wire",
+        "ra": {
+          "test": "slaac_unicast_ra",
+          "passed": true,
+          "frames_sent": 2,
+          "dst_mac": "02:43:48:46:07:46",
+          "dst_ip6_ll": "fe80::43:48ff:fe46:746",
+          "prefix": "fd43:4852:4e00::/64"
+        },
+        "slaac_addr": "fd43:4852:4e00:0:43:48ff:fe46:746",
+        "wire_icmpv6": {
+          "test": "icmpv6_echo_wire",
+          "passed": true,
+          "target_ip6": "fd43:4852:4e00:0:43:48ff:fe46:746",
+          "src_ip6": "fd43:4852:4e00::249",
+          "tx": 3,
+          "rx": 3,
+          "rtts_ms": [
+            0.431,
+            0.159,
+            0.185
+          ],
+          "reason": "ok"
+        }
+      }
+    },
+    {
+      "name": "dns_resolution_e2e",
+      "status": "PASS",
+      "duration_s": 0.003,
+      "summary": "HTTP 200, resolved=192.168.8.243, server_logged=1",
+      "details": {
+        "board_resp": {
+          "ok": true,
+          "ip": "192.168.8.243",
+          "ttl": 60,
+          "cached": false
+        },
+        "server_matched_queries": [
+          {
+            "ts": "2026-12-12T12:14:31Z",
+            "client_ip": "192.168.8.112",
+            "client_port": 62367,
+            "txid": 37496,
+            "qname": "charon.test.local",
+            "qtype": 1,
+            "rcode": 0,
+            "answer": "192.168.8.243"
+          }
+        ]
+      }
+    },
+    {
+      "name": "udp_echo_ipv4_integrity",
+      "status": "PASS",
+      "duration_s": 0.004,
+      "summary": "15/15 OK, corrupt=0, p50=0.234ms",
+      "details": {
+        "sent": 15,
+        "ok": 15,
+        "corrupt": 0,
+        "sizes": [
+          64,
+          512,
+          1024
+        ],
+        "rtt": {
+          "metric_type": "observed_latency_ms_not_formal_wcet",
+          "count": 15,
+          "min_ms": 0.106,
+          "p50_ms": 0.234,
+          "p95_ms": 0.389,
+          "p99_ms": 0.41,
+          "max_ms": 0.415,
+          "mean_ms": 0.243
+        }
+      }
+    },
+    {
+      "name": "udp_echo_ipv4_fragmented",
+      "status": "PASS",
+      "duration_s": 0.006,
+      "summary": "6/6 fragmented UDP OK, corrupt=0",
+      "details": {
+        "sent": 6,
+        "ok": 6,
+        "corrupt": 0,
+        "sizes": [
+          2500,
+          3500
+        ],
+        "rtt": {
+          "metric_type": "observed_latency_ms_not_formal_wcet",
+          "count": 6,
+          "min_ms": 0.738,
+          "p50_ms": 0.872,
+          "p95_ms": 0.99,
+          "p99_ms": 0.994,
+          "max_ms": 0.995,
+          "mean_ms": 0.87
+        }
+      }
+    },
+    {
+      "name": "udp_echo_ipv6_integrity",
+      "status": "PASS",
+      "duration_s": 0.281,
+      "summary": "[wire] 10/10 UDPv6 OK (fd43:4852:4e00:0:43:48ff:fe46:746:9000), corrupt=0",
+      "details": {
+        "mode": "docker_net_raw_wire",
+        "kernel_error": "[Errno 101] Network is unreachable",
+        "test": "udpv6_echo_wire",
+        "passed": true,
+        "target_ip6": "fd43:4852:4e00:0:43:48ff:fe46:746",
+        "target_port": 9000,
+        "sent": 10,
+        "ok": 10,
+        "corrupt": 0,
+        "rtts_ms": [
+          0.195,
+          0.187,
+          0.14,
+          0.137,
+          0.136,
+          0.245,
+          0.39,
+          0.25,
+          0.303,
+          0.378
+        ],
+        "reason": "ok"
+      }
+    },
+    {
+      "name": "tcp_echo_ipv4_integrity",
+      "status": "PASS",
+      "duration_s": 0.003,
+      "summary": "5/5 TCP frames OK, corrupt=0, p50=0.402ms",
+      "details": {
+        "frames": 5,
+        "ok": 5,
+        "corrupt": 0,
+        "rtt": {
+          "metric_type": "observed_latency_ms_not_formal_wcet",
+          "count": 5,
+          "min_ms": 0.186,
+          "p50_ms": 0.402,
+          "p95_ms": 0.73,
+          "p99_ms": 0.76,
+          "max_ms": 0.767,
+          "mean_ms": 0.435
+        }
+      }
+    },
+    {
+      "name": "tcp_echo_ipv6_integrity",
+      "status": "PASS",
+      "duration_s": 0.262,
+      "summary": "[wire] 3/3 TCPv6 OK (fd43:4852:4e00:0:43:48ff:fe46:746:9001), fin_clean=False",
+      "details": {
+        "mode": "docker_net_raw_wire",
+        "kernel_error": "[Errno 101] Network is unreachable",
+        "test": "tcpv6_echo_wire",
+        "passed": true,
+        "target_ip6": "fd43:4852:4e00:0:43:48ff:fe46:746",
+        "target_port": 9001,
+        "frames": 3,
+        "ok": 3,
+        "corrupt": 0,
+        "fin_teardown_clean": false,
+        "rtts_ms": [
+          0.323,
+          0.428,
+          0.59
+        ],
+        "reason": "ok"
+      }
+    },
+    {
+      "name": "tcp_churn_and_backpressure",
+      "status": "PASS",
+      "duration_s": 1.041,
+      "summary": "churn=9/9 OK, 16KiB_backpressure=True",
+      "details": {
+        "churn_ok": 9,
+        "churn_err": 0,
+        "backpressure_16k_ok": true
+      }
+    },
+    {
+      "name": "tcp_wire_out_of_order",
+      "status": "PASS",
+      "duration_s": 0.318,
+      "summary": "ok",
+      "details": {
+        "test": "tcp_out_of_order",
+        "passed": true,
+        "bytes_sent": 128,
+        "bytes_received": 128,
+        "reason": "ok"
+      }
+    },
+    {
+      "name": "tcp_wire_rto_retransmission",
+      "status": "PASS",
+      "duration_s": 1.265,
+      "summary": "ok",
+      "details": {
+        "test": "tcp_rto_retransmission",
+        "passed": true,
+        "retransmissions_observed": 1,
+        "first_rto_ms": 999.17,
+        "reason": "ok"
+      }
+    },
+    {
+      "name": "tcp_wire_zero_window",
+      "status": "PASS",
+      "duration_s": 1.884,
+      "summary": "ok",
+      "details": {
+        "test": "tcp_zero_window",
+        "passed": true,
+        "bytes_during_zero_window": 0,
+        "zero_window_probes_seen": 0,
+        "bytes_after_open": 268,
+        "bytes_expected": 268,
+        "reason": "ok"
+      }
+    },
+    {
+      "name": "http_server_status_and_echo",
+      "status": "PASS",
+      "duration_s": 0.002,
+      "summary": "GET /status=200, POST /echo=200 (512/512B)",
+      "details": {
+        "status_code": 200,
+        "echo_code": 200,
+        "echo_match": true
+      }
+    },
+    {
+      "name": "http_client_e2e",
+      "status": "PASS",
+      "duration_s": 0.002,
+      "summary": "cmd=200, remote_http=200, bytes=1024, crc=",
+      "details": {
+        "expected_crc": "44131129",
+        "board_resp": {
+          "ok": true,
+          "tls": false,
+          "status": 200,
+          "rx_bytes": 1024,
+          "body_bytes": 803
+        }
+      }
+    },
+    {
+      "name": "https_server_tls12_and_tls13",
+      "status": "PASS",
+      "duration_s": 2.397,
+      "summary": "TLS1.2=True, TLS1.3=True",
+      "details": {
+        "tls1.2": {
+          "ok": true,
+          "negotiated_version": "TLSv1.2",
+          "cipher": [
+            "ECDHE-ECDSA-CHACHA20-POLY1305",
+            "TLSv1.2",
+            256
+          ]
+        },
+        "tls1.3": {
+          "ok": true,
+          "negotiated_version": "TLSv1.3",
+          "cipher": [
+            "TLS_AES_256_GCM_SHA384",
+            "TLSv1.3",
+            256
+          ]
+        }
+      }
+    },
+    {
+      "name": "https_client_e2e",
+      "status": "PASS",
+      "duration_s": 0.376,
+      "summary": "cmd=200, remote_https=200, bytes=1024, crc=",
+      "details": {
+        "expected_crc": "44131129",
+        "board_resp": {
+          "ok": true,
+          "tls": true,
+          "status": 200,
+          "rx_bytes": 1024,
+          "body_bytes": 803
+        }
+      }
+    },
+    {
+      "name": "pool_exhaustion_and_leaks",
+      "status": "PASS",
+      "duration_s": 2.049,
+      "summary": "cmd=200, pool_free 9->9, heap_allocs=0",
+      "details": {
+        "pre": {
+          "uptime_ms": 81565,
+          "ip4": "192.168.8.112",
+          "ip6_ll": "fe80:0:0:0:43:48ff:fe46:746",
+          "ip6_global": "fd43:4852:4e00:0:43:48ff:fe46:746",
+          "dhcp_bound": null,
+          "link_up": true,
+          "pkt_proc_cycles": 458527,
+          "pkt_proc_max_cycles": 65250503,
+          "cache_maint_cycles": 235,
+          "dma_cycles": 1537,
+          "cpu_pct": 2,
+          "pool_free": 9,
+          "pool_min_free": 6,
+          "pool_total": 10,
+          "pool_exhausted": 0,
+          "pool_util_pct": null,
+          "stack_hwm_bytes": 7080,
+          "stack_total_bytes": 16384,
+          "heap_alloc_count": 0,
+          "dma_ownership_errors": 0,
+          "active_tcp": 13,
+          "tcp_retransmits": 22,
+          "rx_packets": 353,
+          "tx_packets": 300,
+          "rx_drops": 0,
+          "ipv4_reasm_ok": 14,
+          "link_bounces": 0,
+          "last_link_recovery_ms": 0
+        },
+        "post": {
+          "uptime_ms": 82567,
+          "ip4": "192.168.8.112",
+          "ip6_ll": "fe80:0:0:0:43:48ff:fe46:746",
+          "ip6_global": "fd43:4852:4e00:0:43:48ff:fe46:746",
+          "dhcp_bound": null,
+          "link_up": true,
+          "pkt_proc_cycles": 442618,
+          "pkt_proc_max_cycles": 65250503,
+          "cache_maint_cycles": 233,
+          "dma_cycles": 1514,
+          "cpu_pct": 2,
+          "pool_free": 9,
+          "pool_min_free": 0,
+          "pool_total": 10,
+          "pool_exhausted": 2,
+          "pool_util_pct": null,
+          "stack_hwm_bytes": 7080,
+          "stack_total_bytes": 16384,
+          "heap_alloc_count": 0,
+          "dma_ownership_errors": 0,
+          "active_tcp": 13,
+          "tcp_retransmits": 23,
+          "rx_packets": 366,
+          "tx_packets": 312,
+          "rx_drops": 0,
+          "ipv4_reasm_ok": 14,
+          "link_bounces": 0,
+          "last_link_recovery_ms": 0
+        },
+        "cmd_resp": {
+          "ok": true,
+          "held": 9,
+          "pool_free": 9,
+          "pool_exhausted": 2
+        }
+      }
+    },
+    {
+      "name": "link_bounce_and_recovery",
+      "status": "PASS",
+      "duration_s": 2.755,
+      "summary": "host_recovery=2754.4ms, board_reported=2000ms, saw_down=True",
+      "details": {
+        "cmd_code": 200,
+        "cmd_resp": {
+          "ok": true,
+          "action": "link_bounce"
+        },
+        "saw_down": true,
+        "host_recovery_ms": 2754.4,
+        "board_recovery_ms": 2000
+      }
+    }
+  ]
+}

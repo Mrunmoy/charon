@@ -4,7 +4,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(charon
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "Native modern C++20 embedded networking stack"
     LANGUAGES CXX
 )
@@ -17,11 +17,20 @@ option(CHARON_BUILD_TESTS "Build host GoogleTest unit and integration tests" ON)
 option(CHARON_BUILD_EXAMPLES "Build example applications" ON)
 option(CHARON_BUILD_BENCHMARKS "Build Google Benchmark charon vs lwIP 2.2.0 suite" OFF)
 option(CHARON_ENABLE_SANITIZERS "Enable ASan and UBSan on host builds" OFF)
+option(CHARON_ENABLE_TSAN "Enable ThreadSanitizer (TSan) on host builds" OFF)
 option(CHARON_ENABLE_LINUX_ADAPTER "Build Linux TAP platform adapter" ON)
 option(CHARON_ENABLE_LIBFUZZER "Build standalone libFuzzer parser target (requires Clang)" OFF)
 option(CHARON_ENABLE_MBEDTLS "Build Mbed TLS 3.6 backend adapter (charon::tls_mbedtls)" OFF)
 option(CHARON_ENABLE_WOLFSSL "Build wolfSSL backend adapter (charon::tls_wolfssl)" OFF)
 option(CHARON_BUILD_NETLAB "Build NetLab standalone virtual device and Linux interop harness" ON)
+option(CHARON_INSTALL "Generate CMake install and export rules for charon" ON)
+
+if(CHARON_ENABLE_SANITIZERS AND CHARON_ENABLE_TSAN)
+    message(FATAL_ERROR "CHARON_ENABLE_SANITIZERS (ASan/UBSan) and CHARON_ENABLE_TSAN cannot be enabled together")
+endif()
+
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
 
 set(CHARON_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
@@ -125,6 +134,43 @@ if(_charon_libs)
         add_test(
             NAME charon_check_no_alloc_self_test
             COMMAND python3 "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_check_no_alloc.py"
+        )
+    endif()
+endif()
+
+if(CHARON_INSTALL)
+    get_property(_charon_export_targets GLOBAL PROPERTY CHARON_EXPORT_TARGETS)
+    if(_charon_export_targets)
+        install(TARGETS ${_charon_export_targets}
+            EXPORT charonTargets
+            ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+            LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+            RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+            INCLUDES DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
+        )
+
+        install(EXPORT charonTargets
+            FILE charonTargets.cmake
+            NAMESPACE charon::
+            DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/charon"
+        )
+
+        configure_package_config_file(
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/charonConfig.cmake.in"
+            "${CMAKE_CURRENT_BINARY_DIR}/charonConfig.cmake"
+            INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/charon"
+        )
+
+        write_basic_package_version_file(
+            "${CMAKE_CURRENT_BINARY_DIR}/charonConfigVersion.cmake"
+            VERSION "${PROJECT_VERSION}"
+            COMPATIBILITY SameMajorVersion
+        )
+
+        install(FILES
+            "${CMAKE_CURRENT_BINARY_DIR}/charonConfig.cmake"
+            "${CMAKE_CURRENT_BINARY_DIR}/charonConfigVersion.cmake"
+            DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/charon"
         )
     endif()
 endif()

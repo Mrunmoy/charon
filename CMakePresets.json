@@ -26,6 +26,19 @@
             }
         },
         {
+            "name": "host-tsan",
+            "displayName": "Host ThreadSanitizer (TSan)",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build/host-tsan",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+                "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+                "CHARON_BUILD_TESTS": "ON",
+                "CHARON_ENABLE_SANITIZERS": "OFF",
+                "CHARON_ENABLE_TSAN": "ON"
+            }
+        },
+        {
             "name": "host-release",
             "displayName": "Host Release",
             "generator": "Ninja",
@@ -80,6 +93,10 @@
             "configurePreset": "host-sanitizers"
         },
         {
+            "name": "host-tsan",
+            "configurePreset": "host-tsan"
+        },
+        {
             "name": "host-release",
             "configurePreset": "host-release"
         },
@@ -103,6 +120,16 @@
         {
             "name": "host-sanitizers",
             "configurePreset": "host-sanitizers",
+            "environment": {
+                "ASAN_OPTIONS": "detect_stack_use_after_return=0"
+            },
+            "output": {
+                "outputOnFailure": true
+            }
+        },
+        {
+            "name": "host-tsan",
+            "configurePreset": "host-tsan",
             "output": {
                 "outputOnFailure": true
             }
