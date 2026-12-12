@@ -54,7 +54,17 @@ void HardFault_Handler(void)
     }
 }
 
-void SysTick_Handler(void)
+__attribute__((weak)) void SVC_Handler(void)
+{
+    Default_Handler();
+}
+
+__attribute__((weak)) void PendSV_Handler(void)
+{
+    Default_Handler();
+}
+
+__attribute__((weak)) void SysTick_Handler(void)
 {
     g_systick_ms = g_systick_ms + 1U;
 }
@@ -120,10 +130,10 @@ void (*const g_isr_vector[16 + 98])(void) = {
     nullptr,
     nullptr,
     nullptr,
-    Default_Handler,   // SVCall
+    SVC_Handler,       // SVCall
     Default_Handler,   // DebugMonitor
     nullptr,
-    Default_Handler,   // PendSV
+    PendSV_Handler,    // PendSV
     SysTick_Handler,   // SysTick
     // Peripheral IRQs default to nullptr/unused (we poll ETH DMA deterministically).
 };

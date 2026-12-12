@@ -289,10 +289,14 @@ uint64_t systick_ms() noexcept
 
 void delay_ms(const uint32_t ms) noexcept
 {
-    const uint64_t start = systick_ms();
-    while ((systick_ms() - start) < static_cast<uint64_t>(ms))
+    constexpr uint32_t k_cycles_per_ms = k_sysclk_hz / 1000U;
+    for (uint32_t i = 0U; i < ms; ++i)
     {
-        asm volatile("nop");
+        const uint32_t start = dwt_cycles();
+        while ((dwt_cycles() - start) < k_cycles_per_ms)
+        {
+            asm volatile("nop");
+        }
     }
 }
 

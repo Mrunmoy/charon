@@ -30,12 +30,20 @@ struct alignas(32) eth_dma_desc
 
 static_assert(sizeof(eth_dma_desc) == 32U);
 
-__attribute__((section(".dma_nc"), aligned(32))) eth_dma_desc g_rx_descs[k_rx_desc_count];
-__attribute__((section(".dma_nc"), aligned(32))) eth_dma_desc g_tx_descs[k_tx_desc_count];
+#ifdef __ZEPHYR__
+#define CHARON_DMA_NC_ATTR __attribute__((section(".nocache"), aligned(32)))
+#define CHARON_DMA_BUF_ATTR __attribute__((aligned(32)))
+#else
+#define CHARON_DMA_NC_ATTR __attribute__((section(".dma_nc"), aligned(32)))
+#define CHARON_DMA_BUF_ATTR __attribute__((section(".dma_buf"), aligned(32)))
+#endif
+
+CHARON_DMA_NC_ATTR eth_dma_desc g_rx_descs[k_rx_desc_count];
+CHARON_DMA_NC_ATTR eth_dma_desc g_tx_descs[k_tx_desc_count];
 
 // Cacheable SRAM1 DMA packet buffers (32-byte aligned, explicit D-Cache clean/invalidate).
-__attribute__((section(".dma_buf"), aligned(32))) uint8_t g_rx_bufs[k_rx_desc_count][k_dma_buf_size];
-__attribute__((section(".dma_buf"), aligned(32))) uint8_t g_tx_bufs[k_tx_desc_count][k_dma_buf_size];
+CHARON_DMA_BUF_ATTR uint8_t g_rx_bufs[k_rx_desc_count][k_dma_buf_size];
+CHARON_DMA_BUF_ATTR uint8_t g_tx_bufs[k_tx_desc_count][k_dma_buf_size];
 
 inline volatile uint32_t& reg32(const uint32_t addr) noexcept
 {
