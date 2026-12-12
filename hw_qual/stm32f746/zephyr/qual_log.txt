@@ -1,0 +1,20 @@
+=== UART BOOT ===
+TAT {"board":"stm32f746zg","runtime":"threadx","uptime_ms":11592,"ip4":"192.168.8.112","ip6_ll":"fe80:0:0:0:43:48ff:fe46:746","link_up":true,"link_drops":0,"rx_frames":28,"tx_frames":27,"rx_bytes":11376,"tx_bytes":11626,"rx_drops":0,"tx_busy":0,"pool_free":10,"pool_min_free":7,"pool_total":10,"pool_exhausted":0,"tcp_active":3,"tcp_accepted":0,"tcp_closed":0,"udp_rx":2,"udp_tx":3,"icmp_rx":12,"icmpv6_rx":0,"ipv4_reasm_ok":3,"pkt_proc_avg_cycles":36545,"cache_maint_avg
+=== Charon STM32F746ZG zephyr Physical Ethernet Qualification ===
+[ETH] LAN8742A OK PHYID1=0x0007 PHYID2=0xC131 MAC=02:43:48:46:07:46
+[NET] zephyr Charon task running (DHCPv4 + IPv6 SLAAC)
+[IPv6] SLAAC ready: fe80:0:0:0:43:48ff:fe46:746
+[DHCP] BOUND ip=192.168.8.112 lease=43200s
+=== ICMPv4 64B ===
+--- 192.168.8.112 ping statistics ---
+4 packets transmitted, 4 received, 0% packet loss, time 3003ms
+rtt min/avg/max/mdev = 0.980/2.032/3.167/0.774 ms
+=== ICMPv4 3000B ===
+--- 192.168.8.112 ping statistics ---
+4 packets transmitted, 4 received, 0% packet loss, time 3003ms
+rtt min/avg/max/mdev = 1.565/2.294/2.600/0.424 ms
+=== UDPv4 :9000 === OK
+=== TCPv4 :9001 === OK
+=== HTTP :8080/status ===
+{"board":"stm32f746zg","runtime":"zephyr","uptime_ms":12151,"ip4":"192.168.8.112","ip6_ll":"fe80:0:0:0:43:48ff:fe46:746","link_up":true,"link_drops":0,"rx_frames":41,"tx_frames":35,"rx_bytes":15231,"tx_bytes":15045,"rx_drops":0,"tx_busy":0,"pool_free":9,"pool_min_free":7,"pool_total":10,"pool_exhausted":0,"tcp_active":5,"tcp_accepted":2,"tcp_closed":1,"udp_rx":3,"udp_tx":4,"icmp_rx":13,"icmpv6_rx":0,"ipv4_reasm_ok":4,"pkt_proc_avg_cycles":25838,"cache_maint_avg_cycles":258,"stack_hwm_bytes":2988,"stack_total_bytes":8192,"heap_alloc_count":0,"dma_ownership_errors":0}
+ZEPHYR_QUAL: ALL PASS
