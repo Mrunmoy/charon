@@ -93,7 +93,22 @@ jobs:
           cmake --build build/bench --target charon_ram_report bench_charon_vs_lwip
           ./build/bench/benchmarks/charon_ram_report
 
-      - name: Build and test TLS backends (Mbed TLS 3.6 + wolfSSL 5.7), TLS benchmark, and NetLab M3 & M6
+      - name: Verify fail-closed rejection of deprecated wolfSSL without acknowledgement
+        run: |
+          rm -rf build/wolfssl-reject-check
+          if cmake -S . -B build/wolfssl-reject-check -G Ninja \
+            -DCHARON_BUILD_TESTS=OFF \
+            -DCHARON_BUILD_EXAMPLES=OFF \
+            -DCHARON_BUILD_NETLAB=OFF \
+            -DCHARON_ENABLE_WOLFSSL=ON > build/wolfssl-reject.log 2>&1; then
+            echo "::error::CHARON_ENABLE_WOLFSSL=ON succeeded without CHARON_ALLOW_VULNERABLE_WOLFSSL=ON!"
+            cat build/wolfssl-reject.log
+            exit 1
+          fi
+          grep -q "CHARON_ALLOW_VULNERABLE_WOLFSSL=ON" build/wolfssl-reject.log
+          echo "Verified fail-closed rejection of deprecated wolfSSL backend."
+
+      - name: Build and test Mbed TLS 3.6 LTS backend, TLS benchmark, and NetLab M3 & M6
         run: |
           cmake -S . -B build/tls -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
@@ -102,9 +117,9 @@ jobs:
             -DCHARON_BUILD_BENCHMARKS=ON \
             -DCHARON_BUILD_NETLAB=ON \
             -DCHARON_ENABLE_MBEDTLS=ON \
-            -DCHARON_ENABLE_WOLFSSL=ON
-          cmake --build build/tls --target test_tls test_tls_mbedtls test_tls_wolfssl test_tls_interop bench_tls charon_device lwip_device
-          python3 tools/check_no_alloc.py build/tls/src/tls/libcharon_tls_mbedtls.a build/tls/src/tls/libcharon_tls_wolfssl.a
+            -DCHARON_ENABLE_WOLFSSL=OFF
+          cmake --build build/tls --target test_tls test_tls_mbedtls bench_tls charon_device lwip_device
+          python3 tools/check_no_alloc.py build/tls/src/tls/libcharon_tls_mbedtls.a
           ctest --test-dir build/tls -R "tls_" --output-on-failure
           if [ -r /dev/net/tun ] && [ -w /dev/net/tun ] && unshare -Unr true 2>/dev/null; then
             python3 netlab/harness/run_m3_protocols.py \

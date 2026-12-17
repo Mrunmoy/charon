@@ -4,7 +4,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(charon
-    VERSION 0.2.0
+    VERSION 0.2.1
     DESCRIPTION "Native modern C++20 embedded networking stack"
     LANGUAGES CXX
 )
@@ -20,8 +20,9 @@ option(CHARON_ENABLE_SANITIZERS "Enable ASan and UBSan on host builds" OFF)
 option(CHARON_ENABLE_TSAN "Enable ThreadSanitizer (TSan) on host builds" OFF)
 option(CHARON_ENABLE_LINUX_ADAPTER "Build Linux TAP platform adapter" ON)
 option(CHARON_ENABLE_LIBFUZZER "Build standalone libFuzzer parser target (requires Clang)" OFF)
-option(CHARON_ENABLE_MBEDTLS "Build Mbed TLS 3.6 backend adapter (charon::tls_mbedtls)" OFF)
-option(CHARON_ENABLE_WOLFSSL "Build wolfSSL backend adapter (charon::tls_wolfssl)" OFF)
+option(CHARON_ENABLE_MBEDTLS "Build Mbed TLS 3.6 LTS backend adapter (charon::tls_mbedtls)" OFF)
+option(CHARON_ENABLE_WOLFSSL "DEPRECATED (removal in v0.3.0): Build unpatched wolfSSL v5.7.6 backend adapter" OFF)
+option(CHARON_ALLOW_VULNERABLE_WOLFSSL "Explicitly acknowledge known unpatched vulnerabilities and deprecation of in-tree wolfSSL v5.7.6" OFF)
 option(CHARON_BUILD_NETLAB "Build NetLab standalone virtual device and Linux interop harness" ON)
 option(CHARON_INSTALL "Generate CMake install and export rules for charon" ON)
 

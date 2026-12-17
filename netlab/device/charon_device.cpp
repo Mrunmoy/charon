@@ -306,6 +306,9 @@ struct device_config
     std::string_view tls_sni{};
     std::string_view tls_ca_path{};
     uint32_t tls_bytes{4096U};
+    uint16_t tls_server_port{0U};
+    std::string_view tls_cert_path{};
+    std::string_view tls_key_path{};
     uint32_t seed{0xC0FFEE01U};
     uint32_t duration_ms{0U};
     std::string_view ready_file{};
@@ -1002,6 +1005,27 @@ private:
                 return false;
             }
         }
+        else if (arg == "--tls-server")
+        {
+            if (!need_val(val) || !parse_u16(val, cfg.tls_server_port))
+            {
+                return false;
+            }
+        }
+        else if (arg == "--tls-cert")
+        {
+            if (!need_val(cfg.tls_cert_path))
+            {
+                return false;
+            }
+        }
+        else if (arg == "--tls-key")
+        {
+            if (!need_val(cfg.tls_key_path))
+            {
+                return false;
+            }
+        }
         else if (arg == "--metrics-out")
         {
             if (!need_val(cfg.metrics_out))
@@ -1604,6 +1628,36 @@ int main(const int argc, char* const* const argv)
         }
     }
 #endif
+#if defined(CHARON_NETLAB_HAS_MBEDTLS)
+    charon::netlab::tls_server_echo_workload tls_srv(tcp, nif);
+    if (cfg.tls_server_port != 0U)
+    {
+        std::array<uint8_t, 4096U> srv_cert_buf{};
+        std::array<uint8_t, 4096U> srv_key_buf{};
+        size_t srv_cert_len = 0U;
+        size_t srv_key_len = 0U;
+        if (cfg.tls_cert_path.empty() || cfg.tls_key_path.empty() ||
+            !read_file_bytes(cfg.tls_cert_path, srv_cert_buf, srv_cert_len) ||
+            !read_file_bytes(cfg.tls_key_path, srv_key_buf, srv_key_len))
+        {
+            std::fprintf(stderr, "charon_device: failed to read --tls-cert/--tls-key files\n");
+            return 1;
+        }
+        if (tls_srv.configure(std::span<const uint8_t>{srv_cert_buf.data(), srv_cert_len},
+                              std::span<const uint8_t>{srv_key_buf.data(), srv_key_len}) !=
+            charon::core::error::ok)
+        {
+            std::fprintf(stderr, "charon_device: tls_server_echo_workload configure failed\n");
+            return 1;
+        }
+        if (!tcp.listen({cfg.tls_server_port, tls_srv}).has_value())
+        {
+            std::fprintf(stderr, "charon_device: TLS server listen failed on port %u\n",
+                         static_cast<unsigned>(cfg.tls_server_port));
+            return 1;
+        }
+    }
+#endif
 
     if (cfg.udp_echo_port != 0U)
     {
@@ -1785,7 +1839,7 @@ int main(const int argc, char* const* const argv)
                                     cfg.has_http_get || cfg.has_mqtt || cfg.has_tls_echo;
     const bool has_server_mode = (cfg.udp_echo_port != 0U) || (cfg.tcp_echo_port != 0U) ||
                                  (cfg.udp6_echo_port != 0U) || (cfg.tcp6_echo_port != 0U) ||
-                                 !cfg.mdns_host.empty();
+                                 (cfg.tls_server_port != 0U) || !cfg.mdns_host.empty();
 
     const charon::core::timestamp_ms start_ms = clk.now_ms();
     charon::core::timestamp_ms oneshot_done_ms = 0U;
@@ -1887,6 +1941,12 @@ int main(const int argc, char* const* const argv)
         if (cfg.has_tls_echo && ip_ready_workloads_started)
         {
             tls_w.service();
+        }
+#endif
+#if defined(CHARON_NETLAB_HAS_MBEDTLS)
+        if (cfg.tls_server_port != 0U)
+        {
+            tls_srv.service();
         }
 #endif
 

@@ -242,6 +242,8 @@ Raw RFC texts are not committed to Git. Use `tools/fetch_rfcs.py` to populate `r
 
 - [Performance Report (`charon` vs. `lwIP 2.2.0` + ARM Cortex-M4F Footprint)](docs/PERFORMANCE_REPORT.md)
 - [Security Review & Fuzzing Coverage](docs/SECURITY_REVIEW.md)
+- [Mbed TLS Security Assessment & Advisory Verification (v0.2.1)](docs/SECURITY_ADVISORIES.md)
+- [Proposed v0.3.0 TLS Integration Improvements](docs/V0_3_0_TLS_INTEGRATION_PROPOSAL.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Design Decisions](docs/DESIGN_DECISIONS.md)
 - [Coding Standard](docs/CODING_STANDARD.md)
