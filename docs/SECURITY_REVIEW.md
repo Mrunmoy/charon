@@ -19,10 +19,14 @@
 | UDP | Reviewed (M3, M8) | Length and pseudo-header checksum validation, bounded binding table | None |
 | ACD / DHCPv4 / DNS | Reviewed (M4, M8) | RFC 5227 conflict detection, DHCP option bounds & magic cookie checks, TXID/XID entropy, RFC 1035 label compression pointer loop & forward-reference guards | None |
 | TCP | Reviewed (M5, M8) | RFC 9293 state machine, RFC 5961 blind RST/SYN/data mitigations, ISN entropy, fixed-size PCB pool, RTO/NewReno & persist timer bounds | None |
-| SNTPv4 / HTTP/1.1 / TLS seam | Reviewed (M7, M8) | SNTPv4 transmit-timestamp anti-spoofing nonce, KoD handling, NTP Era 1 support; HTTP RFC 9110 `tchar` header validation, `obs-fold`/bare-LF/CL+TE smuggling rejection; zero-alloc TLS transport seam | None |
+| SNTPv4 / HTTP/1.1 / TLS seam | Reviewed (M7, M8, v0.2.1) | SNTPv4 transmit-timestamp anti-spoofing nonce, KoD handling, NTP Era 1 support; HTTP RFC 9110 `tchar` header validation, `obs-fold`/bare-LF/CL+TE smuggling rejection; zero-alloc TLS transport seam; Mbed TLS `v3.6.8` LTS pinned by SHA-256 + `mbedtls_platform_zeroize()` secret clearing & error-path rollback | See [SECURITY_ADVISORIES.md](SECURITY_ADVISORIES.md) for residual TLS limitations |
 
 ## 3. Fuzzing & Sanitizer Coverage
 - **Harness:** `fuzz/test_fuzz_parsers.cpp` exercises all 12 wire parsers (`eth`, `arp`, `ipv4`, `udp`, `tcp`, `dhcp`, `dns`, `ipv6` + extension headers, `icmpv6` + NDP options, `igmp`, `sntp`, `http`) under ASan + UBSan (`host-sanitizers`).
 - **Structure-aware seed mutations:** 10 valid protocol seeds (IPv4, TCP with options, UDP, DHCP with magic cookie + options, DNS with compression pointer, IPv6 + extension headers, NDP options, IGMPv2, HTTP `Content-Length` and chunked responses) are mutated 500 times each (5,000 inputs) with bit flips, byte overwrites, truncations, and checksum fixups so deep option/compression/body-framing paths are exercised.
 - **Random inputs:** 10,000 deterministic pseudo-random inputs across lengths `0..512` plus empty, all-zero, and all-`0xFF` edge cases.
 - **Coverage-guided fuzzing:** `fuzz/fuzz_parsers_libfuzzer.cpp` provides `LLVMFuzzerTestOneInput` behind `-DCHARON_ENABLE_LIBFUZZER=ON` for Clang libFuzzer campaigns.
+
+## 4. Third-Party TLS Advisory Tracking
+- Independent upstream advisory verification, Charon reachability analysis, dependency provenance, and residual security limitations for Mbed TLS `v3.6.8` LTS are maintained in [SECURITY_ADVISORIES.md](SECURITY_ADVISORIES.md).
+- Deferred cryptographic architecture enhancements (external Mbed TLS consumption, exported TLS targets, opaque PSA keys, injected trusted time, and Mbed TLS 4.x / TF-PSA-Crypto migration) are documented in [V0_3_0_TLS_INTEGRATION_PROPOSAL.md](V0_3_0_TLS_INTEGRATION_PROPOSAL.md).
