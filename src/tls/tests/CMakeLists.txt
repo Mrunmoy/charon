@@ -27,6 +27,9 @@ if(CHARON_ENABLE_WOLFSSL)
             charon::tls_test_support
             charon::tls_wolfssl
     )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_tls_wolfssl PRIVATE -Wno-deprecated-declarations)
+    endif()
 endif()
 
 if(CHARON_ENABLE_MBEDTLS AND CHARON_ENABLE_WOLFSSL)
@@ -38,4 +41,7 @@ if(CHARON_ENABLE_MBEDTLS AND CHARON_ENABLE_WOLFSSL)
             charon::tls_test_support
             charon::tls_wolfssl
     )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(test_tls_interop PRIVATE -Wno-deprecated-declarations)
+    endif()
 endif()

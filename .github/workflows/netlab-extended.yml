@@ -71,14 +71,13 @@ jobs:
               sys.exit(1)
           PY
 
-      - name: Build NetLab Release (charon_device + lwip_device + Dual TLS) and verify no-alloc
+      - name: Build NetLab Release (charon_device + lwip_device + Mbed TLS 3.6 LTS) and verify no-alloc
         id: build
         run: |
           cmake --preset netlab-release
           cmake --build --preset netlab-release --target charon_device lwip_device charon_verify_no_alloc -j
           python3 tools/check_no_alloc.py \
-            build/netlab-release/src/tls/libcharon_tls_mbedtls.a \
-            build/netlab-release/src/tls/libcharon_tls_wolfssl.a
+            build/netlab-release/src/tls/libcharon_tls_mbedtls.a
           rm -rf "${ARTIFACTS_DIR}"
           mkdir -p "${ARTIFACTS_DIR}"
 

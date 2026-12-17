@@ -25,7 +25,10 @@ namespace charon::tls
 /// Supports both client and server roles, TLS 1.2 and TLS 1.3, PEM CA/certificate/key
 /// configuration, SNI & X.509 hostname verification, and custom pull/push IO callbacks
 /// backed by a fixed-size circular RX ring buffer.
-class wolfssl_session final : public tls_session
+class [[deprecated(
+    "charon::tls::wolfssl_session is deprecated (unpatched wolfSSL v5.7.6-stable) and scheduled "
+    "for removal in v0.3.0; migrate to charon::tls::mbedtls_session or an external tls_session "
+    "adapter.")]] wolfssl_session final : public tls_session
 {
 public:
     /// @brief Capacity of the static ciphertext RX ring (fits a full 16 KiB TLS record + header).

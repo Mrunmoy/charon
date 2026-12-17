@@ -56,10 +56,22 @@ Integrating Charon alongside sibling security libraries (such as **Aegis**) and 
     - Custom X.509 certificate profile (disallowing weak curves/hashes).
     - Optional CRL PEM chain and optional user verification callback (for certificate/SPKI pinning and structured verification failure diagnostics).
 
-### 2.6 Migration to Mbed TLS 4.x / TF-PSA-Crypto LTS Architecture
+### 2.6 Complete Removal of Deprecated In-Tree wolfSSL Backend (`v0.3.0`)
 
-- **Driver:** Mbed TLS 3.6 LTS reaches **End-of-Life in March 2027**. Upstream development has split cryptographic primitives into **TF-PSA-Crypto 1.x LTS** and TLS/X.509 into **Mbed TLS 4.x LTS** (with PSA Crypto as the mandatory cryptographic backbone and legacy `mbedtls_ctr_drbg` / `mbedtls_entropy` / `mbedtls_pk` APIs removed or refactored).
-- **Proposed `v0.3.0` Migration Path:**
-  - Migrate RNG seeding from `mbedtls_entropy_context` + `mbedtls_ctr_drbg_context` to PSA Crypto (`psa_crypto_init()` + `mbedtls_psa_get_random`) so `mbedtls_session` compiles cleanly against Mbed TLS 4.x + TF-PSA-Crypto.
-  - Update CMake backend discovery to support both `3.6.8+` (transition window) and `4.1+ LTS` / `TF-PSA-Crypto 1.1+ LTS` targets (`tfpsacrypto`, `mbedx509`, `mbedtls`).
-  - Re-profile flash, RAM, stack depth, and handshake latency on STM32F746ZG and PYNQ-Z2 under Mbed TLS 4.x / TF-PSA-Crypto, coordinating the LTS cutover with Aegis so the ecosystem maintains a single shared cryptographic implementation.
+- **Background (`v0.2.1`):** The in-tree wolfSSL `v5.7.6-stable` backend is gated fail-closed (`CHARON_ALLOW_VULNERABLE_WOLFSSL=ON`) and deprecated in `v0.2.1` due to unpatched upstream CVEs and `GPL-3.0-only OR Commercial` licensing mismatch with Charon's permissive `MIT` + `Apache-2.0` ecosystem.
+- **Planned `v0.3.0` Scope:**
+  - Remove `src/tls/backends/wolfssl/`, `test_tls_wolfssl.cpp`, `test_tls_interop.cpp`, and wolfSSL branches in `netlab/` and `benchmarks/bench_tls.cpp` (preserving historical `v0.2.0` evidence and third-party attribution).
+  - Retain a one-release CMake `FATAL_ERROR` migration guard if a downstream script passes `-DCHARON_ENABLE_WOLFSSL=ON`.
+  - Add an **installed-package external adapter consumer test** (`find_package(charon REQUIRED)` linking exported `charon::tls` and `charon::tls_tcp` with an out-of-tree custom `charon::tls::tls_session` implementation) to continuously prove backend-independent extensibility.
+  - Maintain bidirectional OpenSSL 3.x ↔ Charon `mbedtls_session` interoperability in NetLab M3 as the independent cross-implementation TLS gate.
+
+---
+
+## 3. Separate Qualification Milestone & Release: Mbed TLS 4.x / TF-PSA-Crypto LTS Migration
+
+> **Milestone Isolation:** Migration to Mbed TLS 4.x / TF-PSA-Crypto LTS is intentionally **not bundled** with `v0.3.0` wolfSSL removal and CMake target export changes. It will execute as a dedicated subsequent release (e.g., `v0.4.0`) with its own full host, sanitizer, NetLab, Aegis shared-crypto, and physical board (NUCLEO-F746ZG + PYNQ-Z2) qualification cycle ahead of the **March 2027** Mbed TLS 3.6 LTS End-of-Life.
+
+- **Migration Scope (Dedicated Post-`v0.3.0` Release):**
+  - Migrate RNG seeding from legacy `mbedtls_entropy_context` + `mbedtls_ctr_drbg_context` to PSA Crypto (`psa_crypto_init()` + `mbedtls_psa_get_random`) for Mbed TLS 4.x + TF-PSA-Crypto 1.x LTS compatibility.
+  - Support `tfpsacrypto`, `mbedx509`, and `mbedtls` targets across both build-tree and externally supplied `find_package` consumption.
+  - Re-profile flash, RAM, stack depth, and handshake latency on STM32F746ZG and PYNQ-Z2, coordinating the LTS cutover with Aegis so the ecosystem maintains a single shared cryptographic implementation without introducing a mandatory dependency between Charon and Aegis.

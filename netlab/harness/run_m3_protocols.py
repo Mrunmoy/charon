@@ -777,7 +777,7 @@ def test_tls_backends(device_bin: Path, tmp_dir: Path) -> list[dict[str, Any]]:
                 timeout_s=10.0,
             )
             tm = metrics.get("tls", {})
-            if not tm.get("compiled") or tm.get("error") == "not_supported":
+            if not tm.get("compiled") or tm.get("error") in ("not_supported", "unsupported_protocol"):
                 results.append({
                     "name": f"tls_{backend}_vs_openssl_4k",
                     "passed": True,
@@ -836,6 +836,105 @@ def test_tls_backends(device_bin: Path, tmp_dir: Path) -> list[dict[str, Any]]:
         stop_evt.set()
         srv.close()
         th.join(timeout=2.0)
+
+    # Reverse-direction bidirectional interop: OpenSSL client -> Charon Mbed TLS server
+    mbedtls_active = any(
+        r["name"] == "tls_mbedtls_vs_openssl_4k" and not r.get("skipped") for r in results
+    )
+    if mbedtls_active:
+        ready_srv = tmp_dir / "ready_tls_srv"
+        metrics_srv = tmp_dir / "metrics_tls_srv.json"
+        log_srv = tmp_dir / "device_tls_srv.log"
+        tls_srv_port = 8444
+
+        with log_srv.open("w+", encoding="utf-8") as log_fp:
+            sproc = subprocess.Popen(
+                [
+                    str(device_bin),
+                    "--tap", "tap0",
+                    "--mac", CHARON_MAC,
+                    "--ipv4", CHARON_IP,
+                    "--mask", "255.255.255.0",
+                    "--gateway", LINUX_IP,
+                    "--udp-echo-port", "0",
+                    "--tcp-echo-port", "0",
+                    "--tls-server", str(tls_srv_port),
+                    "--tls-cert", str(srv_crt),
+                    "--tls-key", str(srv_key),
+                    "--ready-file", str(ready_srv),
+                    "--metrics-out", str(metrics_srv),
+                ],
+                stdout=log_fp,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            try:
+                if not wait_for_file(ready_srv, timeout_s=5.0):
+                    raise RuntimeError("charon_device TLS server did not become ready")
+                time.sleep(0.15)
+
+                # 1. Verified 4 KiB bidirectional echo (OpenSSL client -> Charon Mbed TLS server)
+                t2 = time.monotonic()
+                cli_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                cli_ctx.load_verify_locations(cafile=str(ca_crt))
+                cli_ctx.check_hostname = True
+                cli_ctx.verify_mode = ssl.CERT_REQUIRED
+                payload = bytes(((i * 37 + 13) & 0xFF) for i in range(4096))
+                echoed = bytearray()
+                proto_ver = ""
+                with socket.create_connection((CHARON_IP, tls_srv_port), timeout=5.0) as raw:
+                    with cli_ctx.wrap_socket(raw, server_hostname="charon-tls.local") as tls_sock:
+                        tls_sock.settimeout(5.0)
+                        proto_ver = tls_sock.version() or ""
+                        tls_sock.sendall(payload)
+                        while len(echoed) < len(payload):
+                            chunk = tls_sock.recv(len(payload) - len(echoed))
+                            if not chunk:
+                                break
+                            echoed.extend(chunk)
+                srv_echo_ok = bytes(echoed) == payload
+                results.append({
+                    "name": "tls_openssl_client_vs_mbedtls_server_4k",
+                    "passed": srv_echo_ok,
+                    "elapsed_ms": round((time.monotonic() - t2) * 1000.0, 2),
+                    "detail": f"verified={len(echoed)}/4096, proto={proto_ver}",
+                })
+
+                # 2. Wrong hostname rejected by OpenSSL client + Charon server recovery on next conn
+                t3 = time.monotonic()
+                rejected = False
+                try:
+                    with socket.create_connection((CHARON_IP, tls_srv_port), timeout=5.0) as raw:
+                        with cli_ctx.wrap_socket(raw, server_hostname="wrong-host.local"):
+                            pass
+                except ssl.SSLCertVerificationError:
+                    rejected = True
+                time.sleep(0.1)
+                rec_payload = b"charon-server-recovery-check-0123456789" * 6
+                rec_echoed = bytearray()
+                with socket.create_connection((CHARON_IP, tls_srv_port), timeout=5.0) as raw:
+                    with cli_ctx.wrap_socket(raw, server_hostname="charon-tls.local") as tls_sock:
+                        tls_sock.settimeout(5.0)
+                        tls_sock.sendall(rec_payload)
+                        while len(rec_echoed) < len(rec_payload):
+                            chunk = tls_sock.recv(len(rec_payload) - len(rec_echoed))
+                            if not chunk:
+                                break
+                            rec_echoed.extend(chunk)
+                rec_ok = rejected and (bytes(rec_echoed) == rec_payload)
+                results.append({
+                    "name": "tls_openssl_client_wrong_sni_and_recovery_vs_mbedtls_server",
+                    "passed": rec_ok,
+                    "elapsed_ms": round((time.monotonic() - t3) * 1000.0, 2),
+                    "detail": f"wrong_sni_rejected={rejected}, recovery_verified={len(rec_echoed)}/{len(rec_payload)}",
+                })
+            finally:
+                sproc.send_signal(signal.SIGTERM)
+                try:
+                    sproc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    sproc.kill()
+                    sproc.wait(timeout=2.0)
 
     return results
 

@@ -150,8 +150,24 @@ if(CHARON_ENABLE_MBEDTLS)
     )
 endif()
 
-# ── Optional wolfSSL backend ─────────────────────────────────────────────────
+# ── Optional wolfSSL backend (DEPRECATED — scheduled for removal in v0.3.0) ──
 if(CHARON_ENABLE_WOLFSSL)
+    if(NOT CHARON_ALLOW_VULNERABLE_WOLFSSL)
+        message(FATAL_ERROR
+            "Charon: CHARON_ENABLE_WOLFSSL is deprecated (scheduled for removal in v0.3.0) and "
+            "pins wolfSSL v5.7.6-stable, which has known unpatched vulnerabilities reachable in "
+            "Charon's default configuration (including CVE-2026-5194, CVE-2026-5263, X.509 "
+            "NameConstraints bypasses, CVE-2025-11936, and CVE-2026-5187). Deprecation does NOT "
+            "remediate these vulnerabilities. Migrate to CHARON_ENABLE_MBEDTLS=ON (Mbed TLS 3.6.8+ LTS) "
+            "or implement an external charon::tls::tls_session adapter. To acknowledge this risk "
+            "temporarily during migration, pass -DCHARON_ALLOW_VULNERABLE_WOLFSSL=ON.")
+    endif()
+    message(DEPRECATION
+        "Charon: CHARON_ENABLE_WOLFSSL is deprecated and scheduled for removal in v0.3.0. "
+        "The in-tree wolfSSL v5.7.6-stable backend is unpatched and must NOT be deployed on "
+        "untrusted networks (see docs/SECURITY_ADVISORIES.md). Migrate to charon::tls_mbedtls "
+        "or an external charon::tls::tls_session adapter.")
+
     enable_language(C)
     include(FetchContent)
 
@@ -189,6 +205,9 @@ if(CHARON_ENABLE_WOLFSSL)
     add_library(charon::tls_wolfssl ALIAS charon_tls_wolfssl)
     target_compile_features(charon_tls_wolfssl PUBLIC cxx_std_20)
     charon_apply_warnings(charon_tls_wolfssl)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(charon_tls_wolfssl PRIVATE -Wno-deprecated-declarations)
+    endif()
     charon_apply_embedded_flags(charon_tls_wolfssl)
     target_include_directories(charon_tls_wolfssl
         PUBLIC

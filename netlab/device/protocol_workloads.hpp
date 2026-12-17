@@ -760,7 +760,7 @@ public:
             }
             m_session = &m_mbedtls;
 #else
-            last_error = core::error::not_supported;
+            last_error = core::error::unsupported_protocol;
             done = true;
             return last_error;
 #endif
@@ -785,7 +785,7 @@ public:
             }
             m_session = &m_wolfssl;
 #else
-            last_error = core::error::not_supported;
+            last_error = core::error::unsupported_protocol;
             done = true;
             return last_error;
 #endif
@@ -993,6 +993,226 @@ private:
     uint32_t m_target_bytes{0U};
     bool m_close_sent{false};
 };
+
+#if defined(CHARON_NETLAB_HAS_MBEDTLS)
+
+/// @brief Allocation-free TLS echo server workload over @ref charon::tls::mbedtls_session.
+///
+/// Serves sequential TLS 1.2/1.3 client connections (e.g., OpenSSL @c s_client) over
+/// @ref charon::tcp::tcp_layer, echoing all decrypted plaintext and resetting cleanly
+/// between connections.
+class tls_server_echo_workload final : public tcp::tcp_observer, public tls::tls_observer
+{
+public:
+    uint32_t handshakes_completed{0U};
+    uint32_t echoed_bytes{0U};
+    uint32_t tls_errors{0U};
+
+    tls_server_echo_workload(tcp::tcp_layer& tcp, netif::network_interface& nif) noexcept
+        : m_tcp(tcp)
+        , m_nif(nif)
+        , m_transport(tcp, nif)
+    {
+    }
+
+    [[nodiscard]] core::error configure(const std::span<const uint8_t> cert_pem,
+                                        const std::span<const uint8_t> key_pem) noexcept
+    {
+        tls::tls_credentials creds{};
+        creds.own_cert_pem =
+            std::string_view{reinterpret_cast<const char*>(cert_pem.data()), cert_pem.size()};
+        creds.own_key_pem =
+            std::string_view{reinterpret_cast<const char*>(key_pem.data()), key_pem.size()};
+        const core::error cerr = m_mbedtls.set_credentials(creds);
+        if (cerr != core::error::ok)
+        {
+            return cerr;
+        }
+        return m_mbedtls.bind({m_transport, *this});
+    }
+
+    void on_tcp_connected(const tcp::connection_handle handle) noexcept override
+    {
+        if (m_active && m_handle.valid())
+        {
+            (void)m_tcp.close(m_nif, m_handle);
+        }
+        m_mbedtls.reset();
+        m_pending_head = 0U;
+        m_pending_len = 0U;
+        m_handle = handle;
+        m_active = true;
+        m_transport.set_handle(handle);
+        tls::tls_config tcfg{};
+        tcfg.verify_peer = false;
+        if (m_mbedtls.start_handshake(tcfg) != core::error::ok)
+        {
+            ++tls_errors;
+            close_active();
+        }
+    }
+
+    void on_tcp_data(const tcp::connection_handle handle,
+                     const std::span<const uint8_t> data) noexcept override
+    {
+        if (!m_active || handle != m_handle)
+        {
+            return;
+        }
+        const core::error ferr = m_mbedtls.feed_ciphertext(data);
+        if (ferr != core::error::ok && ferr != core::error::would_block)
+        {
+            ++tls_errors;
+            close_active();
+            return;
+        }
+        flush_pending();
+    }
+
+    void on_tcp_closed(const tcp::connection_handle handle,
+                       const core::error /*reason*/) noexcept override
+    {
+        if (!m_active || handle != m_handle)
+        {
+            return;
+        }
+        m_active = false;
+        m_handle = {};
+        m_pending_head = 0U;
+        m_pending_len = 0U;
+        m_mbedtls.reset();
+    }
+
+    void on_tls_connected() noexcept override
+    {
+        ++handshakes_completed;
+    }
+
+    void on_tls_data(const std::span<const uint8_t> plaintext) noexcept override
+    {
+        size_t offset = 0U;
+        if (m_pending_len == 0U)
+        {
+            const core::result<size_t> wr = m_mbedtls.write_plaintext(plaintext);
+            if (wr.has_value())
+            {
+                offset = wr.value();
+                echoed_bytes += static_cast<uint32_t>(offset);
+            }
+            else if (wr.err() != core::error::would_block && wr.err() != core::error::no_buffer)
+            {
+                ++tls_errors;
+                return;
+            }
+        }
+        if (offset < plaintext.size())
+        {
+            const size_t rem = plaintext.size() - offset;
+            if (m_pending_head + m_pending_len + rem > m_pending.size())
+            {
+                if (m_pending_head > 0U)
+                {
+                    if (m_pending_len > 0U)
+                    {
+                        std::memmove(m_pending.data(), m_pending.data() + m_pending_head,
+                                     m_pending_len);
+                    }
+                    m_pending_head = 0U;
+                }
+            }
+            if (m_pending_head + m_pending_len + rem <= m_pending.size())
+            {
+                std::memcpy(m_pending.data() + m_pending_head + m_pending_len,
+                            plaintext.data() + offset, rem);
+                m_pending_len += rem;
+            }
+            else
+            {
+                ++tls_errors;
+            }
+        }
+    }
+
+    void on_tls_closed(const core::error reason) noexcept override
+    {
+        if (reason != core::error::ok)
+        {
+            ++tls_errors;
+        }
+        close_active();
+    }
+
+    void service() noexcept
+    {
+        if (!m_active)
+        {
+            return;
+        }
+        const core::error serr = m_mbedtls.service();
+        if (serr != core::error::ok && serr != core::error::would_block)
+        {
+            ++tls_errors;
+            close_active();
+            return;
+        }
+        flush_pending();
+    }
+
+private:
+    void flush_pending() noexcept
+    {
+        while (m_active && m_pending_len > 0U && m_mbedtls.state() == tls::tls_state::established)
+        {
+            const core::result<size_t> wr = m_mbedtls.write_plaintext(
+                std::span<const uint8_t>{m_pending.data() + m_pending_head, m_pending_len});
+            if (!wr.has_value())
+            {
+                if (wr.err() != core::error::would_block && wr.err() != core::error::no_buffer)
+                {
+                    ++tls_errors;
+                    close_active();
+                }
+                break;
+            }
+            if (wr.value() == 0U)
+            {
+                break;
+            }
+            m_pending_head += wr.value();
+            m_pending_len -= wr.value();
+            echoed_bytes += static_cast<uint32_t>(wr.value());
+            if (m_pending_len == 0U)
+            {
+                m_pending_head = 0U;
+            }
+        }
+    }
+
+    void close_active() noexcept
+    {
+        if (m_active && m_handle.valid())
+        {
+            (void)m_tcp.close(m_nif, m_handle);
+        }
+        m_active = false;
+        m_handle = {};
+        m_pending_head = 0U;
+        m_pending_len = 0U;
+        m_mbedtls.reset();
+    }
+
+    tcp::tcp_layer& m_tcp;
+    netif::network_interface& m_nif;
+    tls::tcp_ciphertext_transport m_transport;
+    tls::mbedtls_session m_mbedtls{tls::tls_role::server};
+    tcp::connection_handle m_handle{};
+    bool m_active{false};
+    std::array<uint8_t, 8192U> m_pending{};
+    size_t m_pending_head{0U};
+    size_t m_pending_len{0U};
+};
+
+#endif // defined(CHARON_NETLAB_HAS_MBEDTLS)
 
 #endif // defined(CHARON_NETLAB_HAS_MBEDTLS) || defined(CHARON_NETLAB_HAS_WOLFSSL)
 
