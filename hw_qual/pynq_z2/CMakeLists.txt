@@ -20,12 +20,16 @@ set(HEPHAESTUS_ROOT "/home/mrumoy/sandbox/cpp/hephaestus" CACHE PATH
 set(HEPHAESTUS_INSTALL_DIR "${HEPHAESTUS_ROOT}/install/hephaestus-zynq7000" CACHE PATH
     "Path to prebuilt Hephaestus Zynq-7000 install prefix")
 
-# Auto-detect local Mbed TLS 3.6 source cache if present to avoid network fetches.
+# Auto-detect local Mbed TLS 3.6.8+ source cache if present to avoid network fetches.
 if(NOT DEFINED CHARON_MBEDTLS_SOURCE_DIR OR CHARON_MBEDTLS_SOURCE_DIR STREQUAL "")
-    if(EXISTS "/home/mrumoy/sandbox/cpp/network-stack/build/host-tls/_deps/mbedtls-src/CMakeLists.txt")
-        set(CHARON_MBEDTLS_SOURCE_DIR
-            "/home/mrumoy/sandbox/cpp/network-stack/build/host-tls/_deps/mbedtls-src"
-            CACHE PATH "Local Mbed TLS 3.6 source tree" FORCE)
+    set(_pynq_mbedtls_cache "${CHARON_ROOT_DIR}/build/host-tls/_deps/mbedtls-src")
+    if(EXISTS "${_pynq_mbedtls_cache}/include/mbedtls/build_info.h")
+        file(STRINGS "${_pynq_mbedtls_cache}/include/mbedtls/build_info.h" _pynq_mbedtls_ver
+             REGEX "^#define MBEDTLS_VERSION_STRING[ \t]+\"3\\.6\\.8\"")
+        if(_pynq_mbedtls_ver)
+            set(CHARON_MBEDTLS_SOURCE_DIR "${_pynq_mbedtls_cache}"
+                CACHE PATH "Local Mbed TLS 3.6.8 source tree" FORCE)
+        endif()
     endif()
 endif()
 

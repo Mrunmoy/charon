@@ -4,7 +4,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(charon
-    VERSION 0.2.0
+    VERSION 0.2.1
     DESCRIPTION "Native modern C++20 embedded networking stack"
     LANGUAGES CXX
 )

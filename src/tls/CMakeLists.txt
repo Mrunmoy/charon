@@ -70,15 +70,31 @@ if(CHARON_ENABLE_MBEDTLS)
     set(USE_SHARED_MBEDTLS_LIBRARY OFF)
     set(MBEDTLS_FATAL_WARNINGS OFF)
 
+    # Pinned Mbed TLS 3.6 LTS security-patched release provenance:
+    #   Release:        v3.6.8 / mbedtls-3.6.8 (published 2026-11-16)
+    #   Source commit:  82e69999f91126589a28b70dd75b69fbcabe2711
+    #   License:        Apache-2.0 OR GPL-2.0-or-later
+    set(CHARON_MBEDTLS_VERSION "3.6.8")
+    set(CHARON_MBEDTLS_GIT_TAG "v3.6.8")
+    set(CHARON_MBEDTLS_GIT_COMMIT "82e69999f91126589a28b70dd75b69fbcabe2711")
+    set(CHARON_MBEDTLS_TARBALL_URL
+        "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.8/mbedtls-3.6.8.tar.bz2")
+    set(CHARON_MBEDTLS_TARBALL_SHA256
+        "bc54b818e87f49c0b3281dd85d24adaede0e63b4e822e3fbd49c005a38b9595b")
+
     set(CHARON_MBEDTLS_SOURCE_DIR "" CACHE PATH "Optional local path to Mbed TLS 3.6 source tree")
     if(CHARON_MBEDTLS_SOURCE_DIR)
         add_subdirectory("${CHARON_MBEDTLS_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/mbedtls" EXCLUDE_FROM_ALL)
     else()
+        set(_charon_mbedtls_fetch_extra "")
+        if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.24")
+            list(APPEND _charon_mbedtls_fetch_extra DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+        endif()
         FetchContent_Declare(
             mbedtls
-            GIT_REPOSITORY https://github.com/Mbed-TLS/mbedtls.git
-            GIT_TAG v3.6.3
-            GIT_SHALLOW TRUE
+            URL "${CHARON_MBEDTLS_TARBALL_URL}"
+            URL_HASH "SHA256=${CHARON_MBEDTLS_TARBALL_SHA256}"
+            ${_charon_mbedtls_fetch_extra}
         )
         FetchContent_MakeAvailable(mbedtls)
     endif()

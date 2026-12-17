@@ -273,6 +273,16 @@ prov = {
     "built_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "builder_os": platform.platform(),
     "builder_arch": platform.machine(),
+    "optional_dependencies": {
+        "mbedtls": {
+            "version": "3.6.8",
+            "git_tag": "v3.6.8",
+            "git_commit": "82e69999f91126589a28b70dd75b69fbcabe2711",
+            "tarball_url": "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-3.6.8/mbedtls-3.6.8.tar.bz2",
+            "tarball_sha256": "bc54b818e87f49c0b3281dd85d24adaede0e63b4e822e3fbd49c005a38b9595b",
+            "license": "Apache-2.0 OR GPL-2.0-or-later",
+        }
+    },
     "artifacts": artifacts,
 }
 with open(os.path.join(dist_dir, "PROVENANCE.json"), "w", encoding="utf-8") as f:
