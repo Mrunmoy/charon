@@ -110,6 +110,7 @@ private:
     bool m_has_ca{false};
     bool m_has_own_cert{false};
     bool m_rng_seeded{false};
+    bool m_in_callback{false};
 
     mbedtls_ssl_context m_ssl{};
     mbedtls_ssl_config m_conf{};

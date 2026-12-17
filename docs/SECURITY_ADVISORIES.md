@@ -99,5 +99,36 @@ Even though Charon's `mbedtls_session` does not invoke these paths, upgrading to
 3. **In-Memory PEM Private Keys:** `mbedtls_session::set_credentials()` currently accepts plaintext PEM private keys rather than opaque PSA key handles (`psa_key_id_t`). Opaque PSA key support is planned for `v0.3.0`.
 4. **No Revocation Checking (CRL/OCSP):** `mbedtls_ssl_conf_ca_chain()` is called with `ca_crl = nullptr`.
 5. **Compiler / Flash Side-Channel Advisories (`CVE-2025-66442`, `CVE-2026-115492`):** All-version compiler/hardware advisories require integrator build discipline (avoiding Clang 18 `select-optimize` on affected targets per upstream `SECURITY.md`, and keeping `MBEDTLS_AES_ROM_TABLES` disabled when executing from flash).
-6. **Optional wolfSSL Backend:** `CHARON_ENABLE_WOLFSSL` (`v5.7.6-stable`) is an independent optional backend outside the scope of this Mbed TLS `v0.2.1` maintenance update and should be audited separately if deployed in production.
+6. **Optional wolfSSL Backend (`v5.7.6-stable`):** Opt-in (`CHARON_ENABLE_WOLFSSL=OFF` by default); see §7 below for independent upstream advisory assessment and recommended maintenance action.
 7. **Physical Hardware Requalification Pending:** STM32F746ZG and PYNQ-Z2 firmware images have been cross-compiled against Mbed TLS `v3.6.8`, but on-hardware execution awaits exclusive physical board ownership.
+
+---
+
+## 6. Supported Mbed TLS Configuration Boundaries & Override Enforcement
+
+[`src/tls/CMakeLists.txt`](../src/tls/CMakeLists.txt) enforces configure-time version validation (`_charon_verify_mbedtls_version`) on **both** the default SHA-256-verified `FetchContent` archive and externally supplied `CHARON_MBEDTLS_SOURCE_DIR` trees:
+
+- **Supported Version Range (`v0.2.1`):** `3.6.8 <= MBEDTLS_VERSION_STRING < 4.0.0` (Mbed TLS 3.6 LTS branch).
+- **Minimum Security Floor Rejection:** Any source tree below `3.6.8` (e.g., `v3.6.3`) is rejected at CMake configure time with `FATAL_ERROR` so downstream overrides cannot silently re-introduce `CVE-2026-115490` / `CVE-2026-49300`.
+- **Major-Version Upper Bound:** Mbed TLS `>= 4.0.0` is rejected with `FATAL_ERROR` because the `4.x` / TF-PSA-Crypto API split is out of scope for `v0.2.x` (tracked in [`V0_3_0_TLS_INTEGRATION_PROPOSAL.md`](V0_3_0_TLS_INTEGRATION_PROPOSAL.md)).
+- **Plaintext Callback Ownership & Reentrancy Contract:** [`tls_observer::on_tls_data()`](../src/tls/include/charon/tls/tls_session.hpp) delivers a transient, non-owning span valid only during the callback; `mbedtls_session` immediately clears the backing buffer with `mbedtls_platform_zeroize()` upon return. Observers may call `write_plaintext()`, `close_notify()`, or `reset()` inside callbacks, while reentrant calls to `feed_ciphertext()`, `service()`, or `start_handshake()` are rejected with `core::error::invalid_state`.
+
+---
+
+## 7. Independent Assessment: Optional wolfSSL Backend (`v5.7.6-stable`)
+
+Charon provides an optional, off-by-default wolfSSL backend (`CHARON_ENABLE_WOLFSSL=OFF`, pinned to `v5.7.6-stable`, released `2024-12-31`, dual-licensed `GPL-3.0-only OR Commercial` with narrow GPLv2 exceptions). Independent verification against `https://www.wolfssl.com/docs/security-vulnerabilities/`, `https://github.com/wolfSSL/wolfssl/releases`, and wolfSSL CNA CVE records up through latest stable **`v5.9.4-stable`** (`2026-09-25`) identified **85 CVEs** affecting `v5.7.6`, of which **15 are directly reachable** and **3 conditionally reachable** in Charon's enabled CMake configuration (`WOLFSSL_TLS13="yes"`, default TLS 1.2+1.3, ECC/RSA/DH/ASN.1, SNI; DTLS, PSK, OCSP/CRL, PKCS#7, `OPENSSL_EXTRA`, EdDSA, and ML-KEM/ML-DSA off by default):
+
+| Severity | Reachable CVEs in Charon's `v5.7.6` Build | Fixed In | Summary |
+| :--- | :--- | :--- | :--- |
+| **Critical (Mitigated/Cond.)** | `CVE-2026-5194` (CVSS 4.0: 9.3) | `5.9.1` | Missing `SigOidMatchesKeyOid` & `WC_MIN_DIGEST_SIZE` checks in `asn.c`/`ecc.c` (primary EdDSA/ML-DSA cross-alg vector disabled in Charon CMake, but guards remain absent in `v5.7.6`). |
+| **High** | `CVE-2026-5263` (CVSS 4.0: 7.0) | `5.9.1` | URI `NameConstraints` from intermediate CAs parsed but not enforced. |
+| **Medium** | `CVE-2026-89133`, `CVE-2026-6731`, `CVE-2026-10592`, `CVE-2026-7532`, `CVE-2025-11936` | `5.8.4`–`5.9.4` | X.509 `NameConstraints` bypasses (unconstrained intermediate, Subject CN, wildcard DNS SAN, IP constraints when `WOLFSSL_IP_ALT_NAME` undefined) and TLS 1.3 server memory-leak DoS via duplicate `KeyShareEntry`. |
+| **Low** | `CVE-2026-5187`, `CVE-2026-6412`, `CVE-2026-15442`, `CVE-2026-6092`, `CVE-2025-11934`, `CVE-2025-12889`, `CVE-2026-3230`, `CVE-2026-2645` | `5.8.4`–`5.9.4` | Heap OOB write in `DecodeObjectId` (>32-arc OID), SHA-1/MD5 cert acceptance, shutdown UAF sequence, TLS 1.2 EtM resumption fallback, TLS 1.2/1.3 sigalg/HRR/mTLS state-machine flaws. |
+| **Conditionally Reachable** | `CVE-2026-93304` (Med), `CVE-2026-11703` (Med), `CVE-2025-13912` (Low) | `5.8.4`–`5.9.4` | Out-of-order CCS (if `wolfSSL_inject`/read-ahead used), stateful session-ID resumption SNI/ALPN binding, Clang AArch64/RISC-V constant-time codegen. |
+
+**Recommended Maintenance Action:**
+- **Do not expand PR #51 (`v0.2.1`):** Keep `v0.2.1` narrowly focused on the Mbed TLS `v3.6.8` LTS upgrade and `mbedtls_session` hardening so it can be reviewed, qualified, and released cleanly.
+- **Advisory Notice:** Do not deploy the opt-in `CHARON_ENABLE_WOLFSSL` (`v5.7.6-stable`) backend on untrusted networks in production.
+- **Dedicated Follow-Up PR (`v0.2.2`):** Upgrade `CHARON_ENABLE_WOLFSSL` from `v5.7.6-stable` to **`v5.9.4-stable`** (SHA-256-pinned archive + minimum-version guard + `ForceZero` plaintext buffer zeroization in `wolfssl_session.cpp`), verified via `test_tls_wolfssl`, `test_tls_interop`, and NetLab M3.
+

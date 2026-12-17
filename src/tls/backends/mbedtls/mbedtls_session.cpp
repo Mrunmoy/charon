@@ -18,6 +18,27 @@ namespace
 
 constexpr char k_drbg_pers[] = "charon_mbedtls";
 
+struct callback_guard final
+{
+    bool& flag;
+    bool prev;
+
+    explicit callback_guard(bool& f) noexcept
+        : flag(f)
+        , prev(f)
+    {
+        flag = true;
+    }
+
+    ~callback_guard() noexcept
+    {
+        flag = prev;
+    }
+
+    callback_guard(const callback_guard&) = delete;
+    callback_guard& operator=(const callback_guard&) = delete;
+};
+
 void reset_ssl_and_config(mbedtls_ssl_context& ssl, mbedtls_ssl_config& conf) noexcept
 {
     mbedtls_ssl_free(&ssl);
@@ -223,7 +244,7 @@ tls_state mbedtls_session::state() const noexcept
 
 core::error mbedtls_session::start_handshake(const tls_config& cfg) noexcept
 {
-    if (m_transport == nullptr || m_observer == nullptr)
+    if (m_in_callback || m_transport == nullptr || m_observer == nullptr)
     {
         return core::error::invalid_state;
     }
@@ -324,7 +345,7 @@ core::error mbedtls_session::start_handshake(const tls_config& cfg) noexcept
 
 core::error mbedtls_session::feed_ciphertext(const std::span<const uint8_t> ciphertext) noexcept
 {
-    if (m_state == tls_state::closed || m_state == tls_state::error)
+    if (m_in_callback || m_state == tls_state::closed || m_state == tls_state::error)
     {
         return core::error::invalid_state;
     }
@@ -362,6 +383,10 @@ core::error mbedtls_session::feed_ciphertext(const std::span<const uint8_t> ciph
 
 core::error mbedtls_session::service() noexcept
 {
+    if (m_in_callback)
+    {
+        return core::error::invalid_state;
+    }
     if (m_state == tls_state::closed || m_state == tls_state::error)
     {
         return core::error::ok;
@@ -406,6 +431,7 @@ mbedtls_session::write_plaintext(const std::span<const uint8_t> plaintext) noexc
             m_state = tls_state::closed;
             if (m_observer != nullptr)
             {
+                const callback_guard guard{m_in_callback};
                 m_observer->on_tls_closed(core::error::ok);
             }
             return core::error::not_connected;
@@ -436,6 +462,7 @@ core::error mbedtls_session::close_notify() noexcept
     m_state = tls_state::closed;
     if (m_observer != nullptr)
     {
+        const callback_guard guard{m_in_callback};
         m_observer->on_tls_closed(core::error::ok);
     }
     return core::error::ok;
@@ -453,6 +480,7 @@ core::error mbedtls_session::drive_state_machine() noexcept
             m_state = tls_state::established;
             if (m_observer != nullptr)
             {
+                const callback_guard guard{m_in_callback};
                 m_observer->on_tls_connected();
             }
         }
@@ -474,6 +502,7 @@ core::error mbedtls_session::drive_state_machine() noexcept
             const size_t n = static_cast<size_t>(rc);
             if (m_observer != nullptr)
             {
+                const callback_guard guard{m_in_callback};
                 m_observer->on_tls_data(std::span<const uint8_t>{m_plaintext_buf.data(), n});
             }
             mbedtls_platform_zeroize(m_plaintext_buf.data(), n);
@@ -490,6 +519,7 @@ core::error mbedtls_session::drive_state_machine() noexcept
             m_state = tls_state::closed;
             if (m_observer != nullptr)
             {
+                const callback_guard guard{m_in_callback};
                 m_observer->on_tls_closed(core::error::ok);
             }
             return core::error::ok;
@@ -508,6 +538,7 @@ core::error mbedtls_session::fail_session(const int mbedtls_err, const core::err
     m_state = tls_state::error;
     if (m_observer != nullptr)
     {
+        const callback_guard guard{m_in_callback};
         m_observer->on_tls_closed(mapped);
     }
     return mapped;

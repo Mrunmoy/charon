@@ -43,7 +43,13 @@ public:
     virtual void on_tls_connected() noexcept = 0;
 
     /// @brief Invoked when decrypted application plaintext is available.
-    /// @param plaintext Contiguous span of decrypted application bytes.
+    /// @param plaintext Transient, non-owning view of decrypted application bytes valid only for
+    ///                  the duration of this callback; the backend may securely zeroize the
+    ///                  backing buffer immediately upon return. Callers requiring persistence
+    ///                  must copy the bytes before returning. Observers may invoke
+    ///                  @ref tls_session::write_plaintext, @ref tls_session::close_notify, or
+    ///                  session reset from callbacks, but must not reentrantly invoke
+    ///                  @ref tls_session::feed_ciphertext or @ref tls_session::start_handshake.
     virtual void on_tls_data(std::span<const uint8_t> plaintext) noexcept = 0;
 
     /// @brief Invoked when the TLS session closes cleanly (@ref core::error::ok) or fails.

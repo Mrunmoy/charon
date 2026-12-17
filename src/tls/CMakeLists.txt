@@ -75,6 +75,8 @@ if(CHARON_ENABLE_MBEDTLS)
     #   Source commit:  82e69999f91126589a28b70dd75b69fbcabe2711
     #   License:        Apache-2.0 OR GPL-2.0-or-later
     set(CHARON_MBEDTLS_VERSION "3.6.8")
+    set(CHARON_MBEDTLS_MIN_VERSION "3.6.8")
+    set(CHARON_MBEDTLS_MAX_VERSION_EXCLUSIVE "4.0.0")
     set(CHARON_MBEDTLS_GIT_TAG "v3.6.8")
     set(CHARON_MBEDTLS_GIT_COMMIT "82e69999f91126589a28b70dd75b69fbcabe2711")
     set(CHARON_MBEDTLS_TARBALL_URL
@@ -82,8 +84,37 @@ if(CHARON_ENABLE_MBEDTLS)
     set(CHARON_MBEDTLS_TARBALL_SHA256
         "bc54b818e87f49c0b3281dd85d24adaede0e63b4e822e3fbd49c005a38b9595b")
 
-    set(CHARON_MBEDTLS_SOURCE_DIR "" CACHE PATH "Optional local path to Mbed TLS 3.6 source tree")
+    function(_charon_verify_mbedtls_version source_dir)
+        set(_ver_header "${source_dir}/include/mbedtls/build_info.h")
+        if(NOT EXISTS "${_ver_header}")
+            message(FATAL_ERROR
+                "Charon: Mbed TLS source tree '${source_dir}' is missing 'include/mbedtls/build_info.h'. "
+                "Supported range: ${CHARON_MBEDTLS_MIN_VERSION} <= version < ${CHARON_MBEDTLS_MAX_VERSION_EXCLUSIVE} (3.6 LTS).")
+        endif()
+        file(STRINGS "${_ver_header}" _ver_line REGEX "^#define MBEDTLS_VERSION_STRING[ \t]+\"")
+        if(NOT _ver_line)
+            message(FATAL_ERROR
+                "Charon: unable to parse MBEDTLS_VERSION_STRING from '${_ver_header}'.")
+        endif()
+        string(REGEX REPLACE "^#define MBEDTLS_VERSION_STRING[ \t]+\"([^\"]+)\".*" "\\1" _detected_ver "${_ver_line}")
+        message(STATUS "Charon: detected Mbed TLS version ${_detected_ver} (supported: >= ${CHARON_MBEDTLS_MIN_VERSION}, < ${CHARON_MBEDTLS_MAX_VERSION_EXCLUSIVE})")
+        if(_detected_ver VERSION_LESS "${CHARON_MBEDTLS_MIN_VERSION}")
+            message(FATAL_ERROR
+                "Charon: Mbed TLS version ${_detected_ver} in '${source_dir}' is below minimum supported security version "
+                "${CHARON_MBEDTLS_MIN_VERSION} (earlier 3.6.x releases have known high-severity vulnerabilities such as "
+                "CVE-2026-115490 and CVE-2026-49300). Supply Mbed TLS ${CHARON_MBEDTLS_MIN_VERSION} or a newer 3.6 LTS release.")
+        endif()
+        if(_detected_ver VERSION_GREATER_EQUAL "${CHARON_MBEDTLS_MAX_VERSION_EXCLUSIVE}")
+            message(FATAL_ERROR
+                "Charon: Mbed TLS version ${_detected_ver} in '${source_dir}' is not supported by Charon v0.2.x "
+                "(supported range: ${CHARON_MBEDTLS_MIN_VERSION} <= version < ${CHARON_MBEDTLS_MAX_VERSION_EXCLUSIVE}; "
+                "Mbed TLS 4.x / TF-PSA-Crypto migration is planned for v0.3.0).")
+        endif()
+    endfunction()
+
+    set(CHARON_MBEDTLS_SOURCE_DIR "" CACHE PATH "Optional local path to Mbed TLS 3.6.8+ source tree")
     if(CHARON_MBEDTLS_SOURCE_DIR)
+        _charon_verify_mbedtls_version("${CHARON_MBEDTLS_SOURCE_DIR}")
         add_subdirectory("${CHARON_MBEDTLS_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/mbedtls" EXCLUDE_FROM_ALL)
     else()
         set(_charon_mbedtls_fetch_extra "")
@@ -97,6 +128,7 @@ if(CHARON_ENABLE_MBEDTLS)
             ${_charon_mbedtls_fetch_extra}
         )
         FetchContent_MakeAvailable(mbedtls)
+        _charon_verify_mbedtls_version("${mbedtls_SOURCE_DIR}")
     endif()
     set(CMAKE_POLICY_DEFAULT_CMP0077 "${_charon_saved_cmp0077}")
 
