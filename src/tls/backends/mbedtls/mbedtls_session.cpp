@@ -7,6 +7,7 @@
 #include "charon/tls/mbedtls_session.hpp"
 
 #include <cstring>
+#include <mbedtls/platform_util.h>
 #include <psa/crypto.h>
 
 namespace charon::tls
@@ -16,6 +17,25 @@ namespace
 {
 
 constexpr char k_drbg_pers[] = "charon_mbedtls";
+
+void reset_ssl_and_config(mbedtls_ssl_context& ssl, mbedtls_ssl_config& conf) noexcept
+{
+    mbedtls_ssl_free(&ssl);
+    mbedtls_ssl_init(&ssl);
+    mbedtls_ssl_config_free(&conf);
+    mbedtls_ssl_config_init(&conf);
+}
+
+void reset_credentials(mbedtls_x509_crt& ca_cert, mbedtls_x509_crt& own_cert,
+                       mbedtls_pk_context& own_key) noexcept
+{
+    mbedtls_x509_crt_free(&ca_cert);
+    mbedtls_x509_crt_init(&ca_cert);
+    mbedtls_x509_crt_free(&own_cert);
+    mbedtls_x509_crt_init(&own_cert);
+    mbedtls_pk_free(&own_key);
+    mbedtls_pk_init(&own_key);
+}
 
 [[nodiscard]] core::error parse_pem_crt(mbedtls_x509_crt& crt, const std::string_view pem,
                                         std::span<uint8_t> scratch) noexcept
@@ -27,6 +47,7 @@ constexpr char k_drbg_pers[] = "charon_mbedtls";
     std::memcpy(scratch.data(), pem.data(), pem.size());
     scratch[pem.size()] = 0U;
     const int rc = mbedtls_x509_crt_parse(&crt, scratch.data(), pem.size() + 1U);
+    mbedtls_platform_zeroize(scratch.data(), pem.size() + 1U);
     return (rc == 0) ? core::error::ok : core::error::malformed_packet;
 }
 
@@ -42,7 +63,7 @@ constexpr char k_drbg_pers[] = "charon_mbedtls";
     scratch[pem.size()] = 0U;
     const int rc = mbedtls_pk_parse_key(&pk, scratch.data(), pem.size() + 1U, nullptr, 0U,
                                         mbedtls_ctr_drbg_random, &drbg);
-    std::memset(scratch.data(), 0, pem.size() + 1U);
+    mbedtls_platform_zeroize(scratch.data(), pem.size() + 1U);
     return (rc == 0) ? core::error::ok : core::error::malformed_packet;
 }
 
@@ -77,7 +98,7 @@ mbedtls_session::mbedtls_session(const tls_role role) noexcept
 mbedtls_session::~mbedtls_session() noexcept
 {
     m_rx_ring.clear();
-    m_plaintext_buf.fill(0U);
+    mbedtls_platform_zeroize(m_plaintext_buf.data(), m_plaintext_buf.size());
     mbedtls_ssl_free(&m_ssl);
     mbedtls_ssl_config_free(&m_conf);
     mbedtls_x509_crt_free(&m_ca_cert);
@@ -114,11 +135,8 @@ core::error mbedtls_session::ensure_rng() noexcept
 void mbedtls_session::reset() noexcept
 {
     m_rx_ring.clear();
-    m_plaintext_buf.fill(0U);
-    mbedtls_ssl_free(&m_ssl);
-    mbedtls_ssl_init(&m_ssl);
-    mbedtls_ssl_config_free(&m_conf);
-    mbedtls_ssl_config_init(&m_conf);
+    mbedtls_platform_zeroize(m_plaintext_buf.data(), m_plaintext_buf.size());
+    reset_ssl_and_config(m_ssl, m_conf);
     m_state = tls_state::closed;
     m_last_err = 0;
 }
@@ -136,20 +154,24 @@ core::error mbedtls_session::set_credentials(const tls_credentials& creds) noexc
         return rng_err;
     }
 
-    mbedtls_x509_crt_free(&m_ca_cert);
-    mbedtls_x509_crt_init(&m_ca_cert);
-    mbedtls_x509_crt_free(&m_own_cert);
-    mbedtls_x509_crt_init(&m_own_cert);
-    mbedtls_pk_free(&m_own_key);
-    mbedtls_pk_init(&m_own_key);
+    reset_credentials(m_ca_cert, m_own_cert, m_own_key);
     m_has_ca = false;
     m_has_own_cert = false;
+
+    auto rollback_creds = [this]() noexcept
+    {
+        reset_credentials(m_ca_cert, m_own_cert, m_own_key);
+        m_has_ca = false;
+        m_has_own_cert = false;
+        mbedtls_platform_zeroize(m_plaintext_buf.data(), m_plaintext_buf.size());
+    };
 
     if (!creds.ca_cert_pem.empty())
     {
         const core::error err = parse_pem_crt(m_ca_cert, creds.ca_cert_pem, m_plaintext_buf);
         if (err != core::error::ok)
         {
+            rollback_creds();
             return err;
         }
         m_has_ca = true;
@@ -159,17 +181,20 @@ core::error mbedtls_session::set_credentials(const tls_credentials& creds) noexc
     {
         if (creds.own_cert_pem.empty() || creds.own_key_pem.empty())
         {
+            rollback_creds();
             return core::error::invalid_argument;
         }
         const core::error cert_err = parse_pem_crt(m_own_cert, creds.own_cert_pem, m_plaintext_buf);
         if (cert_err != core::error::ok)
         {
+            rollback_creds();
             return cert_err;
         }
         const core::error key_err =
             parse_pem_key(m_own_key, creds.own_key_pem, m_drbg, m_plaintext_buf);
         if (key_err != core::error::ok)
         {
+            rollback_creds();
             return key_err;
         }
         m_has_own_cert = true;
@@ -229,6 +254,7 @@ core::error mbedtls_session::start_handshake(const tls_config& cfg) noexcept
                                          MBEDTLS_SSL_PRESET_DEFAULT);
     if (rc != 0)
     {
+        reset_ssl_and_config(m_ssl, m_conf);
         m_last_err = rc;
         return core::error::invalid_state;
     }
@@ -261,6 +287,7 @@ core::error mbedtls_session::start_handshake(const tls_config& cfg) noexcept
         rc = mbedtls_ssl_conf_own_cert(&m_conf, &m_own_cert, &m_own_key);
         if (rc != 0)
         {
+            reset_ssl_and_config(m_ssl, m_conf);
             m_last_err = rc;
             return core::error::invalid_argument;
         }
@@ -269,6 +296,7 @@ core::error mbedtls_session::start_handshake(const tls_config& cfg) noexcept
     rc = mbedtls_ssl_setup(&m_ssl, &m_conf);
     if (rc != 0)
     {
+        reset_ssl_and_config(m_ssl, m_conf);
         m_last_err = rc;
         return core::error::invalid_state;
     }
@@ -281,6 +309,7 @@ core::error mbedtls_session::start_handshake(const tls_config& cfg) noexcept
         rc = mbedtls_ssl_set_hostname(&m_ssl, sni_buf.data());
         if (rc != 0)
         {
+            reset_ssl_and_config(m_ssl, m_conf);
             m_last_err = rc;
             return core::error::invalid_argument;
         }
@@ -372,6 +401,8 @@ mbedtls_session::write_plaintext(const std::span<const uint8_t> plaintext) noexc
         }
         if (rc == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY)
         {
+            m_rx_ring.clear();
+            mbedtls_platform_zeroize(m_plaintext_buf.data(), m_plaintext_buf.size());
             m_state = tls_state::closed;
             if (m_observer != nullptr)
             {
@@ -400,6 +431,8 @@ core::error mbedtls_session::close_notify() noexcept
     {
         return fail_session(rc, map_mbedtls_error(rc));
     }
+    m_rx_ring.clear();
+    mbedtls_platform_zeroize(m_plaintext_buf.data(), m_plaintext_buf.size());
     m_state = tls_state::closed;
     if (m_observer != nullptr)
     {
@@ -438,11 +471,12 @@ core::error mbedtls_session::drive_state_machine() noexcept
         const int rc = mbedtls_ssl_read(&m_ssl, m_plaintext_buf.data(), m_plaintext_buf.size());
         if (rc > 0)
         {
+            const size_t n = static_cast<size_t>(rc);
             if (m_observer != nullptr)
             {
-                m_observer->on_tls_data(
-                    std::span<const uint8_t>{m_plaintext_buf.data(), static_cast<size_t>(rc)});
+                m_observer->on_tls_data(std::span<const uint8_t>{m_plaintext_buf.data(), n});
             }
+            mbedtls_platform_zeroize(m_plaintext_buf.data(), n);
             continue;
         }
         if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE)
@@ -451,6 +485,8 @@ core::error mbedtls_session::drive_state_machine() noexcept
         }
         if (rc == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || rc == 0)
         {
+            m_rx_ring.clear();
+            mbedtls_platform_zeroize(m_plaintext_buf.data(), m_plaintext_buf.size());
             m_state = tls_state::closed;
             if (m_observer != nullptr)
             {
@@ -466,6 +502,8 @@ core::error mbedtls_session::drive_state_machine() noexcept
 
 core::error mbedtls_session::fail_session(const int mbedtls_err, const core::error mapped) noexcept
 {
+    m_rx_ring.clear();
+    mbedtls_platform_zeroize(m_plaintext_buf.data(), m_plaintext_buf.size());
     m_last_err = mbedtls_err;
     m_state = tls_state::error;
     if (m_observer != nullptr)

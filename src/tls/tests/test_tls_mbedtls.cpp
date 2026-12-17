@@ -214,3 +214,107 @@ TEST(tls_mbedtls, rejects_empty_sni_wrong_hostname_and_untrusted_ca)
         EXPECT_EQ(cli_obs.close_reason, charon::core::error::tls_verify_failed);
     }
 }
+
+TEST(tls_mbedtls, pinned_version_is_at_least_3_6_8)
+{
+    static_assert(MBEDTLS_VERSION_NUMBER >= 0x03060800U,
+                  "Charon requires Mbed TLS 3.6.8 LTS or newer");
+    EXPECT_GE(MBEDTLS_VERSION_NUMBER, 0x03060800U);
+}
+
+TEST(tls_mbedtls, malformed_tls_input_fails_cleanly_and_recovers_after_reset)
+{
+    struct sink_transport final : ciphertext_transport
+    {
+        [[nodiscard]] charon::core::result<size_t>
+        send_ciphertext(const std::span<const uint8_t> ciphertext) noexcept override
+        {
+            return ciphertext.size();
+        }
+    };
+
+    // 1. Feed invalid TLS record bytes into an active handshaking session -> must fail cleanly.
+    mbedtls_session server_tls{tls_role::server};
+    ASSERT_EQ(server_tls.set_credentials({{}, k_server_cert_pem, k_server_key_pem}),
+              charon::core::error::ok);
+    sink_transport dummy_tx{};
+    tls_sink_observer srv_obs{};
+    ASSERT_EQ(server_tls.bind({dummy_tx, srv_obs}), charon::core::error::ok);
+    ASSERT_EQ(server_tls.start_handshake({{}, false}), charon::core::error::ok);
+    ASSERT_EQ(server_tls.state(), tls_state::handshaking);
+
+    // Invalid TLS content type (0xFF) + bogus version + payload.
+    constexpr std::array<uint8_t, 16U> malformed_record{0xFFU, 0x03U, 0x03U, 0x00U, 0x0BU, 0xDEU,
+                                                        0xADU, 0xBEU, 0xEFU, 0x00U, 0x01U, 0x02U,
+                                                        0x03U, 0x04U, 0x05U, 0x06U};
+    const charon::core::error err = server_tls.feed_ciphertext(malformed_record);
+    EXPECT_NE(err, charon::core::error::ok);
+    EXPECT_EQ(server_tls.state(), tls_state::error);
+    EXPECT_NE(server_tls.last_backend_error(), 0);
+    EXPECT_EQ(srv_obs.closed_count, 1U);
+    EXPECT_NE(srv_obs.close_reason, charon::core::error::ok);
+
+    // Feeding further ciphertext while in error state must return invalid_state.
+    EXPECT_EQ(server_tls.feed_ciphertext(malformed_record), charon::core::error::invalid_state);
+
+    // 2. Reset the errored server session and reuse it for a full verified handshake + echo.
+    server_tls.reset();
+    EXPECT_EQ(server_tls.state(), tls_state::closed);
+    EXPECT_EQ(server_tls.last_backend_error(), 0);
+
+    charon::pal::mock::mock_clock clk{2000U};
+    tcp_node client_node{clk, k_mac_client, k_ip_client};
+    tcp_node server_node{clk, k_mac_server, k_ip_server};
+    ASSERT_TRUE(client_node.init_ok);
+    ASSERT_TRUE(server_node.init_ok);
+
+    mbedtls_session client_tls{tls_role::client};
+    ASSERT_EQ(client_tls.set_credentials({k_ca_cert_pem, {}, {}}), charon::core::error::ok);
+
+    tls_sink_observer cli_obs{};
+    tls_echo_observer echo_obs{server_tls};
+    tcp_tls_bridge cli_bridge{client_node, client_tls, {k_server_hostname, true}};
+    tcp_tls_bridge srv_bridge{server_node, server_tls, {{}, false}};
+    ASSERT_EQ(client_tls.bind({cli_bridge.transport(), cli_obs}), charon::core::error::ok);
+    ASSERT_EQ(server_tls.bind({srv_bridge.transport(), echo_obs}), charon::core::error::ok);
+
+    ASSERT_TRUE(server_node.tcp.listen({8446U, srv_bridge}).has_value());
+    ASSERT_TRUE(
+        client_node.tcp.connect(client_node.nif, {k_ip_server, 8446U, 0U, cli_bridge}).has_value());
+
+    ASSERT_TRUE(pump_nodes(client_node, server_node));
+    ASSERT_EQ(client_tls.state(), tls_state::established);
+    ASSERT_EQ(server_tls.state(), tls_state::established);
+
+    constexpr std::array<uint8_t, 5U> msg{'h', 'e', 'l', 'l', 'o'};
+    ASSERT_TRUE(client_tls.write_plaintext(msg).has_value());
+    ASSERT_TRUE(pump_nodes(client_node, server_node));
+    if (echo_obs.has_pending())
+    {
+        echo_obs.flush();
+        ASSERT_TRUE(pump_nodes(client_node, server_node));
+    }
+    EXPECT_EQ(cli_obs.received.size(), msg.size());
+    EXPECT_EQ(client_tls.close_notify(), charon::core::error::ok);
+    ASSERT_TRUE(pump_nodes(client_node, server_node));
+    EXPECT_EQ(client_tls.state(), tls_state::closed);
+    EXPECT_EQ(server_tls.state(), tls_state::closed);
+}
+
+TEST(tls_mbedtls, set_credentials_rolls_back_on_malformed_key_and_recovers)
+{
+    mbedtls_session session{tls_role::server};
+
+    // Valid CA + valid server cert + malformed private key must fail and roll back cleanly.
+    const charon::core::error bad_key_err = session.set_credentials(
+        {k_ca_cert_pem, k_server_cert_pem, "-----BEGIN PRIVATE KEY-----\nINVALID"});
+    EXPECT_EQ(bad_key_err, charon::core::error::malformed_packet);
+
+    // Mismatched pair (cert without key) must fail with invalid_argument.
+    EXPECT_EQ(session.set_credentials({k_ca_cert_pem, k_server_cert_pem, {}}),
+              charon::core::error::invalid_argument);
+
+    // Subsequent valid credentials must succeed cleanly.
+    EXPECT_EQ(session.set_credentials({k_ca_cert_pem, k_server_cert_pem, k_server_key_pem}),
+              charon::core::error::ok);
+}
